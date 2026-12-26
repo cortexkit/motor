@@ -138,6 +138,7 @@ impl Drop for CancelInFlight {
         }
     }
 }
+mod finished_replay;
 #[cfg(test)]
 #[path = "hosted/account/boundary_tests.rs"]
 mod hosted_account_tests;
@@ -2634,6 +2635,7 @@ impl Motor {
         let mut reattaches = 0;
         let mut reconnect_delay = 1;
         let mut rewind_auth_attempts = None;
+        let mut replay = finished_replay::FinishedReplay::new(cursor);
         let mut hosted_terminal_deadline = self
             .hosted_state(id)
             .filter(|state| state.awaiting_cancel_terminal())
@@ -2674,6 +2676,7 @@ impl Motor {
                     }
                     cursor = from;
                     delivery_cursor = from;
+                    replay.attached();
                     if !self
                         .hosted_state(id)
                         .is_some_and(|state| state.awaiting_cancel_terminal())
@@ -2804,7 +2807,7 @@ impl Motor {
                 let opened = tokio::select! {
                     result = self.open_job_channel_at(id, now, "job_follow") => result,
                     _ = tokio::time::sleep(Duration::from_secs(60)), if completed_replay => {
-                        return self.hosted_history_expired(id, tx).await.map(|_| false);
+                        Err(crate::hosted::Error::BrokerTransport)
                     },
                     _ = async { match cancel_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
                         self.storage.cancel_terminal_wait_expired(id)?;
@@ -2823,8 +2826,15 @@ impl Motor {
                         return Err(io::Error::other("caller detached"));
                     },
                 };
-                if completed_replay && opened.is_err() {
-                    return self.hosted_history_expired(id, tx).await.map(|_| false);
+                if let Some(error) = opened.as_ref().err().filter(|_| completed_replay) {
+                    self.log_reattach_failure(id, error, hosted, owner.is_some(), reattaches);
+                    let wanted = owner.as_ref().is_none_or(|owner| owner.has_subscribers());
+                    let ended = self.hosted_state(id).and_then(|state| state.terminal);
+                    let next = replay.not_opened(cursor, *error, wanted, ended.as_ref());
+                    if let Some(result) = self.end_replay(id, next, tx).await {
+                        return result;
+                    }
+                    continue;
                 }
                 #[cfg(test)]
                 if let Some(owner) = &owner {
@@ -2948,7 +2958,16 @@ impl Motor {
                 }
                 if channel.is_none() {
                     if completed_replay {
-                        return self.hosted_history_expired(id, tx).await.map(|_| false);
+                        let next = self.replay_interrupted(
+                            id,
+                            &mut replay,
+                            cursor,
+                            "the connection broke",
+                            owner.as_deref(),
+                        );
+                        if let Some(result) = self.end_replay(id, next, tx).await {
+                            return result;
+                        }
                     }
                     if hosted {
                         continue;
@@ -2968,7 +2987,7 @@ impl Motor {
                 // Bound an unavailable replay by inactivity, not by total output
                 // duration; the billing deadline must not cut a long replay short.
                 _ = tokio::time::sleep(Duration::from_secs(60)), if completed_replay => {
-                    return self.hosted_history_expired(id, tx).await.map(|_| false);
+                    Some(Err(io::Error::new(io::ErrorKind::TimedOut, "nothing arrived for 60 seconds")))
                 },
                 frame = c.next_job() => Some(frame),
                 _ = async { if let Some(deadline) = host_deadline { tokio::time::sleep_until(deadline).await; } else { std::future::pending::<()>().await; } }, if owner.is_none() => {
@@ -3312,7 +3331,8 @@ impl Motor {
                     cancel_retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
                 }
                 other => {
-                    if completed_replay {
+                    if completed_replay && other.is_ok() {
+                        // The server answered with something else than the output.
                         return self.hosted_history_expired(id, tx).await.map(|_| false);
                     }
                     if hosted {
@@ -3327,6 +3347,18 @@ impl Motor {
                             cause,
                             "hosted job stream closed"
                         );
+                        if completed_replay {
+                            let next = self.replay_interrupted(
+                                id,
+                                &mut replay,
+                                cursor,
+                                &cause,
+                                owner.as_deref(),
+                            );
+                            if let Some(result) = self.end_replay(id, next, tx).await {
+                                return result;
+                            }
+                        }
                     }
                     channel = None;
                     // EOF cannot renew the acknowledgment's real-terminal wait.

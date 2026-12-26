@@ -1239,6 +1239,79 @@ async fn hosted_finished_late_attach_reports_expired_host_history() {
 }
 
 #[tokio::test]
+async fn hosted_finished_replay_continues_after_a_lost_connection() {
+    let h = Harness::new(Behavior::OwnerReplay).await;
+    let root = cortexkit_test_support::ScratchDir::new("hosted-finished-cut");
+    let (motor, id) = completed_detached_owner(&h, &root).await;
+    h.cut_replay.store(20, Ordering::SeqCst);
+    assert_completed_replay(&motor, id, Some(63)).await;
+    // The second attach got the records 1 to 20, and the third one the rest.
+    assert_eq!(owner_replay_cursors(&h), vec![1, 1, 21]);
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn hosted_finished_replay_waits_for_a_broker_that_cannot_be_reached() {
+    let h = Harness::new(Behavior::OwnerReplay).await;
+    let root = cortexkit_test_support::ScratchDir::new("hosted-finished-offline");
+    let (motor, id) = completed_detached_owner(&h, &root).await;
+    let broker = |url: &str| {
+        motor
+            .storage
+            .hosted_update(id, |state| state.broker_url = url.into())
+            .unwrap();
+    };
+    broker("http://127.0.0.1:1");
+    let mut caller = motor.attach(AttachRequest::new(id, 1)).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), caller.records.recv())
+            .await
+            .is_err(),
+        "an attach without a network got an answer"
+    );
+    broker(&h.route.broker_url);
+    owner_outputs(&motor, id, &mut caller, 1).await;
+    assert!(matches!(result_record(&mut caller).await,
+        StreamRecord::Terminal(terminal) if terminal.outcome == Outcome::Exit { code: 41 }));
+    drop(caller);
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn hosted_finished_replay_says_at_the_end_that_the_server_is_out_of_reach() {
+    let h = Harness::new(Behavior::OwnerReplay).await;
+    let root = cortexkit_test_support::ScratchDir::new("hosted-finished-unreachable");
+    let (motor, id) = completed_detached_owner(&h, &root).await;
+    motor
+        .storage
+        .hosted_update(id, |state| state.broker_url = "http://127.0.0.1:1".into())
+        .unwrap();
+    // The clock jumps over the pauses between the attempts.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let mut caller = motor.attach(AttachRequest::new(id, 1)).unwrap();
+    let error = caller.records.recv().await.unwrap().unwrap_err();
+    assert!(started.elapsed() >= Duration::from_secs(600));
+    let error = error.to_string();
+    for part in [
+        "exit code 41",
+        "the server can't be reached",
+        "The output may still be there",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(caller.records.recv().await.is_none());
+    tokio::time::resume();
+    // The next attach gets everything.
+    motor
+        .storage
+        .hosted_update(id, |state| state.broker_url = h.route.broker_url.clone())
+        .unwrap();
+    assert_completed_replay(&motor, id, Some(63)).await;
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn hosted_finished_late_attach_does_not_use_billing_delivery_deadline() {
     let h = Harness::new(Behavior::OwnerReplay).await;
     let root = cortexkit_test_support::ScratchDir::new("hosted-finished-slow-replay");

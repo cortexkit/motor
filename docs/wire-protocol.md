@@ -431,6 +431,16 @@ replaces any older Attach connection for the same job, so a connection the
 client already lost never blocks it. The new connection replays from the cursor
 it asks for.
 
+The same holds for a job that has ended: if the connection is lost while its
+output is replayed, `ck-motor` connects again and goes on after the last record.
+It reports `history_expired` only if the broker or the server says that the record
+is gone. If nothing new arrives for ten minutes, the attach ends with an error that
+names the job's exit code and says that the server can't be reached and that the
+output may still be there. Tests:
+`hosted_finished_replay_continues_after_a_lost_connection`,
+`hosted_finished_replay_waits_for_a_broker_that_cannot_be_reached`,
+`hosted_finished_replay_says_at_the_end_that_the_server_is_out_of_reach`.
+
 7.3. When retained output has been evicted, the first replayed `output` carries
 `truncated_before_seq`, the sequence number before which records were dropped,
 instead of replay silently skipping them. Test:

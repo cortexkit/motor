@@ -145,6 +145,9 @@ impl Owner {
         }
         self.changed.send_replace(());
     }
+    pub(super) fn has_subscribers(&self) -> bool {
+        !self.state.lock().unwrap().subscribers.is_empty()
+    }
     pub(super) fn has_rewind(&self) -> bool {
         self.state.lock().unwrap().rewind.is_some()
     }
@@ -595,6 +598,9 @@ impl Motor {
                     return;
                 }
                 tokio::select! {
+                    // The owner can stop right after its last change, which holds
+                    // the error that this caller has to get.
+                    biased;
                     _ = tx.closed() => return,
                     result = changed.changed() => if result.is_err() { return; },
                     _ = stopped.wait_for(|stopped| *stopped) => return,

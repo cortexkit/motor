@@ -292,9 +292,12 @@ async fn audit_07_subscribing_to_stopped_owner_never_strands_caller() {
     let record = tokio::time::timeout(Duration::from_secs(1), records.recv())
         .await
         .expect("a stopped owner must answer a replay even when the host is gone")
-        .unwrap()
         .unwrap();
-    assert!(matches!(record, StreamRecord::Terminal(t) if t.outcome == Outcome::HistoryExpired));
+    // This client has no account to ask the broker with, which says nothing about
+    // the output.
+    let error = record.unwrap_err().to_string();
+    assert!(error.contains("hosted_account_not_found"), "{error}");
+    assert!(error.contains("The output may still be there"), "{error}");
     motor.close().await;
 }
 

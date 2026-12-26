@@ -246,6 +246,9 @@ pub struct Harness {
     pub attach_auth_refusals: Arc<AtomicUsize>,
     /// Make subsequent protocol attaches report that retained history expired.
     pub attach_history_expired: Arc<std::sync::atomic::AtomicBool>,
+    /// How many records an `OwnerReplay` host still sends to the next attach before
+    /// it closes the connection, as one that restarts does. Zero sends them all.
+    pub cut_replay: Arc<AtomicUsize>,
     /// Changing the generation closes QuietAttach's current relay once.
     pub drop_follow: Arc<tokio::sync::watch::Sender<usize>>,
     /// The 1-based number of the `/v1/leases` request the broker reads and
@@ -350,6 +353,7 @@ impl Harness {
         let attach_lifecycle = Arc::new(tokio::sync::watch::Sender::new((0, 0, 0)));
         let attach_auth_refusals = Arc::new(AtomicUsize::new(0));
         let attach_history_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cut_replay = Arc::new(AtomicUsize::new(0));
         let drop_follow = Arc::new(tokio::sync::watch::Sender::new(0));
         let host_task = tokio::spawn({
             let keys = keys.clone();
@@ -363,6 +367,7 @@ impl Harness {
             let attach_lifecycle = attach_lifecycle.clone();
             let attach_auth_refusals = attach_auth_refusals.clone();
             let attach_history_expired = attach_history_expired.clone();
+            let cut_replay = cut_replay.clone();
             let drop_follow = drop_follow.clone();
             let tokens = tokens.clone();
             let iats = iats.clone();
@@ -390,6 +395,7 @@ impl Harness {
                     let attach_lifecycle = attach_lifecycle.clone();
                     let attach_auth_refusals = attach_auth_refusals.clone();
                     let attach_history_expired = attach_history_expired.clone();
+                    let cut_replay = cut_replay.clone();
                     let drop_follow = drop_follow.clone();
                     let broker = broker.clone();
                     tokio::spawn(async move {
@@ -911,6 +917,31 @@ impl Harness {
                                     if matches!(behavior, Behavior::OwnerReplay) {
                                         attach_lifecycle
                                             .send_modify(|(_, _, following)| *following += 1);
+                                        let cut = cut_replay.swap(0, Ordering::SeqCst) as u64;
+                                        if cut > 0 {
+                                            for seq in attach.from_seq..attach.from_seq + cut {
+                                                let output = Output::new(
+                                                    seq,
+                                                    OutputStream::Stdout,
+                                                    BytePayload(vec![
+                                                        seq as u8;
+                                                        OWNER_REPLAY_BYTES
+                                                    ]),
+                                                );
+                                                motor_protocol::write_frame_async(
+                                                    &mut tls,
+                                                    &Frame::Output(output),
+                                                )
+                                                .await
+                                                .unwrap();
+                                            }
+                                            tls.shutdown().await.unwrap();
+                                            while matches!(
+                                                motor_protocol::read_frame_async(&mut tls).await,
+                                                Ok(Some(_))
+                                            ) {}
+                                            return;
+                                        }
                                         replay_owner(
                                             &mut tls,
                                             id,
@@ -1353,6 +1384,7 @@ impl Harness {
             attach_lifecycle,
             attach_auth_refusals,
             attach_history_expired,
+            cut_replay,
             drop_follow,
             unanswered_lease,
             lease_reply_gate,
