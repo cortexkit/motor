@@ -31,7 +31,9 @@
 # VM's provisioned tools, sshd and reflink scratch instead. The lanes check their
 # prerequisites and fail rather than silently omit checks. No hosted-only test
 # step is omitted. Operator-only isolation/VM tests are not CI push jobs.
-# Extra pre-push checks: fast lockfile/unmerged checks; native macOS clippy.
+# Extra pre-push checks: fast lockfile/unmerged checks; clippy of the code that
+# only macOS compiles, on a macOS build machine. Nothing compiles on the machine
+# the gate is started from.
 # Cargo runs serially within each lane; persistent, separate checkouts let lanes
 # run in parallel without sharing a remote workspace or losing warm build output.
 set -euo pipefail
@@ -43,9 +45,9 @@ usage() {
   echo 'Default: fast, then all available lanes in parallel.'
   echo 'Lanes: linux-lint linux-tests mixed-version windows-clippy musl script-tests macos-clippy'
   echo '--lane always runs fast first; --fast submits no jobs and builds nothing.'
-  echo '--serial runs remote lanes in one job from this checkout (no side checkouts).'
+  echo '--serial runs the Linux lanes in one job from this checkout (no side checkouts).'
   echo 'Parallel checkouts: $MOTOR_GATE_ROOT or ~/Work/Projects/CortexKit-scratch/motor-gate/<lane>.'
-  echo 'Requires Python 3.11+, Cargo and (for remote lanes) ck motor run.'
+  echo 'Requires Python 3.11+, Cargo and (for the lanes) ck motor run.'
 }
 
 lanes=()
@@ -74,10 +76,7 @@ if $fast_only && [ "${#lanes[@]}" -ne 0 ]; then
   exit 2
 fi
 if [ "${#lanes[@]}" -eq 0 ] && ! $fast_only; then
-  lanes=(linux-lint linux-tests mixed-version windows-clippy musl script-tests)
-  if [ "$(uname -s)" = Darwin ] && command -v cargo >/dev/null; then
-    lanes+=(macos-clippy)
-  fi
+  lanes=(linux-lint linux-tests mixed-version windows-clippy musl script-tests macos-clippy)
 fi
 
 # macOS's system Python is too old for tomllib in the safety checks.
@@ -230,15 +229,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-remote_lanes=()
-native=false
-for lane in "${lanes[@]}"; do
-  if [ "$lane" = macos-clippy ]; then native=true; else remote_lanes+=("$lane"); fi
-done
-if [ "${#remote_lanes[@]}" -gt 0 ]; then
-  command -v ck >/dev/null || { echo 'ck motor run is required' >&2; exit 2; }
-fi
-if [ "${#remote_lanes[@]}" -gt 0 ] && ! $serial; then
+command -v ck >/dev/null || { echo 'ck motor run is required' >&2; exit 2; }
+if ! $serial; then
   # Stable sibling roots preserve each remote workspace's warm Cargo output.
   # Nested roots are refused by the runner, even if they have separate .git dirs.
   lane_root=${MOTOR_GATE_ROOT:-"$HOME/Work/Projects/CortexKit-scratch/motor-gate"}
@@ -266,7 +258,7 @@ if [ "${#remote_lanes[@]}" -gt 0 ] && ! $serial; then
     tree=$(git write-tree)
     printf '%s\n' 'Gate source snapshot' | git -c user.name='Motor gate' -c user.email='gate@localhost' commit-tree "$tree" -p HEAD
   )
-  for lane in "${remote_lanes[@]}"; do
+  for lane in "${lanes[@]}"; do
     checkout="$lane_root/$lane"
     # A worktree of this repository, not a clone: the servers then start a lane
     # without a disk of its own from another checkout's finished build.
@@ -294,12 +286,16 @@ export CARGO_TERM_COLOR=never'
   command_for "$1"
 }
 
-if $serial && [ "${#remote_lanes[@]}" -gt 0 ]; then
+if $serial; then
   serial_body='set -uo pipefail; failed=0'
-  online=false
-  for lane in "${remote_lanes[@]}"; do
-    # mixed-version needs network; it runs as its own job beside the serial one.
-    if [ "$lane" = mixed-version ]; then online=true; continue; fi
+  linux=false
+  jobs=()
+  for lane in "${lanes[@]}"; do
+    # mixed-version needs network and macos-clippy a Mac, so each of them runs
+    # as its own job beside the serial one.
+    case "$lane" in mixed-version | macos-clippy) jobs+=("$lane"); continue ;; esac
+    $linux || jobs+=(remote-serial)
+    linux=true
     printf -v quoted '%q' "$(body_for "$lane")"
     serial_body+="
 start=\$SECONDS; code=0
@@ -308,10 +304,7 @@ if [ \"\$code\" -eq 0 ]; then result=PASS; else result=FAIL; failed=1; fi
 echo \"gate $lane \$result exit=\$code (\$((SECONDS - start))s)\""
   done
   serial_body+=$'\nexit "$failed"'
-  lanes=(remote-serial)
-  $online && lanes+=(mixed-version)
-  # Native macOS lint cannot run inside the Linux serial job.
-  $native && lanes+=(macos-clippy)
+  lanes=("${jobs[@]}")
 fi
 
 # Size each remote lane to what it uses. Measured on 14 Nov 2026, the test lane
@@ -323,7 +316,8 @@ fi
 lane_vcpus() {
   case "$1" in
     remote-serial) echo 16 ;;
-    script-tests) echo 4 ;;
+    # A macOS job gets at most 4.
+    script-tests | macos-clippy) echo 4 ;;
     *) echo 8 ;;
   esac
 }
@@ -336,6 +330,8 @@ lane_placement() {
   echo --queue-wait 10800
   case "$1" in
     linux-lint | windows-clippy | musl) echo --allow-spill ;;
+    macos-clippy) echo --platform macos ;;
+    mixed-version) echo --net ;;
   esac
 }
 
@@ -349,17 +345,10 @@ for lane in "${lanes[@]}"; do
     start=$SECONDS
     code=0
     body=$(body_for "$lane")
-    if [ "$lane" = macos-clippy ]; then
-      bash -c "$body" >"$logs/$lane.log" 2>&1 || code=$?
-    elif [ "$lane" = remote-serial ]; then
-      ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$root" -- "$serial_body" >"$logs/$lane.log" 2>&1 || code=$?
-    elif [ "$lane" = mixed-version ]; then
-      # Serial mode makes no lane checkouts, so lane_root is unset there.
-      if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
-      ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --net --cwd "$cwd" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
-    else
-      ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$lane_root/$lane" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
-    fi
+    # Serial mode makes no lane checkouts, so lane_root is unset there.
+    if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
+    if [ "$lane" = remote-serial ]; then body=$serial_body; fi
+    ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$cwd" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
     echo "$code $((SECONDS - start))" >"$logs/$lane.result"
   ) </dev/null &
   pids+=("$!")

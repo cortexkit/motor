@@ -3,8 +3,10 @@
 ## Build and verify
 
 - Build and test on the build server: pass `runon: "linux,4c"` to the worker's
-  `bash` tool, replacing `4` with the vCPU count in the brief. Never build on the
-  local Mac, except native macOS clippy and macOS unit tests that start no VM.
+  `bash` tool, replacing `4` with the vCPU count in the brief. Builds, tests,
+  clippy and type checks never run on the local machine. For code that only
+  macOS or Windows compiles, pass `runon: "macos"` or `runon: "windows"`.
+  Formatting and small Python scripts may run locally.
 - Before delivery run `scripts/gate.sh --fast` (format, pins, safety checks),
   clippy with `-D warnings` for the crates you touched, and only the tests for
   what you changed: select them by the test modules that cover the changed

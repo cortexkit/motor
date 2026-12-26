@@ -142,18 +142,19 @@ if os.environ.get('EXECUTE_REMOTE'):
         self.assertEqual(self.commands("ck"), [])
 
     def test_all_remote_lanes_start_in_parallel_and_report_failure(self):
-        result = self.run_gate(EXPECT_PARALLEL="6", FAIL_LANE="windows-clippy")
+        result = self.run_gate(EXPECT_PARALLEL="7", FAIL_LANE="windows-clippy")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        for lane in ("linux-lint", "linux-tests", "mixed-version", "musl", "script-tests"):
+        for lane in ("linux-lint", "linux-tests", "mixed-version", "musl", "script-tests", "macos-clippy"):
             self.assertIn(f"gate {lane} PASS", result.stdout)
         self.assertIn("gate windows-clippy FAIL exit=8", result.stdout)
-        self.assertEqual(len(self.commands("ck")), 6)
+        self.assertEqual(len(self.commands("ck")), 7)
         sizes = {Path(c[c.index("--cwd") + 1]).name: c[4] for c in self.commands("ck")}
         for command in self.commands("ck"):
             self.assertEqual(command[1:4], ["motor", "run", "--vcpus"])
         # No parallel lane holds 16 slots; the script tests need only 4.
         self.assertEqual(sizes, {"linux-tests": "8", "linux-lint": "8", "mixed-version": "8",
-                                 "musl": "8", "windows-clippy": "8", "script-tests": "4"})
+                                 "musl": "8", "windows-clippy": "8", "script-tests": "4",
+                                 "macos-clippy": "4"})
         # Only the old-client check downloads; every other lane stays offline.
         online = [c for c in self.commands("ck") if "--net" in c]
         self.assertEqual([Path(c[c.index("--cwd") + 1]).name for c in online], ["mixed-version"])
@@ -232,10 +233,24 @@ if os.environ.get('EXECUTE_REMOTE'):
               for probe in ("hyperv-spike", "hyperv-hvsock")),
         ])
 
+    def test_a_gate_started_on_a_mac_compiles_nothing_there(self):
+        self.tool("uname", "#!/bin/sh\necho Darwin\n")
+        for mode in ((), ("--serial",)):
+            with self.subTest(mode=mode):
+                self.trace.unlink(missing_ok=True)
+                result = self.run_gate(*mode)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual({command[1] for command in self.commands("cargo")}, {"fmt", "metadata"})
+                macos = [c for c in self.commands("ck") if "cargo clippy -p motor-runner -p motor-macvm" in c[-1]]
+                self.assertEqual(len(macos), 1)
+                self.assertEqual(macos[0][macos[0].index("--platform") + 1], "macos")
+                # Every other job stays on Linux.
+                self.assertEqual(sum("--platform" in c for c in self.commands("ck")), 1)
+
     def test_macos_clippy_checks_the_server_agent(self):
         # Its log handling on a Mac compiles nowhere else.
         self.tool("uname", "#!/bin/sh\necho Darwin\n")
-        result = self.run_gate("--lane", "macos-clippy")
+        result = self.run_gate("--lane", "macos-clippy", EXECUTE_REMOTE="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         [clippy] = [command for command in self.commands("cargo") if command[1] == "clippy"]
         self.assertIn("motor-host", clippy)

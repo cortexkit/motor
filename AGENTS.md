@@ -18,8 +18,11 @@ what an agent working here must do.
   ```
 
 - Run Cargo gates serially, one at a time.
-- Run Linux-safe gates on the remote Linux runner when one is available. Do not
-  report a macOS fallback as Linux evidence. Keep Darwin builds and tests local.
+- Builds, tests, clippy and type checks always run on the build servers: Linux by
+  default, `ck motor run --platform macos` or `--platform windows` for code that
+  only those systems compile. Nothing compiles or tests on the machine you work
+  on; formatting and small Python scripts may run there. Do not report one
+  system's result as another's.
 - Linux scratch needs a reflink-capable filesystem (XFS), not ext4 `/tmp`; point
   `TMPDIR` at it.
 - Record `rustc --version`, `cargo --version` and `cargo nextest --version`, and
