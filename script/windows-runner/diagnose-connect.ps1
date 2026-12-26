@@ -19,6 +19,7 @@ foreach ($path in @('C:\ProgramData', $Root, "$Root\bin", "$Root\state", "$Root\
     if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Reparse directory refused: $path" }
 }
 Import-Module Hyper-V
+. "$Root\bin\accounts.ps1"
 . "$Root\bin\parent-identity.ps1"
 . "$Root\bin\service-definition.ps1"
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null

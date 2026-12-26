@@ -34,12 +34,13 @@ def create(root):
     root = Path(root).absolute()
     root.mkdir(mode=0o700)
     sibling, workspace = root / "sibling", root / "workspace"
-    put(sibling, "Cargo.toml", '[package]\nname="motor-qualification-sibling"\nversion="1.0.0"\nedition="2024"\n')
+    # These are independent crates even when the scratch root is inside a checkout.
+    put(sibling, "Cargo.toml", '[workspace]\n[package]\nname="motor-qualification-sibling"\nversion="1.0.0"\nedition="2024"\n')
     put(sibling, "src/lib.rs", 'pub fn answer() -> u32 { 42 }\n')
     put(sibling, "package.json", json.dumps({"name": "motor-qualification-sibling", "version": "1.0.0", "main": "index.js"}) + "\n")
     put(sibling, "index.js", 'module.exports = 42;\n')
     commit(sibling)
-    put(workspace, "Cargo.toml", '[package]\nname="motor-macos-qualification"\nversion="1.0.0"\nedition="2024"\n[dependencies]\nmotor-qualification-sibling={path="../sibling"}\n')
+    put(workspace, "Cargo.toml", '[workspace]\n[package]\nname="motor-macos-qualification"\nversion="1.0.0"\nedition="2024"\n[dependencies]\nmotor-qualification-sibling={path="../sibling"}\n')
     put(workspace, "src/lib.rs", '#[test] fn sibling_is_used() { assert_eq!(motor_qualification_sibling::answer(), 42); }\n')
     put(workspace, "package.json", json.dumps({"name": "motor-macos-qualification", "dependencies": {
         "motor-qualification-sibling": "file:../sibling", "@esbuild/darwin-arm64": "0.25.5"}}) + "\n")
