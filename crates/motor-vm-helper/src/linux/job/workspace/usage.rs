@@ -88,7 +88,7 @@ pub(crate) fn exclusive_bytes(file: &File) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom, Write};
 
     #[test]
     fn sparse_and_shared_reflink_extents_are_not_exclusive_until_overwritten() {

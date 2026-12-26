@@ -1,5 +1,31 @@
 use super::*;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::{
+    ffi::{CString, OsStr},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+};
+
+const STAGING_PREFIX: &str = ".seed-";
+
+/// Whether a directory in the workspace root is a disk that was never published.
+pub(super) fn is_staging(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.starts_with(STAGING_PREFIX))
+}
+
+/// Creates an empty directory beside the disks to build a new one in. Disk
+/// names never start with a dot, and startup removes what a crash leaves behind.
+pub(super) fn staging_directory(root: &Path) -> Result<String> {
+    let mut random = [0u8; 16];
+    if unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) }
+        != random.len() as isize
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let staging = format!("{STAGING_PREFIX}{:032x}", u128::from_ne_bytes(random));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join(&staging))?;
+    Ok(staging)
+}
 
 // Keep the caller's order, including ties. u128 also covers st_blocks * 512
 // and the weighted comparison without overflowing at u64::MAX blocks.
@@ -75,15 +101,8 @@ fn stage(
     source: &File,
     grant: Option<&crate::cache_write::Grant>,
 ) -> Result<String> {
-    let mut random = [0u8; 16];
-    if unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) }
-        != random.len() as isize
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let staging = format!(".seed-{:032x}", u128::from_ne_bytes(random));
+    let staging = staging_directory(root)?;
     let path = root.join(&staging);
-    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
     let result = (|| -> Result<()> {
         let disk = OpenOptions::new()
             .write(true)
@@ -116,12 +135,12 @@ fn stage(
     Ok(staging)
 }
 
-fn publish(root: &Path, staging: &str, id: &str) -> Result<()> {
+pub(super) fn publish(root: &Path, staging: &str, id: &str) -> Result<()> {
     let root = File::open(root)?;
     let staging = CString::new(staging).unwrap();
     let id = CString::new(id).unwrap();
     // Admission serializes helper operations; NOREPLACE also preserves any
-    // destination created outside the helper while the clone was in progress.
+    // destination created outside the helper while the disk was being built.
     if unsafe {
         libc::renameat2(
             root.as_raw_fd(),

@@ -1,5 +1,4 @@
 use super::*;
-use std::{ffi::CString, io::Write};
 mod usage;
 pub(super) use usage::exclusive_bytes;
 mod fork;
@@ -13,6 +12,11 @@ pub(super) fn validate_registries(root: &Path) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        // An unfinished disk was never published, so whatever a crash left in
+        // it must not keep the helper from starting. `finish_deletions` removes it.
+        if fork::is_staging(&entry.file_name()) {
             continue;
         }
         let path = entry.path().join("registry.json");
@@ -170,7 +174,7 @@ pub(super) fn finish_deletions(root: &Path) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name.to_str().is_some_and(|n| n.starts_with(".seed-")) {
+        if fork::is_staging(&name) {
             trusted_directory(&entry.path())?;
             std::fs::remove_dir_all(entry.path())?;
             continue;
@@ -250,47 +254,44 @@ pub(super) fn create_bound(
         ));
     }
     trusted_directory(root)?;
-    let parent = File::open(root)?;
-    let name = CString::new(request.workspace_disk_id.as_str()).unwrap();
-    // Never repair or overwrite an existing/partial directory: its role may
-    // already have protected a disk used by a different class of VM.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+    // Build the disk aside and publish it complete, so that a crash or a full
+    // filesystem leaves nothing under the disk's own name.
+    let staging = fork::staging_directory(root)?;
+    let result = (|| -> Result<()> {
+        let parent = File::open(root)?;
+        let dir = fs::beneath(
+            parent.as_raw_fd(),
+            &staging,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )?;
+        let disk = fs::beneath(
+            dir.as_raw_fd(),
+            "workspace.img",
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )?;
+        disk.set_len(request.size_bytes)?;
+        disk.sync_all()?;
+        tenant::durable_write(
+            &root.join(&staging).join("registry.json"),
+            &serde_json::to_vec(&Workspace {
+                workspace_key_hash: binding(&request.account, role, grant),
+                account: request.account.clone(),
+                workspace_disk_id: request.workspace_disk_id.clone(),
+                role,
+            })
+            .map_err(|e| Error(e.to_string()))?,
+        )?;
+        dir.sync_all()?;
+        // Never repair or overwrite an existing/partial directory: its role may
+        // already have protected a disk used by a different class of VM.
+        fork::publish(root, &staging, &request.workspace_disk_id)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(root.join(&staging));
     }
-    parent.sync_all()?;
-    let dir = fs::beneath(
-        parent.as_raw_fd(),
-        &request.workspace_disk_id,
-        libc::O_RDONLY | libc::O_DIRECTORY,
-        0,
-    )?;
-    let disk = fs::beneath(
-        dir.as_raw_fd(),
-        "workspace.img",
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-        0o600,
-    )?;
-    disk.set_len(request.size_bytes)?;
-    disk.sync_all()?;
-    let mut registry = fs::beneath(
-        dir.as_raw_fd(),
-        "registry.json",
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        0o600,
-    )?;
-    registry.write_all(
-        &serde_json::to_vec(&Workspace {
-            workspace_key_hash: binding(&request.account, role, grant),
-            account: request.account,
-            workspace_disk_id: request.workspace_disk_id,
-            role,
-        })
-        .map_err(|e| Error(e.to_string()))?,
-    )?;
-    registry.sync_all()?;
-    dir.sync_all()?;
-    parent.sync_all()?;
-    Ok(())
+    result
 }
 
 #[cfg(all(test, feature = "linux-root-tests"))]
@@ -354,6 +355,50 @@ mod tests {
             serde_json::from_slice(&std::fs::read(root.join("disk-3/registry.json")).unwrap())
                 .unwrap();
         assert_eq!(host.role, job::WorkspaceRole::Job);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn isolated_interrupted_workspace_creation_never_blocks_a_retry_or_the_next_start() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let base = super::super::tests::scratch();
+        let jobs = super::super::tests::machine(&base);
+        let root = jobs.workspaces.clone();
+        let request = |disk: &str, size_bytes| job::CreateWorkspace {
+            cache_write_job_id: None,
+            account: "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            workspace_disk_id: disk.into(),
+            size_bytes,
+        };
+        create(&root, request("other", 4096), job::WorkspaceRole::Job).unwrap();
+        // No file can be this long, so creation fails after its first files.
+        assert!(create(&root, request("disk-1", 1 << 63), job::WorkspaceRole::Job).is_err());
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), ["other"]);
+        create(&root, request("disk-1", 4096), job::WorkspaceRole::Job).unwrap();
+
+        // The helper died while it wrote the registry of an unpublished disk.
+        let staging = fork::staging_directory(&root).unwrap();
+        std::fs::write(root.join(&staging).join("registry.json"), b"{\"acc").unwrap();
+        jobs.reconcile().unwrap();
+        assert_eq!(names(), ["disk-1", "other"]);
+
+        // A damaged disk under its own name still stops the start, untouched.
+        std::fs::write(root.join("disk-1/registry.json"), b"{\"acc").unwrap();
+        assert!(jobs.reconcile().is_err());
+        assert!(create(&root, request("disk-1", 4096), job::WorkspaceRole::Job).is_err());
+        assert_eq!(
+            std::fs::read(root.join("disk-1/registry.json")).unwrap(),
+            b"{\"acc"
+        );
+        assert_eq!(names(), ["disk-1", "other"]);
         std::fs::remove_dir_all(base).unwrap();
     }
 
