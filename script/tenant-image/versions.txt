@@ -39,7 +39,7 @@
     "script/runner/sysctl/60-motor-inotify.conf": "2ddb7e2127e6c2c04d2d4c96293e12b39f29a81e58adac0c1a3eb8d432b7b9f4",
     "script/boat-image/install.py": "dcfed84a8e8e353782e383007c3dc40e7f0d6ac555abc992f3650bc9e70659cb",
     "script/runner/motor_network_ready.py": "b88f38aea384ceda593059d4e33a086164561e486cadb408e9bcd724af8989e5",
-    "script/tenant-image/guest/root_paths.py": "2de3c028f009f8e77abe3524fcbbae589b47fd32d5a6af8ab1f55240d0a33c3d"
+    "script/tenant-image/guest/root_paths.py": "9081e13c32b2cf0143768001fe1c0f6f757e1e11583bfb51d0f44966148205ae"
   },
   "captured_at": "2026-10-17T08:17:09+00:00",
   "rust_default": "1.100.0",

@@ -1084,62 +1084,8 @@ elif name in ("truncate", "mkfs.ext4"):
 
 
 root_paths = guest.root_paths
-qualification = module("hosted_qualify", HERE / "guest/hosted_qualify.py")
-discard = module("discard_fixture", HERE / "discard_fixture.py")
 BOAT = HERE.parent / "boat-image"
 INSTALL_TOOLS = HERE.parent / "runner/install-tools.sh"
-
-
-class DiscardTests(unittest.TestCase):
-    def test_isolated_discard_host_threshold_is_at_least_900_mib(self):
-        before = 2 * 1024**3
-        self.assertEqual(900 * 1024**2, discard.assert_reclaimed(before, before - 900 * 1024**2))
-        for after in [before, before - 900 * 1024**2 + 1, before + 1024]:
-            with self.assertRaisesRegex(RuntimeError, "discard reclaimed"):
-                discard.assert_reclaimed(before, after)
-
-    def test_isolated_discard_measures_host_allocated_blocks_not_file_length(self):
-        with tempfile.TemporaryDirectory() as directory:
-            disk = Path(directory) / "disk.img"
-            with disk.open("wb") as file:
-                file.truncate(600 * 1024**3)
-            self.assertEqual(disk.stat().st_blocks * 512, discard.allocated(disk))
-            self.assertLess(discard.allocated(disk), disk.stat().st_size)
-
-    def test_isolated_discard_guest_cold_and_warm_use_measurement_barriers(self):
-        for phase in ("cold", "warm"):
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                events = []
-
-                def run(argv, **kwargs):
-                    events.append(argv)
-                    self.assertTrue(kwargs["check"])
-                    if argv[0] == "dd":
-                        self.assertIn("count=1024", argv)
-                        self.assertIn("bs=1048576", argv)
-                        self.assertIn("conv=fsync", argv)
-                        (root / "qualification-discard.bin").write_bytes(b"allocated fixture")
-                    if argv[0] == "fstrim":
-                        self.assertFalse((root / "qualification-discard.bin").exists())
-
-                discard.guest_cycle(phase, tenant=root, workspace=root, run=run,
-                                    wait=lambda path: events.append(path.name),
-                                    emit=lambda line, **kw: events.append(line))
-                expected = (["discard-warm-start"] if phase == "warm" else []) + [
-                    ["dd", "if=/dev/zero", f"of={root / 'qualification-discard.bin'}", "bs=1048576", "count=1024", "conv=fsync"],
-                    f"DISCARD {phase} allocated", f"discard-{phase}-measured",
-                    ["sync", "-f", str(root)], ["fstrim", "--verbose", str(root)], f"DISCARD {phase} trimmed"]
-                self.assertEqual(expected, events)
-
-    def test_isolated_discard_control_changes_only_tenant_discard(self):
-        requests = [("/drives/tenant", dict(drive_id="tenant", discard=True, io_engine="Sync")),
-                    ("/drives/rootfs", dict(drive_id="rootfs", is_read_only=True))]
-        controlled = discard.without_discard(requests)
-        self.assertEqual(False, controlled[0][1]["discard"])
-        self.assertEqual("Sync", controlled[0][1]["io_engine"])
-        self.assertEqual(requests[1], controlled[1])
-        self.assertTrue(requests[0][1]["discard"])
 
 
 def unit_paths(unit):
@@ -1298,8 +1244,7 @@ class RootPathTests(unittest.TestCase):
         def covered(path, roots):
             return any(path == root or path.startswith(root + "/") for root in roots)
 
-        tenant = [path for name in ("motor-tenant-agent.service", "motor-qualification.service")
-                  for path in unit_paths(HERE / "guest" / name)]
+        tenant = unit_paths(HERE / "guest/motor-tenant-agent.service")
         boat = unit_paths(BOAT / "motor-boat.service")
         self.assertIn("/usr/local/lib/motor/cargo/bin", tenant)
         self.assertIn("/home/ubuntu/.rustup", boat)
@@ -1308,14 +1253,11 @@ class RootPathTests(unittest.TestCase):
                 with self.subTest(image=name, path=path):
                     self.assertTrue(covered(path, roots))
 
-    def test_tenant_units_run_nothing_from_the_bound_workspace_roots(self):
-        # The tenant agent binds the tenant's /home and /Users over the image's
-        # before the runner starts; a tool the image placed there vanishes.
-        for name in ("motor-tenant-agent.service", "motor-qualification.service"):
-            for path in unit_paths(HERE / "guest" / name):
-                with self.subTest(unit=name, path=path):
-                    self.assertFalse(any(path == root or path.startswith(root + "/")
-                                         for root in ("/home", "/Users")))
+    def test_job_runner_unit_runs_nothing_from_workspace_roots(self):
+        for path in unit_paths(HERE / "guest/motor-tenant-agent.service"):
+            with self.subTest(path=path):
+                self.assertFalse(any(path == root or path.startswith(root + "/")
+                                     for root in ("/home", "/Users")))
         for root in root_paths.TENANT_ROOTS:
             self.assertFalse(root.startswith(("/home", "/Users")), root)
 
@@ -1373,15 +1315,11 @@ class RootPathTests(unittest.TestCase):
                 self.assertEqual(metadata.st_mode & 0o7777, 0o755)
                 self.assertEqual(metadata.st_uid, os.geteuid())
 
-    def test_qualification_probe_fails_a_drifted_guest_and_passes_a_clean_one(self):
-        with mock.patch("builtins.print") as printed:
-            qualification.root_path_probe(self.image, self.owner)
-        self.assertEqual(printed.call_args.args[0], qualification.ROOT_PATHS)
+    def test_recipe_path_check_rejects_drift_and_accepts_a_clean_image(self):
+        self.assertEqual(root_paths.require(root_paths.TENANT_ROOTS, self.image, self.owner)["offender_count"], 0)
         self.image.joinpath("usr/local/include").chmod(0o775)
-        with mock.patch("builtins.print") as printed, self.assertRaisesRegex(RuntimeError, "usr/local/include: mode=0775"):
-            qualification.root_path_probe(self.image, self.owner)
-        evidence = json.loads(printed.call_args_list[0].args[0].split(" ", 1)[1])
-        self.assertEqual(evidence["offender_count"], 1)
+        with self.assertRaisesRegex(ValueError, "usr/local/include: mode=0775"):
+            root_paths.require(root_paths.TENANT_ROOTS, self.image, self.owner)
 
 
 if __name__ == "__main__":

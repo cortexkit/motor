@@ -1,131 +1,59 @@
 #!/usr/bin/env python3
-"""Render the configuration files of a hosted-runners host.
-
-install.sh calls this to produce, on stdout, the exact bytes it installs:
-
-  host --host-id ID [--port N] [--mode tenant|per_job] [--per-job-settings FILE]
-                                     /etc/motor-host/host.json
-  helper --uid UID --gid GID [--installed RECORD]
-                                    /etc/motor-vm-helper.json, its slot CPUs
-                                    taken from the installed tenant record
-   tenant --sub S [--disk-quota-gib N] [--template FILE] [--installed RECORD]
-                                    the provision.py operator JSON for tenant 1:
-                                    the installed record when there is one,
-                                    the tenant-1.json template on a first install
-  public-ip                         the one global IPv4 address of this machine
-
-one check of the installed state, which install.sh --check and --start run:
-
-  check-installed --uid UID --gid GID
-                                    the installed tenant record, its helper
-                                    registry entry, the helper config, the host
-                                    capacity inputs and the jobs slice agree,
-                                    and no resize is pending; it also names
-                                    the remote cache files install put on the
-                                    tenant disk (names and modes only)
-
-and one operator query, which reads motor-host's admin socket as root:
-
-  runner-log --tenant T --since TIME [--until TIME] [--job UUID]
-                                    the tenant runner's journal for a window,
-                                    redacted in the guest to the runner's own
-                                    labels, counters and job ids
-
-The machine-specific facts (CPU layout, account ranges, install paths) are
-constants here, beside their reasons, so test_hosted_host.py can check them
-against each other, against install.sh and against the Rust config structs
-that read the rendered files.
-"""
+"""Render and check a hosted Linux server's configuration and issue admin commands."""
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+import fcntl
 import importlib.util
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-TENANT_FILE = HERE / "tenant-1.json"
 
-# The host id and the tenant's broker subject are not here: this repository is
-# public, so they are install.sh arguments and live only in the server's configs.
 PORT = 8443
 GIB = 1024**3
 RESOLVERS = ["1.1.1.1", "9.9.9.9"]
 FIRECRACKER = Path("/usr/local/lib/firecracker/1.17.0")
-# docs/linux-microvm.md installs the helper under /usr/local/libexec.
-HELPER_BINARY = Path("/usr/local/libexec/motor-vm-helper")
-HOST_BINARY = Path("/usr/local/bin/motor-host")
 KEY_DIR = Path("/etc/motor-host/keys")
 SIGNING_KEY = KEY_DIR / "host-signing.key"
 TLS_CERT = KEY_DIR / "tls.crt"
 TLS_KEY = KEY_DIR / "tls.key"
 JOURNAL_DIR = Path("/var/lib/motor-host")
 ADMIN_SOCKET = Path("/run/motor-host/admin.sock")
-BINDINGS = Path("/etc/motor-host/tenants.json")
+HELPER_SOCKET = Path("/run/motor-vm-helper.sock")
 REGISTRY = Path("/etc/motor-vm-helper/tenants")
 STORAGE = Path("/var/lib/motor-vm")
-# The installed provisioning record of tenant 1 (provision.py's PROVISION
-# directory) and the helper config install.sh writes.
-TENANT_RECORD = Path("/etc/motor-host/provision/tenant-1.json")
 HELPER_CONFIG = Path("/etc/motor-vm-helper.json")
 
-# When capacity.json budgets memory for a Windows VM, it owns cores 12-15
-# (threads 12-15 and 28-31), which must stay clear of hosted work.
-WINDOWS_CPUS = "12-15,28-31"
-ONLINE_CPUS = Path("/sys/devices/system/cpu/online")
-
-# The helper's job slots are unused on a hosted host (motor-host only sends
-# tenant operations), but its config requires at least one. These are the
-# values qualification ran the helper with on this machine; the slot account
-# uid 290000 and the one-uid job range keep clear of tenant uids 400000+.
-SLOT_UID_BASE = 290000
-JOB_ACCOUNT_RANGE = {"base": 300000, "count": 1}
+CAPACITY = Path("/etc/motor-host/capacity.json")
+MEMINFO = Path("/proc/meminfo")
+JOBS_DROP_IN = Path("/etc/systemd/system/motor-jobs.slice.d/50-capacity.conf")
+U64_MAX = 2**64 - 1
+# Old registry records without a page-cache allowance used 8 GiB.
+DEFAULT_PAGE_CACHE_MIB = 8192
+CAPACITY_KEYS = {"windows_vm_bytes", "host_reserve_bytes", "jobs_min_bytes", "storage_margin_bytes",
+                 "growth_allowance_bytes", "tenant_memory_reserve_bytes"}
 
 
-def cpus(text: str) -> set[int]:
-    result = set()
-    for part in text.split(","):
-        bounds = [int(n) for n in part.split("-")]
-        result.update(range(bounds[0], bounds[-1] + 1))
-    return result
 
 
-def check_host_cpus(cpuset: str, capacity: dict) -> None:
-    selected = cpus(cpuset)
-    if capacity["windows_vm_bytes"] > 0 and selected & cpus(WINDOWS_CPUS):
-        raise ValueError(f"tenant cpuset {cpuset} overlaps the Windows VM's CPUs {WINDOWS_CPUS}")
-    try:
-        online = cpus(ONLINE_CPUS.read_text().strip())
-    except (OSError, ValueError) as error:
-        raise ValueError(f"cannot read online host CPUs from {ONLINE_CPUS}: {error}") from error
-    missing = selected - online
-    if missing:
-        ids = ",".join(map(str, sorted(missing)))
-        raise ValueError(f"tenant cpuset {cpuset} names CPUs that are not online: {ids}")
-
-
-def host_config(host_id: str, port: int = PORT, mode: str = "tenant",
-                per_job_settings: Path | None = None) -> dict:
-    """/etc/motor-host/host.json. motor-host refuses unknown keys, so this is every
-    key it reads, with none of the qualification-only fake_broker_url."""
+def host_config(host_id: str, port: int, per_job: dict) -> dict:
+    """Render the configuration for a Linux host running one VM per job."""
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", host_id):
         raise ValueError("host_id must match [A-Za-z0-9._-]{1,64}")
     if not 1024 < port <= 65535:
         raise ValueError("host agent port must be 1025-65535: the agent has no bind capability")
-    if mode not in ("tenant", "per_job"):
-        raise ValueError("mode must be tenant or per_job")
-    if mode == "tenant" and per_job_settings is not None:
-        raise ValueError("--per-job-settings requires --mode per_job")
-    config = {
+    return {
         "host_id": host_id,
         # IPv4 only: the broker endpoint and the firewall exception are IPv4.
         "listen": f"0.0.0.0:{port}",
@@ -133,244 +61,271 @@ def host_config(host_id: str, port: int = PORT, mode: str = "tenant",
         "private_key": str(TLS_KEY),
         "host_signing_key": str(SIGNING_KEY),
         "journal_dir": str(JOURNAL_DIR),
-        "helper_socket": "/run/motor-vm-helper.sock",
-        "registry_dir": str(REGISTRY),
-        "bindings": str(BINDINGS),
+        "helper_socket": str(HELPER_SOCKET),
         "resolvers": RESOLVERS,
         "admin_socket": str(ADMIN_SOCKET),
         # The bind mount whose every ancestor is root-owned, which the helper also
         # uses; /srv/build/vm, its source, sits under an unprivileged-owned parent.
         "storage": str(STORAGE),
+        "mode": "per_job",
+        "per_job": per_job,
     }
-    if mode == "per_job":
-        if per_job_settings is None:
-            raise ValueError("per_job mode requires --per-job-settings (no defaults)")
-        config["mode"] = mode
-        # motor-host check-config validates the complete object with the same
-        # typed settings, storage growth bounds and online CPU bounds used at startup.
-        config["per_job"] = json.loads(per_job_settings.read_text())
-    return config
 
 
 def render_json(value) -> str:
-    """The bytes install.sh installs for a rendered config: two-space JSON and a
-    newline, the layout provision.py also uses when it rewrites these files."""
     return json.dumps(value, indent=2) + "\n"
 
 
-def read_record(path: Path) -> dict:
-    """An installed tenant provisioning record."""
-    try:
-        record = json.loads(Path(path).read_text())
-    except (OSError, ValueError) as error:
-        raise ValueError(f"cannot read the installed tenant record {path}: {error}") from error
-    if not isinstance(record, dict):
-        raise ValueError(f"the installed tenant record {path} is not a JSON object")
-    return record
+def read_object(path: Path) -> dict:
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return value
 
 
-def helper_config(uid: int, gid: int, uplink: str, public_ipv4: str, tenant: dict | None = None,
-                  *, capacity: dict | None = None) -> dict:
-    """/etc/motor-vm-helper.json admitting only the motor-host account.
-
-    Its slot CPUs are the tenant's cpuset: the installed record's when one is
-    given, so a resize that moved the tenant (and rewrote this file) is kept,
-    and the template's on a first install."""
-    network = load_network_policy().checked_settings({'uplink': uplink, 'public_ipv4': public_ipv4})
-    if tenant is None:
-        tenant = read_record(TENANT_FILE)
+def helper_config(host_id, uid, gid, uplink, public_ip, job_vms, per_job, capacity, jwks_url=None):
     if uid <= 0 or gid <= 0:
         raise ValueError("the host agent account must not be root")
-    if not isinstance(tenant.get("cpuset"), str):
-        raise ValueError("the tenant record has no cpuset")
-    host_capacity: dict = load_provision().read_capacity() if capacity is None else capacity
-    check_host_cpus(tenant["cpuset"], host_capacity)
-    images = STORAGE / "images"
-    # Absent files the helper never opens: they are read only when a job slot
-    # starts, and no client of this helper asks for one.
-    unused = {"vmstate": str(images / "job.vmstate"), "rootfs": str(images / "rootfs"),
-              "memory": str(images / "job.memory"), "record": str(images / "job.record.json")}
-    return {
-        **network,
-        "allowed_uids": [uid],
-        "socket_gid": gid,
-        "uid_base": SLOT_UID_BASE,
-        "job_account_range": JOB_ACCOUNT_RANGE,
-        "slots": [{"cpus": tenant["cpuset"], "mems": "0", "cpu_max": "100000 100000",
-                   "memory_max": 1024**3, "io_weight": 10, "io_max": None}],
-        "jailer": str(FIRECRACKER / "jailer"),
-        "firecracker": str(FIRECRACKER / "firecracker"),
-        "job_snapshot": unused,
-        "scan_snapshot": unused,
-        "hugepages_per_slot": 1,
-        "agent_port": 52,
-        "proxy_port": 53,
+    if not isinstance(job_vms, dict):
+        raise ValueError("job_vms must be a JSON object")
+    for key in ("uid_base", "uid_count", "memory_max_bytes", "workspace_disk_max_bytes"):
+        if not u64(job_vms.get(key), f"job_vms.{key}"):
+            raise ValueError(f"job_vms.{key} must be positive")
+    if job_vms["workspace_disk_max_bytes"] < u64(per_job.get("workspace_disk_cap_bytes"),
+                                               "per_job.workspace_disk_cap_bytes"):
+        raise ValueError("job_vms.workspace_disk_max_bytes is below per_job.workspace_disk_cap_bytes")
+    memory = job_vms["memory_max_bytes"] + capacity["host_reserve_bytes"] + capacity["windows_vm_bytes"]
+    if memory > memtotal_bytes():
+        raise ValueError("job_vms.memory_max_bytes and host/Windows memory reserves exceed MemTotal")
+    network = load_network_policy().checked_settings({"uplink": uplink, "public_ipv4": public_ip})
+    config = {
+        **network, "host_id": host_id, "allowed_uids": [uid], "socket_gid": gid,
+        "jailer": str(FIRECRACKER / "jailer"), "firecracker": str(FIRECRACKER / "firecracker"),
+        "job_vms": job_vms,
     }
-
-
-def validate_tenant(config: dict, provision=None, *, capacity: dict | None = None) -> None:
-    """provision.py's own checks, plus this machine's: the cpuset avoids the
-    Windows VM's CPUs when present and exists on this host, and the resolvers
-    are the host agent's."""
-    provision = load_provision() if provision is None else provision
-    try:
-        provision.checked(config)
-    except (KeyError, TypeError) as error:
-        raise ValueError(f"invalid tenant record: {error!r}") from error
-    host_capacity: dict = provision.read_capacity() if capacity is None else capacity
-    check_host_cpus(config["cpuset"], host_capacity)
-    if config["resolvers"] != RESOLVERS:
-        raise ValueError("tenant resolvers must match the host agent's")
-
-
-def tenant_config(sub: str, disk_quota_gib: int | None = None, image_version: str | None = None,
-                  installed: Path | None = None, template: Path | None = None) -> dict:
-    """The provision.py operator JSON for tenant 1, validated by provision.py.
-
-    With an installed record, that record is the result: its sizing may have
-    been changed by provision.py resize and its image by switch-image, and
-    reinstalling must not put the template's values back. The template
-    applies only to a first install."""
-    if installed is not None:
-        if disk_quota_gib is not None or image_version is not None or template is not None:
-            raise ValueError("the installed tenant record keeps its sizing and image; change them with "
-                             "provision.py resize or switch-image, not the installer")
-        config = read_record(installed)
-        if config.get("sub") != sub:
-            raise ValueError(f"--tenant-sub differs from the subject in the installed record {installed}")
-    else:
-        config = read_record(TENANT_FILE if template is None else template)
-        config["sub"] = sub
-        if image_version is not None:
-            config["image_version"] = image_version
-        if disk_quota_gib is not None:
-            config["disk_quota_bytes"] = disk_quota_gib * 1024**3
-    validate_tenant(config)
+    if jwks_url is not None:
+        config["jwks_url"] = jwks_url
     return config
 
 
-def registry_disagreements(record: dict, registry: dict, provision) -> list[str]:
-    """Fields where the helper registry entry is not what provision.py writes
-    for this record: every field the two share, the registry's disk paths, and
-    a field (such as max_weight) present in only one of them."""
-    current = provision.checked(record)
-    expected = {name: value for name, value in current.items() if name not in provision.PROVISION_ONLY}
-    if "account" in registry:
-        expected["account"] = current["sub"]
-    home = provision.ROOT / "tenants" / current["tenant"]
-    expected.update({name: str(home / leaf) for name, leaf in provision.REGISTRY_PATHS.items()})
-    missing = object()
-    return sorted(name for name in set(registry) | set(expected)
-                  if registry.get(name, missing) != expected.get(name, missing))
+def render_helper(args):
+    current = {}
+    if HELPER_CONFIG.exists() or HELPER_CONFIG.is_symlink():
+        trusted(HELPER_CONFIG)
+        current = read_object(HELPER_CONFIG)
+    if args.job_vm_settings is not None:
+        job_vms = read_object(args.job_vm_settings)
+    else:
+        job_vms = current.get("job_vms")
+        if job_vms is None:
+            raise ValueError("--job-vm-settings is required when the installed helper has no job_vms settings")
+    jwks_url = args.jwks_url if args.jwks_url is not None else current.get("jwks_url")
+    return helper_config(args.host_id, args.uid, args.gid, args.uplink, args.public_ip,
+                         job_vms, read_object(args.per_job_settings), read_capacity(), jwks_url)
 
 
-def remote_cache_report(record: dict, provision) -> str:
-    """Which of the tenant runner's remote compile cache files provision.py
-    installed, with their modes; never their contents, which hold the keys.
+def verify_installed(installed, expected):
+    current = read_object(installed)
+    reference = read_object(expected)
+    if {key: current.get(key) for key in reference} != reference:
+        raise ValueError(f"{installed} differs from the configuration rendered for this host")
 
-    The files live on the tenant disk, which the host never mounts after
-    install, so this reads the manifest install wrote beside the disk. Image
-    switches and resizes keep the disk, and so the files. Raises ValueError
-    when the record turns the cache on but the manifest is missing or names
-    other files or modes than the runner requires."""
-    if not record.get("remote_cache"):
-        return "remote cache: off"
-    path = provision.ROOT / "tenants" / provision.component(record["tenant"]) / provision.REMOTE_CACHE_MANIFEST
+
+def run(*args):
+    return subprocess.run([str(a) for a in args], check=True, capture_output=True, text=True, timeout=300)
+
+
+def u64(value, name):
+    if type(value) is not int or not 0 <= value <= U64_MAX:
+        raise ValueError(f"{name} must be a nonnegative u64 integer")
+    return value
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate capacity.json key: {key}")
+        result[key] = value
+    return result
+
+
+def read_capacity():
     try:
-        manifest = json.loads(path.read_text())
+        fd = os.open(CAPACITY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd) as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+                raise ValueError("capacity.json must be a root-owned regular file, not group/world-writable")
+            capacity = json.load(source, object_pairs_hook=unique_object)
     except (OSError, ValueError) as error:
-        raise ValueError(f"the record turns the remote cache on, but {path} cannot be read: {error}") from error
-    expected = {name: f"{mode:04o}" for name, mode in provision.REMOTE_CACHE_FILES.items()}
-    if (not isinstance(manifest, dict) or set(manifest) - set(expected)
-            or not provision.REMOTE_CACHE_REQUIRED <= set(manifest)
-            or any(manifest[name] != expected[name] for name in manifest)):
-        raise ValueError(f"{path} does not list config.json and read-key (and at most write-key) "
-                         "with the runner's modes")
-    write = (f"write-key {manifest['write-key']}, so the tenant fills its own cache" if "write-key" in manifest
-             else "no write-key, so the tenant reads the cache and never fills it")
-    return (f"remote cache: config.json {manifest['config.json']}, read-key {manifest['read-key']}, {write}; "
-            "installed on the tenant disk at provisioning and kept by switch-image and resize")
+        raise ValueError(f"invalid capacity.json: {error}") from error
+    if type(capacity) is not dict or set(capacity) != CAPACITY_KEYS:
+        raise ValueError("capacity.json must contain exactly the six capacity keys")
+    for key, value in capacity.items():
+        u64(value, f"capacity.json {key}")
+    jobs_slice_limits(capacity)
+    return capacity
 
 
-def check_installed(uid: int, gid: int, record_path: Path = TENANT_RECORD, helper_path: Path = HELPER_CONFIG,
-                    provision=None) -> list[str]:
-    """Every problem with the installed tenant state; empty when it is sound.
+def memtotal_bytes():
+    try:
+        text = MEMINFO.read_text()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read MemTotal: {error}") from error
+    matches = re.findall(r"^MemTotal:\s+([0-9]+) kB\s*$", text, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("missing or malformed MemTotal in /proc/meminfo")
+    return u64(int(matches[0]) * 1024, "MemTotal conversion")
 
-    The installed record, not the template, is the reference: a tenant
-    resized by provision.py passes as long as its record, its helper registry
-    entry and the helper config agree with each other and with this host.
-    """
-    provision = load_provision() if provision is None else provision
-    problems = []
 
-    def check(label, action):
+def minimum_memory_headroom_mib(guest_ram_mib):
+    # Firecracker's bookkeeping grows with guest RAM and cannot be reclaimed
+    # like the host page cache used for disk I/O.
+    return max(2048, (guest_ram_mib * 3 + 99) // 100)
+
+
+def check_memory_headroom(guest_ram_mib, headroom_mib):
+    minimum = minimum_memory_headroom_mib(guest_ram_mib)
+    if headroom_mib < minimum:
+        raise ValueError(f"memory_headroom_mib {headroom_mib} MiB is below minimum {minimum} MiB "
+                         f"for guest_ram_mib {guest_ram_mib} MiB in the installed VM registry")
+
+
+def memory_fit(capacity):
+    total = sum(capacity[key] for key in ("windows_vm_bytes", "host_reserve_bytes", "jobs_min_bytes"))
+    for entry in sorted(REGISTRY.glob("*.json")):
+        tenant = json.loads(entry.read_text())
+        ram = u64(tenant["guest_ram_mib"], "guest_ram_mib")
+        headroom = u64(tenant["memory_headroom_mib"], "memory_headroom_mib")
+        page_cache = u64(tenant.get("page_cache_mib", DEFAULT_PAGE_CACHE_MIB), "page_cache_mib")
+        check_memory_headroom(ram, headroom)
+        total = u64(total + (ram + headroom + page_cache) * 1048576, "memory fit sum")
+    u64(total, "memory fit sum")
+    available = memtotal_bytes()
+    if total > available:
+        raise ValueError(f"memory fit requires {total} bytes, MemTotal is {available} bytes")
+
+
+def jobs_slice_limits(capacity):
+    jobs = u64(capacity["jobs_min_bytes"], "capacity.json jobs_min_bytes")
+    windows = u64(capacity["windows_vm_bytes"], "capacity.json windows_vm_bytes")
+    if jobs == 0:
+        raise ValueError("capacity.json jobs_min_bytes must be at least 1")
+    # Keep the configured Linux budget available when Windows memory is reserved.
+    maximum = u64(jobs + windows, "capacity.json jobs-slice MemoryMax")
+    high = maximum - maximum // 6
+    return maximum, high
+
+
+def jobs_slice_render(capacity):
+    maximum, high = jobs_slice_limits(capacity)
+    return f"[Slice]\nMemoryMax={maximum}\nMemoryHigh={high}\n"
+
+
+def slice_properties(names):
+    try:
+        result = run("systemctl", "show", "-p", ",".join(names), "motor-jobs.slice")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"could not read motor-jobs.slice {','.join(names)}: {error}") from error
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if any(name not in values for name in names):
+        raise ValueError(f"missing motor-jobs.slice properties: {','.join(names)}")
+    return values
+
+
+def slice_bytes(value, name):
+    if not re.fullmatch(r"[0-9]+", value):
+        raise ValueError(f"motor-jobs.slice {name} is not a byte value: {value}")
+    return u64(int(value), f"motor-jobs.slice {name}")
+
+
+def verify_jobs_slice(capacity):
+    try:
+        exact = JOBS_DROP_IN.read_text() == jobs_slice_render(capacity)
+    except OSError as error:
+        raise ValueError(f"missing or unreadable jobs-slice drop-in: {JOBS_DROP_IN}") from error
+    if not exact:
+        raise ValueError("jobs-slice drop-in differs from capacity.json; run hosted_host.py apply-jobs-slice")
+    values = slice_properties(("LoadState", "MemoryMax"))
+    if values["LoadState"] == "not-found":
+        return
+    if values["LoadState"] != "loaded":
+        raise ValueError(f"motor-jobs.slice LoadState={values['LoadState']}")
+    maximum = slice_bytes(values["MemoryMax"], "MemoryMax")
+    limit, _high = jobs_slice_limits(capacity)
+    if maximum > limit:
+        raise ValueError(f"motor-jobs.slice MemoryMax={maximum} exceeds {limit}")
+
+
+def refuse_resize_journal():
+    journals = sorted((STORAGE / "tenants").glob("*/resize.json"))
+    if journals:
+        raise ValueError(f"pending resize journal: {journals[0]}")
+
+
+def apply_jobs_slice():
+    # Validate before creating even the lock file, then re-read under the lock.
+    read_capacity()
+    with (STORAGE / "provision.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        capacity = read_capacity()
+        refuse_resize_journal()
+        memory_fit(capacity)
+        rendered = jobs_slice_render(capacity)
+        values = slice_properties(("LoadState", "MemoryCurrent", "ActiveState", "ControlGroup"))
+        if values["LoadState"] == "not-found":
+            current = 0
+        elif values["LoadState"] == "loaded":
+            # systemd synthesizes an unloaded slice as loaded but inactive,
+            # without a cgroup or a memory counter. Only that empty state is zero.
+            if (values["MemoryCurrent"] == "[not set]" and values["ActiveState"] == "inactive"
+                    and values["ControlGroup"] == ""):
+                current = 0
+            else:
+                current = slice_bytes(values["MemoryCurrent"], "MemoryCurrent")
+        else:
+            raise ValueError(f"motor-jobs.slice LoadState={values['LoadState']}")
+        _maximum, high = jobs_slice_limits(capacity)
+        if current > high:
+            raise ValueError(f"motor-jobs.slice MemoryCurrent={current} exceeds rendered MemoryHigh={high}")
+        JOBS_DROP_IN.parent.mkdir(parents=True, exist_ok=True)
+        atomic(JOBS_DROP_IN, rendered)
+        JOBS_DROP_IN.chmod(0o644)
         try:
-            action()
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            problems.append(f"{label}: {error}")
-            return False
-        return True
-
-    capacity = None
-
-    def read_capacity():
-        nonlocal capacity
-        capacity = provision.read_capacity()
-
-    capacity_ok = check("capacity.json", read_capacity)
-    record = None
-
-    def load():
-        nonlocal record
-        record = read_record(record_path)
-
-    if check(str(record_path), load):
-        if capacity_ok:
-            check(str(record_path), lambda: validate_tenant(record, provision, capacity=capacity))
-
-        def registry():
-            path = provision.REGISTRY / f"{provision.component(record['tenant'])}.json"
-            try:
-                entry = json.loads(path.read_text())
-            except (OSError, ValueError) as error:
-                raise ValueError(f"cannot read the helper registry entry {path}: {error}") from error
-            if not isinstance(entry, dict):
-                raise ValueError(f"the helper registry entry {path} is not a JSON object")
-            differ = registry_disagreements(record, entry, provision)
-            if differ:
-                raise ValueError(f"the installed record and {path} differ at {', '.join(differ)}")
-
-        check("helper registry", registry)
-        check("remote cache", lambda: remote_cache_report(record, provision))
-
-        def helper():
-            source = helper_path.read_text()
-            installed = json.loads(source)
-            expected = helper_config(uid, gid, installed['uplink'], installed['public_ipv4'], record,
-                                     capacity=capacity)
-            # The helper ignores this field, so older installs need no rewrite.
-            if "loader" in installed:
-                expected["loader"] = installed["loader"]
-            if source != render_json(expected):
-                raise ValueError("differs from the render of the installed tenant record")
-
-        if capacity_ok:
-            check(str(helper_path), helper)
-
-    if capacity_ok:
-        check("memory fit", lambda: provision.memory_fit(capacity))
-        check("jobs slice", lambda: provision.verify_jobs_slice(capacity))
-    check("resize", provision.refuse_resize_journal)
-    return problems
+            run("systemctl", "daemon-reload")
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError(f"failed to apply jobs-slice drop-in: {error}") from error
+        verify_jobs_slice(capacity)
 
 
-def load_provision():
-    spec = importlib.util.spec_from_file_location("hosted_host_provision", HERE.parent / "tenant-provision" / "provision.py")
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load provision.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic(path, value):
+    tmp = path.with_name(path.name + ".pending")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(value)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        sync_dir(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def trusted(path):
+    for p in [path, *path.parents]:
+        st = p.lstat()
+        if p.is_symlink() or st.st_uid != 0 or st.st_mode & 0o022:
+            raise ValueError(f"path must be root-owned, non-writable and not a symlink: {p}")
 
 
 def load_network_policy():
@@ -394,27 +349,6 @@ def public_ipv4(ip_output: str) -> str:
     return found[0]
 
 
-def unix_seconds(text: str) -> int:
-    """A Unix time in seconds, or an ISO 8601 time; one without a zone is UTC."""
-    if re.fullmatch(r"\d+", text):
-        return int(text)
-    moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return int(moment.timestamp())
-
-
-def runner_log_request(tenant: str, since: int, until: int | None, job: str | None) -> dict:
-    """The admin-socket request for the tenant runner's journal in a window.
-    motor-host forwards it to the guest as the read-only diagnostics op."""
-    if until is not None and until < since:
-        raise ValueError("--until is before --since")
-    request = {"tenant": tenant, "op": "diagnostics", "since_unix_s": since}
-    if until is not None:
-        request["until_unix_s"] = until
-    if job is not None:
-        request["jti"] = job
-    return request
 
 
 def admin_exchange(request: dict, path: Path = ADMIN_SOCKET, *, timeout: float = 60) -> dict:
@@ -435,6 +369,22 @@ def admin_exchange(request: dict, path: Path = ADMIN_SOCKET, *, timeout: float =
                 raise ValueError("motor-host closed the admin socket mid-reply")
             reply += chunk
     return json.loads(reply)
+
+
+def publish_initial_job_images(generation: str, path: Path = HELPER_SOCKET) -> None:
+    """Publish the first generation before motor-host can open its admin socket."""
+    request = json.dumps({"op": "publish_job_images", "generation": generation}).encode() + b"\n"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(3600)
+        connection.connect(str(path))
+        connection.sendall(request)
+        with connection.makefile("rb") as stream:
+            reply = stream.readline(4097)
+    if len(reply) > 4096 or not reply.endswith(b"\n"):
+        raise ValueError("helper reply is truncated or oversized")
+    result = json.loads(reply)
+    if not isinstance(result, dict) or result.get("result") != "ok":
+        raise ValueError(f"helper image publication refused: {result}")
 
 
 def drain_host(timeout_s: float = 120, path: Path = ADMIN_SOCKET) -> dict:
@@ -489,21 +439,6 @@ def undrain_host(path: Path = ADMIN_SOCKET) -> dict:
     return reply
 
 
-def runner_log_lines(reply: dict) -> list[str]:
-    """One `<UTC time> <message>` line per journal entry, then a note when the
-    guest cut the window short."""
-    if reply.get("ok") is not True:
-        raise ValueError(f"diagnostics refused: {reply.get('error', 'no reason given')}")
-    journal = reply.get("journal", {})
-    if journal.get("unavailable"):
-        raise ValueError("the guest could not read the tenant runner's journal")
-    lines = []
-    for entry in journal.get("entries", []):
-        moment = datetime.fromtimestamp(entry["unix_us"] / 1_000_000, tz=timezone.utc)
-        lines.append(f"{moment.isoformat(timespec='microseconds')} {entry['message']}")
-    if journal.get("truncated"):
-        lines.append("# truncated: narrow --since/--until or add --job")
-    return lines
 
 
 def main() -> int:
@@ -514,33 +449,29 @@ def main() -> int:
     host = commands.add_parser("host")
     host.add_argument("--host-id", required=True)
     host.add_argument("--port", type=int, default=PORT)
-    host.add_argument("--mode", choices=("tenant", "per_job"), default="tenant")
-    host.add_argument("--per-job-settings", type=Path)
+    host.add_argument("--mode", choices=("per_job",))
+    host.add_argument("--per-job-settings", required=True, type=Path)
     helper = commands.add_parser("helper")
     helper.add_argument("--uid", type=int, required=True)
     helper.add_argument("--gid", type=int, required=True)
     helper.add_argument("--uplink", required=True)
     helper.add_argument("--public-ip", required=True)
+    helper.add_argument("--host-id", required=True)
+    helper.add_argument("--job-vm-settings", type=Path)
+    helper.add_argument("--per-job-settings", required=True, type=Path)
+    helper.add_argument("--jwks-url")
+    commands.add_parser("apply-jobs-slice", help="apply the jobs slice limits from capacity.json")
+    commands.add_parser("check-capacity", help="check installed capacity and jobs slice limits")
+    verify = commands.add_parser("verify-installed", help="compare rendered fields with installed configuration")
+    verify.add_argument("installed", type=Path)
+    verify.add_argument("expected", type=Path)
     for name in ('network', 'check-uplink'):
         network = commands.add_parser(name)
         network.add_argument('--uplink', required=True)
         network.add_argument('--public-ip', required=True)
-    helper.add_argument("--installed", type=Path, help="the installed tenant record; absent on a first install")
-    tenant = commands.add_parser("tenant")
-    tenant.add_argument("--sub", required=True)
-    tenant.add_argument("--disk-quota-gib", type=int)
-    tenant.add_argument("--image-version")
-    tenant.add_argument("--template", type=Path, help="first-install tenant sizing and image, without the subject")
-    tenant.add_argument("--installed", type=Path, help="the installed tenant record; absent on a first install")
-    check = commands.add_parser("check-installed")
-    check.add_argument("--uid", type=int, required=True)
-    check.add_argument("--gid", type=int, required=True)
     commands.add_parser("public-ip")
-    runner_log = commands.add_parser("runner-log")
-    runner_log.add_argument("--tenant", required=True)
-    runner_log.add_argument("--since", required=True, help="Unix seconds or ISO 8601 (UTC if no zone)")
-    runner_log.add_argument("--until", help="Unix seconds or ISO 8601 (UTC if no zone)")
-    runner_log.add_argument("--job", help="keep only entries naming this job id (jti)")
+    publish = commands.add_parser("publish-initial-job-images", help="publish with the helper as the motor-host account")
+    publish.add_argument("generation")
     drain = commands.add_parser("drain-host", help="persist host drain and wait for the broker echo")
     drain.add_argument("--timeout", type=float, default=120, help="seconds to wait (default: 120)")
     commands.add_parser("undrain-host", help="clear the durable host drain")
@@ -589,34 +520,36 @@ def main() -> int:
             else:
                 sys.stdout.write(render_json(settings))
             return 0
-        if args.command == "runner-log":
-            request = runner_log_request(args.tenant, unix_seconds(args.since),
-                                         None if args.until is None else unix_seconds(args.until), args.job)
-            for line in runner_log_lines(admin_exchange(request)):
-                print(line)
-            return 0
         if args.command == "public-ip":
             output = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
                                     check=True, capture_output=True, text=True).stdout
             print(public_ipv4(output))
             return 0
-        if args.command == "check-installed":
-            problems = check_installed(args.uid, args.gid)
-            for problem in problems:
-                print(f"hosted-host: {problem}", file=sys.stderr)
-            if problems:
-                return 1
-            print(f"installed tenant state agrees: {TENANT_RECORD}, its helper registry entry, {HELPER_CONFIG}, "
-                  "capacity.json, the memory fit and the jobs slice; no resize is pending")
-            print(remote_cache_report(read_record(TENANT_RECORD), load_provision()))
+        if args.command == "publish-initial-job-images":
+            publish_initial_job_images(args.generation)
+            return 0
+        if args.command == "apply-jobs-slice":
+            if os.geteuid() != 0:
+                parser.error("apply-jobs-slice requires root on the VM host")
+            trusted(STORAGE)
+            apply_jobs_slice()
+            return 0
+        if args.command == "check-capacity":
+            capacity = read_capacity()
+            refuse_resize_journal()
+            memory_fit(capacity)
+            verify_jobs_slice(capacity)
+            return 0
+        if args.command == "verify-installed":
+            trusted(args.installed)
+            verify_installed(args.installed, args.expected)
             return 0
         if args.command == "host":
-            value = host_config(args.host_id, args.port, args.mode, args.per_job_settings)
+            value = host_config(args.host_id, args.port, read_object(args.per_job_settings))
         elif args.command == "helper":
-            value = helper_config(args.uid, args.gid, args.uplink, args.public_ip,
-                                  None if args.installed is None else read_record(args.installed))
+            value = render_helper(args)
         else:
-            value = tenant_config(args.sub, args.disk_quota_gib, args.image_version, args.installed, args.template)
+            parser.error(f"unknown command: {args.command}")
     except (ValueError, OSError) as error:
         print(f"hosted-host: {error}", file=sys.stderr)
         return 2

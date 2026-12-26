@@ -10,8 +10,8 @@ release tarball stores uid 1001, and extracting it into /usr/local used to
 hand /usr/local/bin to that uid.
 
 The module uses only the standard library and imports nothing from beside
-itself: the tenant recipe loads it inside the image chroot, the tenant
-qualification stages it into a booted guest, the Boat recipe loads it from the
+itself: the Linux job image recipe loads it inside the image chroot,
+the Boat recipe loads it from the
 source checkout, and the Boat probe executes its source on a live sandbox.
 """
 
@@ -19,9 +19,7 @@ import os
 from pathlib import Path
 import stat
 
-# The tenant units (motor-tenant-agent.service, motor-qualification.service)
-# execute Bun (/usr/local/lib/motor/bun/bin), Cargo and the toolchains from
-# /usr/local; a tenant VM's /home is the tenant's own directory.
+# The job VM agent executes Bun, Cargo and toolchains from /usr/local.
 TENANT_ROOTS = ("/usr/local", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 # motor-boat.service runs as root with
 # PATH=/home/ubuntu/.bun/bin:/srv/build/cargo-home/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin

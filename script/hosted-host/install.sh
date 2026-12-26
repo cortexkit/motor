@@ -4,10 +4,9 @@
 # and the agent's one firewall exception. Run as root on the server, from a
 # checkout of this repository. docs/hosted-host.md has the full procedure.
 #
-#   install.sh --checkout DIR --host-id ID --tenant-sub SUB --uplink IFACE [--build]
+#   install.sh --checkout DIR --host-id ID --uplink IFACE --per-job-settings FILE
+#              [--job-vm-settings FILE] [--jwks-url URL] [--build]
 #              [--target-dir DIR] [--port N] [--public-ip IPV4]
-#              [--tenant-disk-quota-gib N] [--tenant-template FILE]
-#              [--mode tenant|per_job] [--per-job-settings FILE]
 #   install.sh --checkout DIR --check [--public-ip IPV4]
 #   install.sh --checkout DIR --start [--public-ip IPV4]
 #   install.sh --checkout DIR --stop
@@ -17,24 +16,15 @@
 # A config or unit that differs from what this script would write is shown as a
 # diff and replaced only after a y answer (end of input is no); the old file is kept as
 # <file>.bak-<UTC time>. Keys are created only when none exist and are never
-# replaced. The host id and tenant subject are arguments, not repository
-# defaults; --check, --start and --stop read them from the installed configs.
-# The tenant-1.json template sizes the tenant only on a first install;
-# --tenant-template FILE can supply another first-install sizing and image.
-# Once the tenant record is installed it keeps its sizing and image, which
-# provision.py resize and switch-image change, and the helper config takes its
-# slot CPUs from that record (--tenant-disk-quota-gib is then refused).
-# --check verifies every file and unit this script installs and changes
-# nothing. It also checks the installed tenant record (provision.py's checks,
-# excluding Windows CPUs only when capacity.json budgets a Windows VM), that
-# the helper registry entry agrees with it, that the helper config is its render,
-# capacity.json, the memory fit and jobs slice cap, and no pending resize.json.
+# replaced. The installed helper keeps its job VM settings unless the operator
+# passes --job-vm-settings. --check validates the installed configs and jobs
+# slice without changing them.
 # --start runs the same checks,
 # then opens the agent's firewall port and enables and starts both units: the
 # broker places work on this host from its first signed heartbeat, so this is
 # the only step that puts it into service, and an enabled unit would otherwise
 # start on the next reboot. --stop is the rollback: it disables and stops both
-# units and closes the port, keeping keys, journal, configs and tenant disk.
+# units and closes the port, keeping keys, journal, configs and job storage.
 set -euo pipefail
 
 HOST_USER=motor-host
@@ -44,9 +34,6 @@ FIRECRACKER_DIR=/usr/local/lib/firecracker/1.17.0
 HOST_CONFIG=/etc/motor-host/host.json
 HELPER_CONFIG=/etc/motor-vm-helper.json
 NETWORK_CONFIG=/etc/motor-network.json
-TENANT_CONFIG=/etc/motor-host/provision/tenant-1.json
-TENANT_REGISTRY=/etc/motor-vm-helper/tenants/tenant-1.json
-BINDINGS=/etc/motor-host/tenants.json
 KEY_DIR=/etc/motor-host/keys
 SIGNING_KEY=$KEY_DIR/host-signing.key
 TLS_CERT=$KEY_DIR/tls.crt
@@ -57,14 +44,13 @@ HELPER_SOCKET=/run/motor-vm-helper.sock
 UNIT_DIR=/etc/systemd/system
 
 usage() {
-  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0" >&2
   exit 2
 }
 
 checkout='' target_dir=/srv/build/target build=0 mode=install
-port='' host_id='' public_ip='' tenant_sub='' tenant_quota='' tenant_image=''
-tenant_template='' uplink=''
-host_mode='' per_job_settings=''
+port='' host_id='' public_ip='' uplink=''
+host_mode='' per_job_settings='' job_vm_settings='' jwks_url=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --checkout) checkout=${2:?}; shift 2 ;;
@@ -76,9 +62,8 @@ while [ $# -gt 0 ]; do
     --port) port=${2:?}; shift 2 ;;
     --host-id) host_id=${2:?}; shift 2 ;;
     --public-ip) public_ip=${2:?}; shift 2 ;;
-    --tenant-sub) tenant_sub=${2:?}; shift 2 ;;
-    --tenant-disk-quota-gib) tenant_quota=${2:?}; shift 2 ;;
-    --tenant-template) tenant_template=${2:?}; shift 2 ;;
+    --job-vm-settings) job_vm_settings=${2:?}; shift 2 ;;
+    --jwks-url) jwks_url=${2:?}; shift 2 ;;
     --uplink) uplink=${2:?}; shift 2 ;;
     --mode) host_mode=${2:?}; shift 2 ;;
     --per-job-settings) per_job_settings=${2:?}; shift 2 ;;
@@ -88,16 +73,12 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$checkout" ] || usage
 if [ "$mode" = install ]; then
-  [ -n "$host_id" ] && [ -n "$tenant_sub" ] || { echo "installing needs --host-id and --tenant-sub" >&2; exit 2; }
+  [ -n "$host_id" ] || { echo "installing needs --host-id" >&2; exit 2; }
   [ -n "$uplink" ] || { echo "installing needs --uplink (no default)" >&2; exit 2; }
-  host_mode=${host_mode:-tenant}
-  case "$host_mode" in
-    tenant) [ -z "$per_job_settings" ] || { echo "--per-job-settings requires --mode per_job" >&2; exit 2; } ;;
-    per_job) [ -n "$per_job_settings" ] || { echo "per_job mode requires --per-job-settings (no defaults)" >&2; exit 2; } ;;
-    *) echo "--mode must be tenant or per_job" >&2; exit 2 ;;
-  esac
-elif [ "$build" = 1 ] || [ -n "$host_id$tenant_sub$tenant_quota$port$tenant_template$uplink$host_mode$per_job_settings" ]; then
-  echo "--$mode uses the installed configs; --build, --host-id, --tenant-sub, --tenant-disk-quota-gib, --tenant-template, --uplink, --port, --mode and --per-job-settings are install options" >&2
+  [ -n "$per_job_settings" ] || { echo "installing needs --per-job-settings (no defaults)" >&2; exit 2; }
+  [ "${host_mode:-per_job}" = per_job ] || { echo "--mode must be per_job" >&2; exit 2; }
+elif [ "$build" = 1 ] || [ -n "$host_id$port$uplink$host_mode$per_job_settings$job_vm_settings$jwks_url" ]; then
+  echo "--$mode uses the installed configs; --build, --host-id, --uplink, --port, --mode, --per-job-settings, --job-vm-settings and --jwks-url are install options" >&2
   exit 2
 fi
 # Changes are made only when installing; --start changes nothing until every
@@ -219,23 +200,10 @@ preflight() {
   else
     fail "$STORAGE is not a mounted private view"
   fi
-  local image
-  if [ -n "$tenant_image" ]; then
-    image=$tenant_image
+  if render check-capacity; then
+    ok "host capacity and jobs slice"
   else
-    image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_version"])' "$here/tenant-1.json")
-  fi
-  if [ -f "$STORAGE/tenant-images/$image/manifest.json" ]; then
-    ok "tenant image $image is present"
-  else
-    fail "tenant image $STORAGE/tenant-images/$image is missing"
-  fi
-  if [ -f "$TENANT_REGISTRY" ] && [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_version"])' "$TENANT_REGISTRY")" = "$image" ]; then
-    ok "tenant image $image matches the helper registry"
-  elif [ "$check" = 0 ] && [ ! -e "$TENANT_REGISTRY" ]; then
-    echo "tenant not provisioned yet; run provision.py before --check or --start"
-  else
-    fail "$TENANT_CONFIG image does not match $TENANT_REGISTRY"
+    fail "host capacity or jobs slice; see docs/hosted-host.md#host-capacity"
   fi
 }
 
@@ -287,65 +255,58 @@ binaries() {
 }
 
 stage_host_config() {
-  local validator
-  local host_args=(host --host-id "$host_id" --port "$port" --mode "$host_mode")
-  [ -z "$per_job_settings" ] || host_args+=(--per-job-settings "$per_job_settings")
-  render "${host_args[@]}" > "$scratch/host.json"
-  if [ "$host_mode" = per_job ]; then
-    validator=$target_dir/release/motor-host
-    [ "$mode" = install ] || validator=$HOST_BINARY
-    "$validator" check-config "$scratch/host.json"
+  render host --host-id "$host_id" --port "$port" --per-job-settings "$per_job_settings" > "$scratch/host.json"
+  if [ "$check" = 1 ]; then
+    "$HOST_BINARY" check-config "$HOST_CONFIG"
+  else
+    "$target_dir/release/motor-host" check-config "$scratch/host.json"
+  fi
+}
+
+# The binary checks the full file; the field comparison ignores formatting.
+managed_config() {
+  local source=$1 target=$2 validator=$3
+  if [ "$check" = 1 ]; then
+    if [ ! -f "$target" ] || [ -L "$target" ] || [ "$(attrs "$target")" != 'root:root 644' ]; then
+      fail "$target must be a root:root 644 regular file"
+    elif render verify-installed "$target" "$source"; then
+      ok "$target"
+    else
+      fail "$target does not match the host settings"
+    fi
+  elif [ -f "$target" ] && [ ! -L "$target" ] && [ "$(attrs "$target")" = 'root:root 644' ] &&
+       render verify-installed "$target" "$source" 2>/dev/null && "$validator" check-config "$target"; then
+    ok "$target"
+  else
+    place config "$source" "$target" root:root 644
   fi
 }
 
 configs() {
-  local uid gid
+  local uid gid host_validator helper_validator
   uid=$(id -u "$HOST_USER" 2>/dev/null) || { fail "cannot render configs without $HOST_USER"; return; }
   gid=$(id -g "$HOST_USER")
+  local helper_args=(helper --uid "$uid" --gid "$gid" --host-id "$host_id" --uplink "$uplink"
+    --public-ip "$public_ip" --per-job-settings "$per_job_settings")
+  [ -z "$job_vm_settings" ] || helper_args+=(--job-vm-settings "$job_vm_settings")
+  [ -z "$jwks_url" ] || helper_args+=(--jwks-url "$jwks_url")
+  render "${helper_args[@]}" > "$scratch/helper.json" || { fail "cannot render helper config"; return; }
+  if [ "$check" = 1 ]; then
+    helper_validator=$HELPER_BINARY
+    host_validator=$HOST_BINARY
+    "$helper_validator" check-config "$HELPER_CONFIG" || { fail "installed helper configuration"; return; }
+  else
+    helper_validator=$target_dir/release/motor-vm-helper
+    host_validator=$target_dir/release/motor-host
+    "$helper_validator" check-config "$scratch/helper.json" || { fail "rendered helper configuration"; return; }
+  fi
   directory /etc/motor-host root:root 755
-  directory /etc/motor-host/provision root:root 755
   directory "$KEY_DIR" "$HOST_USER:$HOST_USER" 700
   directory "$JOURNAL_DIR" "$HOST_USER:$HOST_USER" 700
-  # Render once so the helper and tenant use the same cpuset, including a
-  # first-install template override. Installed records still retain their values.
-  render tenant ${tenant_sub:+--sub "$tenant_sub"} ${tenant_quota:+--disk-quota-gib "$tenant_quota"} \
-    ${tenant_template:+--template "$tenant_template"} \
-    ${installed_record:+--installed "$installed_record"} \
-    > "$scratch/tenant.json" || { fail "cannot render tenant config"; return; }
-  if [ "$check" = 0 ]; then
-    render helper --uid "$uid" --gid "$gid" --uplink "$uplink" --public-ip "$public_ip" --installed "$scratch/tenant.json" \
-      > "$scratch/helper.json" || { fail "cannot render helper config"; return; }
-  fi
-  place config "$scratch/host.json" "$HOST_CONFIG" root:root 644
-  # In check mode, check-installed compares the contents below, allowing the retired loader key.
-  if [ "$check" = 0 ]; then
-    place config "$scratch/helper.json" "$HELPER_CONFIG" root:root 644
-  elif [ ! -f "$HELPER_CONFIG" ] || [ -L "$HELPER_CONFIG" ]; then
-    fail "$HELPER_CONFIG must be a regular file, not a symbolic link"
-  elif [ "$(attrs "$HELPER_CONFIG")" != 'root:root 644' ]; then
-    fail "$HELPER_CONFIG is $(attrs "$HELPER_CONFIG"), expected root:root 644"
-  fi
+  managed_config "$scratch/host.json" "$HOST_CONFIG" "$host_validator"
+  managed_config "$scratch/helper.json" "$HELPER_CONFIG" "$helper_validator"
   render network --uplink "$uplink" --public-ip "$public_ip" > "$scratch/network.json" || { fail "cannot render network settings"; return; }
   place config "$scratch/network.json" "$NETWORK_CONFIG" root:root 644
-  place config "$scratch/tenant.json" "$TENANT_CONFIG" root:root 644
-  if [ "$check" = 1 ]; then
-    if render check-installed --uid "$uid" --gid "$gid"; then
-      ok "installed tenant state"
-    else
-      fail "installed tenant state (problems listed above)"
-    fi
-  fi
-  # motor-host refuses to start without a binding map. provision.py adds the
-  # tenant to it; an existing map is never touched here.
-  if [ -f "$BINDINGS" ]; then
-    ok "$BINDINGS exists ($(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$BINDINGS") bindings)"
-  elif [ "$check" = 1 ]; then
-    fail "$BINDINGS is missing"
-  else
-    printf '{}\n' > "$scratch/bindings.json"
-    install -o root -g root -m 644 "$scratch/bindings.json" "$BINDINGS"
-    ok "$BINDINGS created empty"
-  fi
 }
 
 host_configs() {
@@ -353,7 +314,7 @@ host_configs() {
     directory /etc/needrestart/conf.d root:root 755
     cat > "$scratch/needrestart.conf" <<'NEEDRESTART'
 # Never let package installs restart services on a hosted host: restarting
-# motor-vm-helper stops every tenant VM and ends all jobs on it. List only.
+# motor-vm-helper stops job VMs and ends their jobs. List only.
 $nrconf{restart} = "l";
 NEEDRESTART
     place config "$scratch/needrestart.conf" /etc/needrestart/conf.d/90-motor-list-only.conf root:root 644
@@ -420,12 +381,6 @@ enrollment() {
 }
 
 start_units() {
-  local bound
-  bound=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$BINDINGS")
-  if [ "$bound" = 0 ]; then
-    echo "refusing --start: $BINDINGS has no tenant; provision one with script/tenant-provision/provision.py first" >&2
-    exit 1
-  fi
   # The one inbound exception besides SSH: IPv4 TCP to the agent's port, named
   # motor-host-agent. script/runner/inbound_policy.py (also run by setup.sh
   # with RUNNER_HOST_AGENT_PORT) accepts exactly this rule.
@@ -442,7 +397,7 @@ start_units() {
 
 stop_units() {
   # Stop the agent first so it sends no further heartbeat, then the helper,
-  # which stops the tenant VM cleanly before it exits. Nothing on disk is removed.
+  # which stops job VMs before it exits. Nothing on disk is removed.
   systemctl disable --now motor-host.service || fail "cannot stop motor-host.service"
   systemctl disable --now motor-vm-helper.service || fail "cannot stop motor-vm-helper.service"
   # Delete the agent rule by number, highest first so earlier numbers stay valid.
@@ -460,34 +415,18 @@ stop_units() {
 }
 
 if [ "$mode" != install ]; then
-  for file in "$HOST_CONFIG" "$TENANT_CONFIG"; do
-    [ -f "$file" ] || { echo "--$mode needs the installed $file; install first" >&2; exit 1; }
-  done
+  [ -f "$HOST_CONFIG" ] || { echo "--$mode needs the installed $HOST_CONFIG; install first" >&2; exit 1; }
   port=$(installed "$HOST_CONFIG" listen)
   host_id=$(installed "$HOST_CONFIG" host_id)
-  host_mode=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mode", "tenant"))' "$HOST_CONFIG")
-  if [ "$mode" != stop ] && [ "$host_mode" = per_job ]; then
-    per_job_settings=$scratch/per-job.json
-    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("per_job")))' "$HOST_CONFIG" > "$per_job_settings"
-  fi
-  tenant_sub=$(installed "$TENANT_CONFIG" sub)
   if [ "$mode" != stop ]; then
+    [ "$(installed "$HOST_CONFIG" mode)" = per_job ] || { echo "host config must specify mode per_job" >&2; exit 1; }
+    per_job_settings=$scratch/per-job.json
+    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["per_job"]))' "$HOST_CONFIG" > "$per_job_settings"
     uplink=$(installed "$HELPER_CONFIG" uplink)
     installed_ip=$(installed "$HELPER_CONFIG" public_ipv4)
     [ -z "$public_ip" ] || [ "$public_ip" = "$installed_ip" ] || { echo "--public-ip differs from the installed uplink address" >&2; exit 2; }
     public_ip=$installed_ip
   fi
-fi
-# The installed tenant record, when there is one, is the source of the
-# tenant's sizing and image when installing, checking and starting.
-installed_record=''
-if [ "$mode" != stop ] && [ -f "$TENANT_CONFIG" ]; then
-  installed_record=$TENANT_CONFIG
-  tenant_image=$(installed "$TENANT_CONFIG" image_version)
-fi
-if [ -n "$tenant_template" ]; then
-  [ -z "$installed_record" ] || { echo "--tenant-template is only for a first install; use provision.py resize or switch-image" >&2; exit 2; }
-  tenant_image=$(installed "$tenant_template" image_version)
 fi
 port=${port:-8443}
 [[ "$port" =~ ^[1-9][0-9]{3,4}$ ]] || { echo "invalid port $port" >&2; exit 2; }

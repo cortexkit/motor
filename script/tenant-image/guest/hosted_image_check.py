@@ -1,9 +1,7 @@
 #!/usr/bin/python3
-"""Operator-only checks inside a booted guest; --tenant also probes the attached XFS disk."""
+"""Check root filesystem and service isolation inside a booted guest."""
 
-import argparse
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -66,26 +64,5 @@ def check():
           "PID 1, accounts, services, network, private writes, denied lower writes)")
 
 
-def check_tenant():
-    table = mounts(Path("/proc/self/mountinfo").read_text())
-    if table["/tenant"][0] != "xfs":
-        raise ValueError("tenant disk must be XFS")
-    for root in ("/Users", "/home"):
-        with tempfile.NamedTemporaryFile(dir="/tenant/state") as source:
-            source.write(b"nonempty reflink probe\n")
-            source.flush()
-            with tempfile.NamedTemporaryFile(dir=root) as target:
-                fcntl.ioctl(target.fileno(), 0x40049409, source.fileno())
-                target.seek(0)
-                if target.read() != b"nonempty reflink probe\n":
-                    raise ValueError(f"FICLONE content differs: {root}")
-    print("hosted image tenant inventory: 3 checks passed (XFS, FICLONE to /Users and /home)")
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tenant", action="store_true")
-    args = parser.parse_args()
     check()
-    if args.tenant:
-        check_tenant()
