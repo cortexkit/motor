@@ -31,6 +31,14 @@ const REPLAY_FRAME_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LIVE_UPLOAD_NOTICE: Duration = Duration::from_secs(10);
 const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Returned files come in chunks of up to 1 MiB. Up to four chunks, or 4 MiB,
+/// are stored with one wait for the disk.
+const CHUNKS_PER_COMMIT: usize = 4;
+const CHUNK_BYTES_PER_COMMIT: usize = 4 * 1024 * 1024;
+/// How long chunks may wait for more to join them. No caller can read a chunk
+/// before the manifest that follows the last one.
+const CHUNK_WAIT: Duration = Duration::from_millis(50);
+
 // A liveness frame may wait for the caller without holding up input reads.
 // Once a frame is partly written, finish it before any other frame, and keep
 // only the latest liveness update behind it.
@@ -573,6 +581,37 @@ impl Runtime {
     }
 }
 
+/// Stores the chunks read so far. Nothing that follows them on the connection
+/// is stored before this returns.
+async fn store_chunks(
+    runtime: &Arc<Runtime>,
+    stream: &Arc<Stream>,
+    chunks: &mut Vec<Raw>,
+) -> Result<()> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let chunks = std::mem::take(chunks);
+    let runtime = runtime.clone();
+    let stream = stream.clone();
+    tokio::task::spawn_blocking(move || {
+        stream.with_store(|store| {
+            store.append_chunks(chunks.iter().map(|chunk| chunk.bytes.as_slice()))?;
+            let seq = chunks.iter().filter_map(|c| c.value["seq"].as_u64()).max();
+            if let Some(seq) = seq {
+                runtime
+                    .host
+                    .lock_for("record replay watermark")
+                    .expect("host lock")
+                    .watermark(&stream.job, seq)
+                    .context("record replay watermark")?;
+            }
+            Ok(())
+        })
+    })
+    .await?
+}
+
 async fn collect(
     runtime: &Arc<Runtime>,
     claims: &Claims,
@@ -815,8 +854,27 @@ async fn collect(
         // this execution's Run, so a refusal read before it is the runner's
         // admission answer and proves the command never started.
         let mut runner_accepted = false;
+        let mut chunks = Vec::new();
         loop {
-            let mut frame = raw(&mut read).await?;
+            let frame = {
+                let mut reading = std::pin::pin!(raw(&mut read));
+                loop {
+                    tokio::select! {
+                        biased;
+                        frame = &mut reading => break frame,
+                        _ = tokio::time::sleep(CHUNK_WAIT), if !chunks.is_empty() => {
+                            store_chunks(runtime, store, &mut chunks).await?;
+                        }
+                    }
+                }
+            };
+            let mut frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    store_chunks(runtime, store, &mut chunks).await?;
+                    return Err(error);
+                }
+            };
             let mut refused_before_start = false;
             match frame.value["type"].as_str() {
                 Some("have_reply") if have_replies > 0 => {
@@ -865,6 +923,15 @@ async fn collect(
                 }
                 _ => {}
             }
+            if frame.value["type"] == "return_chunk" {
+                chunks.push(frame);
+                let bytes: usize = chunks.iter().map(|chunk: &Raw| chunk.bytes.len()).sum();
+                if chunks.len() >= CHUNKS_PER_COMMIT || bytes >= CHUNK_BYTES_PER_COMMIT {
+                    store_chunks(runtime, store, &mut chunks).await?;
+                }
+                continue;
+            }
+            store_chunks(runtime, store, &mut chunks).await?;
             let terminal = frame.value["type"] == "terminal";
             let response = is_reply(&frame.value).then(|| frame.clone());
             let s = store.clone();

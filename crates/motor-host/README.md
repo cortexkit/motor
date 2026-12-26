@@ -138,7 +138,8 @@ These rules apply to per-job mode, not to the runner's own history store:
    connection and stores `started`, output, returned-file records/chunks,
    manifest and terminal under `<journal_dir>/replay/<job UUID>/`, outside
    SQLite. Fixed-size output segments, separate chunk files and `index.json`
-   are synced before the watermark advances or callers see frames. Host restart
+   are synced before the watermark advances or callers see frames. Up to four
+   returned-file chunks share one sync; every later record waits for it. Host restart
    resumes the runner stream from that watermark and drops duplicates. A job
    whose Run the host had not begun to send is ended as refused before start,
    and its VM is stopped. Tests:

@@ -290,10 +290,22 @@ pub(crate) struct Store {
     has_manifest: bool,
     /// Counts the changes to `index` since the store was opened.
     revision: u64,
+    /// Set while several chunks are stored in one commit.
+    batch: Option<Batch>,
     #[cfg(test)]
     crash_before_index: bool,
     #[cfg(test)]
     costs: Costs,
+}
+
+/// What was stored in this process but is not yet safe on the disk.
+#[derive(Default)]
+struct Batch {
+    /// The files written so far, each by its name. The first handle of a file
+    /// sees every later write to it, and any error in writing it back.
+    files: BTreeMap<String, File>,
+    /// The encoding of the index that will name them.
+    index: Option<Vec<u8>>,
 }
 
 /// How often a store did the work whose cost grows with its number of frames.
@@ -303,6 +315,8 @@ struct Costs {
     index_encodings: std::cell::Cell<usize>,
     file_scans: std::cell::Cell<usize>,
     cursor_reads: std::cell::Cell<usize>,
+    /// Waits for the disk while storing frames.
+    syncs: std::cell::Cell<usize>,
 }
 
 fn name(value: &str) -> Result<CString> {
@@ -474,6 +488,7 @@ pub(crate) fn unlink(journal: &Path, job: &str) -> Result<()> {
         index: Index::default(),
         has_manifest: false,
         revision: 0,
+        batch: None,
         #[cfg(test)]
         crash_before_index: false,
         #[cfg(test)]
@@ -517,6 +532,7 @@ pub(crate) fn remove(journal: &Path, job: &str) -> Result<()> {
         },
         has_manifest: false,
         revision: 0,
+        batch: None,
         #[cfg(test)]
         crash_before_index: false,
         #[cfg(test)]
@@ -570,6 +586,7 @@ impl Store {
             index,
             has_manifest: false,
             revision: 0,
+            batch: None,
             #[cfg(test)]
             crash_before_index: false,
             #[cfg(test)]
@@ -768,6 +785,16 @@ impl Store {
     pub(crate) fn cursor_reads(&self) -> usize {
         self.costs.cursor_reads.get()
     }
+    #[cfg(test)]
+    pub(crate) fn syncs(&self) -> usize {
+        self.costs.syncs.get()
+    }
+    #[cfg(test)]
+    fn count_sync(&self) {
+        self.costs.syncs.set(self.costs.syncs.get() + 1);
+    }
+    #[cfg(not(test))]
+    fn count_sync(&self) {}
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
@@ -926,11 +953,54 @@ impl Store {
     /// Commits `next`, whose encoding is `encoded`. Its files need a look only
     /// if the change `dropped` an entry or moved it: nothing else leaves a file
     /// without a use, and `open` removes what a crash left.
+    ///
+    /// In a batch, only a change that dropped nothing can wait for the batch's
+    /// end. After a drop, the next chunk overwrites bytes that the index on the
+    /// disk still names, so that index has to be replaced first.
     fn publish_encoded(&mut self, next: Index, encoded: &[u8], dropped: bool) -> Result<()> {
-        self.write_index(encoded)?;
+        match &mut self.batch {
+            Some(batch) if !dropped => {
+                batch.index = Some(encoded.to_vec());
+                self.set_index(next);
+                return Ok(());
+            }
+            Some(batch) => {
+                batch.index = Some(encoded.to_vec());
+                self.commit_batch()?;
+            }
+            None => self.write_index(encoded)?,
+        }
         self.set_index(next);
         if dropped {
             self.clean_files()?;
+        }
+        Ok(())
+    }
+    /// Stores returned chunks, in order, with one wait for the disk per file
+    /// and one index for all of them. A crash before the end leaves none of
+    /// them, or those before a chunk that did not fit; the runner sends the
+    /// rest again.
+    pub(crate) fn append_chunks<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<()> {
+        self.batch = Some(Batch::default());
+        let stored = frames
+            .into_iter()
+            .try_for_each(|bytes| self.append(bytes).map(|_| ()))
+            .and_then(|()| self.commit_batch());
+        self.batch = None;
+        stored
+    }
+    /// Waits until the batch's files are safe, then publishes them.
+    fn commit_batch(&mut self) -> Result<()> {
+        let batch = self.batch.replace(Batch::default()).unwrap_or_default();
+        for file in batch.files.values() {
+            file.sync_all()?;
+            self.count_sync();
+        }
+        if let Some(index) = batch.index {
+            self.write_index(&index)?;
         }
         Ok(())
     }
@@ -1274,6 +1344,7 @@ impl Store {
             "replay records reservation exceeded"
         );
         if let Some(entry) = next.entries.iter().find(|entry| entry.id == Some(id)) {
+            debug_assert!(chunk || self.batch.is_none(), "only chunks may wait");
             let mut data = if chunk { decoded.as_slice() } else { bytes };
             for piece in &entry.pieces {
                 self.write_piece(piece, &data[..piece.len as usize])?;
@@ -1428,7 +1499,7 @@ impl Store {
         };
         Ok((encoded, evicted))
     }
-    fn write_piece(&self, piece: &Piece, bytes: &[u8]) -> Result<()> {
+    fn write_piece(&mut self, piece: &Piece, bytes: &[u8]) -> Result<()> {
         let mut file = open(&self.directory, &piece.name(), libc::O_RDWR | libc::O_CREAT)?;
         file.set_len(piece.offset)?;
         file.seek(SeekFrom::Start(piece.offset))?;
@@ -1436,7 +1507,12 @@ impl Store {
         // XFS can reserve speculative extents past EOF while appending. Trim
         // those too: admission promises allocated blocks, not just file lengths.
         file.set_len(piece.offset + piece.len)?;
+        if let Some(batch) = &mut self.batch {
+            batch.files.entry(piece.name()).or_insert(file);
+            return Ok(());
+        }
         file.sync_all()?;
+        self.count_sync();
         Ok(())
     }
     fn commit(&self, next: &Index) -> Result<()> {
@@ -1452,6 +1528,7 @@ impl Store {
         file.write_all(encoded)?;
         file.set_len(encoded.len() as u64)?;
         file.sync_all()?;
+        self.count_sync();
         #[cfg(test)]
         if self.crash_before_index {
             unsafe {
@@ -1466,6 +1543,7 @@ impl Store {
             return Err(std::io::Error::last_os_error().into());
         }
         self.directory.sync_all()?;
+        self.count_sync();
         Ok(())
     }
 }
@@ -1726,6 +1804,102 @@ mod tests {
         assert!(Store::open(root.path(), JOB).is_err());
     }
 
+    fn chunk(seq: u64, path: u64, data: &str) -> Vec<u8> {
+        frame(json!({"type":"return_chunk","seq":seq,"path_index":path,"data":data}))
+    }
+
+    #[test]
+    fn chunks_stored_together_wait_for_the_disk_once_and_leave_the_same_replay() {
+        let roots = [scratch(), scratch()];
+        let frames = [
+            chunk(1, 0, "YWJj"),
+            chunk(2, 0, "ZGVm"),
+            chunk(3, 1, "Z2hp"),
+            chunk(4, 1, "amts"),
+        ];
+        let mut together = Store::open(roots[0].path(), JOB).unwrap();
+        let mut single = Store::open(roots[1].path(), JOB).unwrap();
+        let before = (together.syncs(), single.syncs());
+        together
+            .append_chunks(frames.iter().map(Vec::as_slice))
+            .unwrap();
+        for bytes in &frames {
+            assert!(single.append(bytes).unwrap());
+        }
+        // The chunk file, the index and the directory, once or for each chunk.
+        assert_eq!(together.syncs() - before.0, 3);
+        assert_eq!(single.syncs() - before.1, 3 * frames.len());
+        let index = |store: &Store| serde_json::to_value(&store.index).unwrap();
+        assert_eq!(index(&together), index(&single));
+        drop(together);
+        let store = Store::open(roots[0].path(), JOB).unwrap();
+        assert_eq!(index(&store), index(&single));
+        for (position, bytes) in frames.iter().enumerate() {
+            assert_eq!(store.frame(position).unwrap().as_ref(), Some(bytes));
+        }
+    }
+
+    #[test]
+    fn a_file_that_grows_too_large_among_stored_chunks_leaves_the_same_replay() {
+        let roots = [scratch(), scratch()];
+        // The file of path 1 passes the limit at its second chunk. That drops
+        // its first one, and path 0 then writes over it.
+        let frames = [
+            chunk(1, 0, "YWJj"),
+            chunk(2, 1, "ZGVm"),
+            chunk(3, 1, "Z2hpamts"),
+            chunk(4, 0, "bW4="),
+        ];
+        let mut indexes = Vec::new();
+        for (root, together) in roots.iter().zip([true, false]) {
+            let mut store = Store::open(root.path(), JOB).unwrap();
+            store.set_return_limit(8).unwrap();
+            if together {
+                store
+                    .append_chunks(frames.iter().map(Vec::as_slice))
+                    .unwrap();
+            } else {
+                for bytes in &frames {
+                    store.append(bytes).unwrap();
+                }
+            }
+            drop(store);
+            let store = Store::open(root.path(), JOB).unwrap();
+            assert_eq!(store.len(), 2);
+            assert_eq!(store.frame(0).unwrap().as_ref(), Some(&frames[0]));
+            assert_eq!(store.frame(1).unwrap().as_ref(), Some(&frames[3]));
+            indexes.push(serde_json::to_value(&store.index).unwrap());
+        }
+        assert_eq!(indexes[0], indexes[1]);
+    }
+
+    #[test]
+    fn a_kill_before_the_index_leaves_none_of_the_chunks_stored_together() {
+        use std::os::unix::process::ExitStatusExt;
+        let root = scratch();
+        let first = chunk(1, 0, "YWJj");
+        let mut store = Store::open(root.path(), JOB).unwrap();
+        store.append(&first).unwrap();
+        drop(store);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "replay::tests::crash_writer", "--nocapture"])
+            .env("MOTOR_REPLAY_CRASH_ROOT", root.path())
+            .env("MOTOR_REPLAY_CRASH_CHUNKS", "1")
+            .status()
+            .unwrap();
+        assert_eq!(result.signal(), Some(libc::SIGKILL));
+        let mut store = Store::open(root.path(), JOB).unwrap();
+        assert_eq!((store.last_seq(), store.len()), (Some(1), 1));
+        // The runner sends them again.
+        store
+            .append_chunks([chunk(2, 0, "ZGVm").as_slice()])
+            .unwrap();
+        drop(store);
+        let store = Store::open(root.path(), JOB).unwrap();
+        assert_eq!(store.frame(0).unwrap(), Some(first));
+        assert_eq!(store.frame(1).unwrap(), Some(chunk(2, 0, "ZGVm")));
+    }
+
     #[test]
     fn crash_writer() {
         let Some(path) = std::env::var_os("MOTOR_REPLAY_CRASH_ROOT") else {
@@ -1733,6 +1907,12 @@ mod tests {
         };
         let mut store = Store::open(Path::new(&path), JOB).unwrap();
         store.crash_before_index = true;
+        if std::env::var_os("MOTOR_REPLAY_CRASH_CHUNKS").is_some() {
+            let chunks = [chunk(2, 0, "ZGVm"), chunk(3, 0, "Z2hp")];
+            store
+                .append_chunks(chunks.iter().map(Vec::as_slice))
+                .unwrap();
+        }
         store
             .append(&frame(
                 json!({"type":"output","seq":2,"bytes":"uncommitted"}),

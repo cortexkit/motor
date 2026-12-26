@@ -784,6 +784,63 @@ async fn terminal_ack_keeps_relay_open_for_an_in_flight_guest_heartbeat() {
 }
 
 #[tokio::test]
+async fn returned_chunks_are_stored_four_at_a_time_and_the_terminal_after_all_of_them() {
+    const CHUNKS: u64 = 16;
+    let (runtime, _, _) = fixture();
+    let c = claims(JOB);
+    let id = claim(&runtime, &c);
+    {
+        let mut host = runtime.host.lock().unwrap();
+        boot_at(&mut host, JOB, unix_ms());
+        host.job_runner_hello(JOB).unwrap();
+        host.delivered(id).unwrap();
+    }
+    let (relay, guest) = UnixStream::pair().unwrap();
+    guest.set_nonblocking(true).unwrap();
+    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+    // All frames are waiting before the host reads the first.
+    guest.write_all(&records()[0]).await.unwrap();
+    for seq in 1..=CHUNKS {
+        write_frame(
+            &mut guest,
+            &json!({"type":"return_chunk","seq":seq,"job_id":JOB,"path_index":0,"data":"YWJj"}),
+        )
+        .await
+        .unwrap();
+    }
+    let mut terminal = crate::replay::decode(&records()[5]).unwrap();
+    terminal["last_seq"] = json!(CHUNKS);
+    write_frame(&mut guest, &terminal).await.unwrap();
+    let stream = runtime.job_stream(JOB).unwrap();
+    let syncs = || stream.with_store(|store| Ok(store.syncs())).unwrap();
+    let before = syncs();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let collector = stream::collect_for_test(&runtime, &c, relay, None, unix_ms);
+        let runner = async {
+            let ack = guest_frame(&mut guest).await;
+            assert_eq!(ack["type"], "terminal_stored");
+            drop(guest);
+        };
+        let (collected, ()) = tokio::join!(collector, runner);
+        collected.unwrap();
+    })
+    .await
+    .unwrap();
+    // Three waits each for `started` and the terminal, and three for every four
+    // chunks. A pause of this process can only split a group once more.
+    let commits = (syncs() - before) / 3;
+    assert!(commits < 2 + CHUNKS as usize / 2, "{commits} commits");
+    stream
+        .with_store(|store| {
+            assert_eq!(store.len() as u64, CHUNKS + 2);
+            assert!(store.ended());
+            assert_eq!(store.last_seq(), Some(CHUNKS));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn detached_caller_retains_raw_output_returns_terminal_and_one_usage_across_poweroff_and_restart(
 ) {
     let (runtime, fake, storage) = fixture();
