@@ -103,9 +103,10 @@ pub(crate) fn package_workspaces(manifest: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// The member patterns in a `pnpm-workspace.yaml`. Only plain lists of strings
-/// are understood; any other `packages` value counts as naming every directory,
-/// so that no member escapes the checks on its manifest.
+/// The member patterns in a `pnpm-workspace.yaml`. Only a file of plain keys at
+/// the start of a line is understood, and in it `packages` as a plain list of
+/// strings. Anything else counts as naming every directory, so that no member
+/// escapes the checks on its manifest.
 #[cfg(target_os = "linux")]
 pub(crate) fn pnpm_workspaces(text: &str) -> Vec<String> {
     fn scalar(text: &str) -> Option<String> {
@@ -121,24 +122,42 @@ pub(crate) fn pnpm_workspaces(text: &str) -> Vec<String> {
         (!value.is_empty() && !value.starts_with(['&', '*', '|', '>', '[', '{', '#', '%', '@']))
             .then(|| value.to_owned())
     }
-    let everything = || vec!["**".to_owned()];
-    let mut lines = text
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
-    while let Some(line) = lines.next() {
-        if line.starts_with('{') {
-            return if text.contains("packages") {
-                everything()
-            } else {
-                Vec::new()
-            };
-        }
-        let Some(value) = ["packages", "\"packages\"", "'packages'"]
+    /// The key and the rest of a line such as `key: value`.
+    fn plain_key(line: &str) -> Option<(&str, &str)> {
+        let (key, value) = line.split_once(':')?;
+        let key = key.trim_end();
+        let key = ['"', '\'']
             .iter()
-            .find_map(|key| line.strip_prefix(key)?.trim_start().strip_prefix(':'))
-        else {
+            .find_map(|quote| key.strip_prefix(*quote)?.strip_suffix(*quote))
+            .unwrap_or(key);
+        key.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+            .then_some((key, value))
+    }
+    let everything = || vec!["**".to_owned()];
+    // A backslash can spell a key, and a lone carriage return ends a line in YAML.
+    if text.contains('\\') || text.replace("\r\n", "\n").contains('\r') {
+        return everything();
+    }
+    if text.trim() == "{}" {
+        return Vec::new();
+    }
+    let mut lines = text.lines().filter(|line| {
+        !line.trim().is_empty() && !line.trim_start().starts_with('#') && line.trim_end() != "---"
+    });
+    let mut in_key = false;
+    while let Some(line) = lines.next() {
+        // What belongs to an earlier key: an indented line or a list item.
+        if in_key && (line.starts_with([' ', '\t']) || line == "-" || line.starts_with("- ")) {
             continue;
+        }
+        let Some((key, value)) = plain_key(line) else {
+            return everything();
         };
+        in_key = true;
+        if key != "packages" {
+            continue;
+        }
         let value = value.trim();
         if value.is_empty() || value.starts_with('#') {
             let mut patterns = Vec::new();
@@ -420,6 +439,14 @@ mod tests {
             ("packages:\n- a\n- '!b'\n", &["a", "!b"]),
             ("catalog:\n  packages: 1\n", &[]),
             ("{}", &[]),
+            ("---\ncatalogs:\n  a: 1\nonlyBuilt:\n- x\n", &[]),
+            ("---\r\n'packages' :\r\n  - a\r\n", &["a"]),
+            ("  packages:\n    - a\n", &["**"]),
+            ("\"\\x70ackages\":\n  - a\n", &["**"]),
+            ("? packages\n: - a\n", &["**"]),
+            ("a: &a\n  packages: [b]\n<<: *a\n", &["**"]),
+            ("# only\rpackages:\r- a\r", &["**"]),
+            ("\u{feff}packages:\n  - a\n", &["**"]),
             ("packages: &list\n  - a\n", &["**"]),
             ("packages:\n  - *alias\n", &["**"]),
             ("{packages: [a]}", &["**"]),
