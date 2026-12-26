@@ -62,6 +62,32 @@ pub(crate) struct Build {
     /// `None` while its clock stands still, because an earlier build holds its
     /// checkout.
     pub(crate) gives_up_at_ms: Option<u64>,
+    /// Only for a waiting build: its place among this computer's waiting builds
+    /// for the same platform, where 1 is next. Builds of other computers and
+    /// people aren't counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) place: Option<u64>,
+}
+
+/// The waiting builds of one platform in the broker's order: by age, except that
+/// a build put first and its project's oldest waiting build change places. Takes
+/// each build with its project, if known, and whether it was put first.
+fn line<P: PartialEq>(mut waiting: Vec<(u64, Uuid, Option<P>, bool)>) -> Vec<Uuid> {
+    waiting.sort_by_key(|(asked_at_ms, id, ..)| (*asked_at_ms, *id));
+    let first: Vec<_> = waiting
+        .iter()
+        .filter(|(_, _, project, first)| *first && project.is_some())
+        .map(|(_, id, ..)| *id)
+        .collect();
+    for id in first {
+        let at = waiting.iter().position(|(_, other, ..)| *other == id);
+        let at = at.expect("the build is in the line");
+        let oldest = waiting
+            .iter()
+            .position(|(_, _, project, _)| *project == waiting[at].2);
+        waiting.swap(at, oldest.expect("the build itself has this project"));
+    }
+    waiting.into_iter().map(|(_, id, ..)| id).collect()
 }
 
 /// Why a build waits, in words that say nothing about servers or other builds'
@@ -116,33 +142,49 @@ pub(super) fn platform(job: &Job) -> &'static str {
 
 impl Motor {
     pub(crate) fn builds(&self, request: &Request) -> Reply {
-        let mut builds: Vec<_> = self
-            .storage
-            .health_jobs()
-            .into_iter()
+        let jobs = self.storage.health_jobs();
+        let mut builds: Vec<_> = jobs
+            .iter()
             .filter(|(_, job)| !job.retired_direct_windows())
-            .map(|(id, job)| self.build(id, &job))
-            .filter(|build| {
+            .map(|(id, job)| (self.build(*id, job), job))
+            .filter(|(build, _)| {
                 request
                     .platform
                     .as_ref()
                     .is_none_or(|wanted| *wanted == build.platform)
             })
             .collect();
+        for platform in ["linux", "windows", "macos"] {
+            let waiting = builds
+                .iter()
+                .filter(|(build, _)| build.state == State::Waiting && build.platform == platform)
+                .map(|(build, job)| {
+                    let project = job.queue_project();
+                    (build.asked_at_ms, build.job_id, project, build.first)
+                })
+                .collect();
+            for (place, id) in (1..).zip(line(waiting)) {
+                if let Some((build, _)) = builds.iter_mut().find(|(build, _)| build.job_id == id) {
+                    build.place = Some(place);
+                }
+            }
+        }
+        let mut builds: Vec<_> = builds.into_iter().map(|(build, _)| build).collect();
         builds.sort_by_key(|build| {
             let waiting = build.state == State::Waiting;
             // A build that is still being copied isn't in the line, so it comes
             // after those that wait.
-            let place = match build.state {
+            let group = match build.state {
                 State::Waiting => 1,
                 State::Copying => 2,
                 State::Uploading | State::Preparing | State::Running | State::Returning => 0,
             };
             (
-                place,
+                group,
                 ["linux", "windows", "macos"]
                     .iter()
                     .position(|name| waiting && *name == build.platform),
+                build.place,
                 build.asked_at_ms,
                 build.job_id,
             )
@@ -206,6 +248,8 @@ impl Motor {
             gives_up_at_ms: (state == State::Waiting)
                 .then(|| self.gives_up_at_ms(id, job, cause))
                 .flatten(),
+            // Only the whole list shows the place.
+            place: None,
         }
     }
 

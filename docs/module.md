@@ -1268,7 +1268,12 @@ shows no command, output, environment or secret either. Source:
 `crates/motor-module/src/motor/builds.rs`; test:
 `neither_the_text_nor_the_json_says_anything_about_servers_or_other_builds`.
 A job is marked `first` from `went_first` in its record, which `ck motor first`
-sets. An older ck-motor ignores and drops both record members after a rollback
+sets, taking it from the project's earlier first job as the broker does. `place`
+counts the store's waiting jobs of one platform by age. A job put first and the
+oldest waiting job of its project change places, also as at the broker. Jobs of
+other computers and accounts aren't in the store, so the number leaves them out
+(test: `a_waiting_build_shows_its_place_among_the_waiting_builds_of_its_platform`).
+An older ck-motor ignores and drops both record members after a rollback
 (test: `a_ck_motor_that_does_not_know_the_marks_still_opens_the_store`).
 
 The shell of an agent's worker (`AFT_GH_SHIM_WORKER=1`) may use `list`, but

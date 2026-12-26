@@ -10,8 +10,10 @@ use std::path::Path;
 
 pub(super) const DETAILS: &str = "\
 Shows the builds that this computer's ck-motor holds, whoever started them: first
-those that have a server, then the waiting ones by platform, in the order they
-were asked for. A build that `ck motor first` put first is marked \"first\".
+those that have a server, then the waiting ones by platform. PLACE is the place
+among this computer's waiting builds for the same platform; 1 is next. The oldest
+goes first, but a build marked \"first\" stands before its project's others. Builds
+of other computers and people aren't counted.
 
 States:
   copying    its files are being copied here; it isn't in the line yet
@@ -26,7 +28,7 @@ when it was asked for. LIMIT is the time its command may run.
 --json prints one object, {\"builds\": [...]}. Each build has job_id, state,
 platform, project, folder (the full path), asked_at_ms and since_ms (Unix time in
 milliseconds), time_limit_s, first and reason. A value that isn't known is null;
-reason is null unless the build waits.
+reason is null unless the build waits. A waiting build also has place.
 
 Exit status: 0 with the list, also when it is empty; 200 when ck-motor can't
 answer (the reason is on stderr); 204 for bad arguments.";
@@ -86,14 +88,15 @@ pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
         return "No builds are waiting or running.\n".into();
     }
     let header = [
-        "JOB", "STATE", "PLATFORM", "PROJECT", "FOR", "LIMIT", "FOLDER", "REASON",
+        "JOB", "STATE", "PLACE", "PLATFORM", "PROJECT", "FOR", "LIMIT", "FOLDER", "REASON",
     ]
     .map(String::from);
-    let rows: Vec<[String; 8]> = std::iter::once(header)
+    let rows: Vec<[String; 9]> = std::iter::once(header)
         .chain(reply.builds.iter().map(|build| {
             [
                 build.job_id.to_string()[..crate::motor::first::MIN_PREFIX].into(),
                 state(build),
+                build.place.map_or("-".into(), |place| place.to_string()),
                 build.platform.clone(),
                 build_text::plain(build.project.as_deref().unwrap_or("-")),
                 build_text::since(build.since_ms, now_ms),
@@ -103,7 +106,7 @@ pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
             ]
         }))
         .collect();
-    let widths: [usize; 8] = std::array::from_fn(|column| {
+    let widths: [usize; 9] = std::array::from_fn(|column| {
         rows.iter()
             .map(|row| row[column].chars().count())
             .max()

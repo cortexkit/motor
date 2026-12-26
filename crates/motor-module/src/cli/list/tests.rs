@@ -19,6 +19,7 @@ fn builds() -> Reply {
         first: false,
         reason: None,
         gives_up_at_ms: None,
+        place: None,
     };
     let waiting = Build {
         job_id: "01a2a1b4-0011-7000-8000-000000000002".parse().unwrap(),
@@ -30,6 +31,7 @@ fn builds() -> Reply {
         first: true,
         reason: Some("waiting for a free macOS server".into()),
         gives_up_at_ms: Some(ASKED_MS + 2 * 3_600_000),
+        place: Some(3),
         ..build.clone()
     };
     Reply {
@@ -42,9 +44,9 @@ fn the_table_has_one_row_per_build() {
     assert_eq!(
         text(&builds(), Some(Path::new("/home/me")), ASKED_MS + 41 * 60_000),
         "\
-JOB            STATE           PLATFORM  PROJECT        FOR     LIMIT  FOLDER      REASON
-01a2a1b2-3c4d  running         linux     app            39 min  1 h    ~/work/app
-01a2a1b4-0011  waiting, first  macos     magic-context  41 min  -      ~/work/app  waiting for a free macOS server; gives up in 1 h 19 min
+JOB            STATE           PLACE  PLATFORM  PROJECT        FOR     LIMIT  FOLDER      REASON
+01a2a1b2-3c4d  running         -      linux     app            39 min  1 h    ~/work/app
+01a2a1b4-0011  waiting, first  3      macos     magic-context  41 min  -      ~/work/app  waiting for a free macOS server; gives up in 1 h 19 min
 "
     );
     assert_eq!(
@@ -73,6 +75,7 @@ fn the_json_object_keeps_its_documented_shape() {
             "gives_up_at_ms": null,
         })
     );
+    assert_eq!(value["builds"][1]["place"], 3);
     assert_eq!(
         serde_json::to_string(&Reply { builds: vec![] }).unwrap(),
         r#"{"builds":[]}"#

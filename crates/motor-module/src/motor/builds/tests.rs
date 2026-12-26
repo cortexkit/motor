@@ -199,8 +199,8 @@ async fn builds_with_a_server_come_first_then_the_waiting_ones_by_platform_and_a
         [
             (running, State::Running, false),
             (uploading, State::Uploading, false),
-            (old, State::Waiting, false),
             (new, State::Waiting, true),
+            (old, State::Waiting, false),
             (windows, State::Waiting, false),
             (macos, State::Waiting, false),
         ]
@@ -219,12 +219,13 @@ async fn builds_with_a_server_come_first_then_the_waiting_ones_by_platform_and_a
             first: false,
             reason: None,
             gives_up_at_ms: None,
+            place: None,
         }
     );
     let limit_ms = rig.motor.storage.job(old).unwrap().queue_wait_limit_s * 1000;
     assert_eq!(
-        builds[2].gives_up_at_ms,
-        Some(builds[2].asked_at_ms + limit_ms)
+        builds[3].gives_up_at_ms,
+        Some(builds[3].asked_at_ms + limit_ms)
     );
     // A long wait doesn't count as a long upload.
     assert_eq!(builds[1].since_ms, builds[1].asked_at_ms + 60_000);
@@ -239,6 +240,63 @@ async fn builds_with_a_server_come_first_then_the_waiting_ones_by_platform_and_a
         ASKED_MS + 45 * 60_000,
     );
     assert!(shown.contains("~/work/tree-1"), "{shown}");
+}
+
+fn places(rig: &Rig) -> Vec<(Uuid, Option<u64>)> {
+    let builds = list(rig);
+    builds.iter().map(|b| (b.job_id, b.place)).collect()
+}
+
+/// Builds of another repository, as the broker tells projects apart.
+fn other_project(rig: &Rig, id: Uuid) {
+    rig.update(id, |route| {
+        route.lease_request.as_mut().unwrap().repo_hash = "b".repeat(43);
+    });
+}
+
+#[tokio::test]
+async fn a_waiting_build_shows_its_place_among_the_waiting_builds_of_its_platform() {
+    let rig = Rig::new().await;
+    let running = waiting(&rig, 0, "linux-x64");
+    place(&rig, running);
+    rig.update(running, |route| {
+        route.run_delivery = RunDelivery::Sent;
+        route.started_at_ms = Some(ASKED_MS + 300_000);
+    });
+    let copying = waiting(&rig, 1, "linux-x64");
+    rig.update(copying, |route| route.lease_attempted = false);
+    let _submission =
+        rig.motor
+            .observe_health_submission(copying, Platform::Linux, Reporter::new(true, 4));
+    let [oldest, second, third, last] =
+        [2, 4, 5, 6].map(|minutes| waiting(&rig, minutes, "linux-x64"));
+    let other = waiting(&rig, 3, "linux-x64");
+    other_project(&rig, other);
+    let macos = waiting(&rig, 7, "macos-arm64");
+    let expected = |line: [Uuid; 5]| {
+        let mut builds = vec![(running, None)];
+        builds.extend(line.into_iter().zip((1..).map(Some)));
+        builds.extend([(macos, Some(1)), (copying, None)]);
+        builds
+    };
+    assert_eq!(places(&rig), expected([oldest, other, second, third, last]));
+    // The build put first and the project's oldest one change places. The other
+    // project's build keeps its own.
+    rig.motor.storage.mark_went_first(third).unwrap();
+    assert_eq!(places(&rig), expected([third, other, second, oldest, last]));
+    // A project has one first build at a time.
+    rig.motor.storage.mark_went_first(last).unwrap();
+    assert_eq!(places(&rig), expected([last, other, second, third, oldest]));
+    assert!(!rig.motor.storage.job(third).unwrap().went_first);
+    // Another project's first build changes nothing here.
+    rig.motor.storage.mark_went_first(other).unwrap();
+    assert_eq!(places(&rig), expected([last, other, second, third, oldest]));
+    assert!(rig.motor.storage.job(last).unwrap().went_first);
+    // A list for one platform shows the same places.
+    let only_macos = rig.motor.builds(&Request {
+        platform: Some("macos".into()),
+    });
+    assert_eq!(only_macos.builds[0].place, Some(1));
 }
 
 #[tokio::test]

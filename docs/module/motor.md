@@ -472,16 +472,17 @@ Shows the jobs of this computer that wait, upload or run, whoever started them. 
 ck motor list [--platform linux|windows|macos] [--json]
 ```
 
-Jobs that have a server come first. The waiting ones follow, grouped by platform, in the order they were asked for, and last the ones whose files are still being copied:
+Jobs that have a server come first. The waiting ones follow, grouped by platform, in the order of their place, and last the ones whose files are still being copied:
 
 ```text
-JOB            STATE    PLATFORM  PROJECT  FOR     LIMIT  FOLDER         REASON
-01a2a1b2-3c4d  running  linux     my-app   39 min  1 h    ~/work/my-app
-01a2a1b4-0011  waiting  macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
+JOB            STATE    PLACE  PLATFORM  PROJECT  FOR     LIMIT  FOLDER         REASON
+01a2a1b2-3c4d  running  -      linux     my-app   39 min  1 h    ~/work/my-app
+01a2a1b4-0011  waiting  1      macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
 ```
 
 - **JOB:** the first 13 characters of the job ID. `ck motor cancel --any` accepts them.
 - **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; `running`; or `returning`, when its command has ended and the files it returns are on their way.
+- **PLACE:** the job's place among this computer's waiting jobs for the same platform; 1 is next. Jobs of other people, and your own jobs on other computers, aren't counted, so 1 doesn't mean that the next free server is yours.
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.
@@ -492,10 +493,10 @@ The list never shows a job's command, output or environment, and it says nothing
 `--json` prints one object instead, with every job in `builds`:
 
 ```json
-{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":false,"reason":"waiting for a free macOS server","gives_up_at_ms":1798043200000}]}
+{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":false,"reason":"waiting for a free macOS server","gives_up_at_ms":1798043200000,"place":1}]}
 ```
 
-`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. `first` is for CortexKit's own use and is `false` for your jobs. `gives_up_at_ms` is when a waiting job gives up, or `null` while its waiting time stands still. An empty list is `{"builds":[]}`.
+`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. `first` is for CortexKit's own use and is `false` for your jobs. `gives_up_at_ms` is when a waiting job gives up, or `null` while its waiting time stands still. Only a waiting job has `place`. An empty list is `{"builds":[]}`.
 
 Exit status 0 means the list was printed, also when it is empty; 200 means Remote Builds couldn't answer, with the reason on stderr; 204 means bad arguments.
 
