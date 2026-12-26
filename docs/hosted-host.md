@@ -399,6 +399,16 @@ The host also stops a job that the broker lists as `ignored` in its heartbeat re
 because it has settled the job or placed it elsewhere (`job_disowned_by_broker`).
 Tests: `crates/motor-host/src/server/job/tests/deadline_tests.rs`.
 
+#### After the result
+
+Once `motor-host` has stored a job's result, the guest ends its VM by itself: it
+finishes its reports, stops its services and unmounts its disks. It has 12 minutes
+for that, which is longer than those steps can take together. The job's own time
+limit no longer matters then. A VM that is still there is stopped hard, with
+`job_vm_did_not_end` in the log. The result and the bill don't change, and the
+checkout disk is checked before its next job, as after any interrupted job. If
+`motor-host` restarts in between, the 12 minutes start again.
+
 ### Helper job VM settings
 
 Supply the job_vms object with --job-vm-settings /path/to/job-vms.json on a

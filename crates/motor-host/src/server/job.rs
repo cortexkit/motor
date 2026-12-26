@@ -26,6 +26,15 @@ const PREPARATION_ALLOWANCE_MS: u64 = 20 * 60 * 1000;
 /// names another limit.
 const MAX_QUEUE_WAIT_S: u64 = 24 * 60 * 60;
 
+/// How long a guest may take to end its VM once it knows that its result is
+/// stored. These are its steps, each with the longest time it can take by itself:
+///
+/// - the last requests to the compile cache: 2 minutes;
+/// - reports that motor-host has not confirmed yet: 10 seconds;
+/// - the shutdown by systemd, which waits 90 seconds twice for the services, for
+///   the disks and for the processes that are left: 9 minutes.
+const GUEST_END_MS: u64 = 12 * 60 * 1000;
+
 #[derive(Default)]
 pub(super) struct Launch {
     started: AtomicBool,
@@ -753,6 +762,20 @@ impl Runtime {
                 });
             }
         }
+        // The command is over, so its time limits no longer matter.
+        let ending = self.guest_ends.lock().expect("guest ends");
+        if let Some(&told) = ending.get(&e.claims.jti) {
+            let deadline = told.saturating_add(GUEST_END_MS);
+            return (now_ms >= deadline).then(|| ExpiredDeadline {
+                reason: "guest_end",
+                limit_source: "guest_end_limit",
+                detail: "server stopped the VM: it did not end after its job".into(),
+                measured_from_ms: Some(told),
+                deadline_ms: Some(deadline),
+                never_started: false,
+            });
+        }
+        drop(ending);
         let lease = &host.snapshot.leases[&e.claims.jti];
         let Some(started) = lease.started_at_ms else {
             return [
@@ -930,6 +953,24 @@ impl Runtime {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Starts the time in which a finished job's guest has to end its VM, also
+    /// for guests that were told by an earlier motor-host.
+    fn watch_guest_ends(&self, now_ms: u64) {
+        let host = self.host.lock().expect("host lock");
+        let executions = &host.snapshot.per_job.executions;
+        let mut ends = self.guest_ends.lock().expect("guest ends");
+        ends.retain(|job, _| executions.get(job).is_some_and(|e| !e.ended));
+        for (job, execution) in executions.open() {
+            if execution.evidence.as_ref().is_some_and(|evidence| {
+                evidence.winner == Some(crate::state::settlement::Winner::Guest)
+                    && evidence.unclean_stop == Some(false)
+                    && evidence.exit.is_none()
+            }) {
+                ends.entry(job.clone()).or_insert(now_ms);
+            }
+        }
+    }
+
     pub(super) fn tick_jobs(self: &Arc<Self>, now_ms: u64) -> Result<()> {
         if !self.per_job() {
             return Ok(());
@@ -952,6 +993,7 @@ impl Runtime {
                     })
                 });
         }
+        self.watch_guest_ends(now_ms);
         let due: Vec<_> = {
             let host = self.host.lock().expect("host lock");
             host.snapshot
@@ -1031,6 +1073,9 @@ impl Runtime {
                         measured_from_ms = deadline.measured_from_ms,
                         "job_deadline_stop"
                     );
+                    if deadline.reason == "guest_end" {
+                        tracing::warn!(jti = job, "job_vm_did_not_end");
+                    }
                 }
                 drop(host);
                 self.stop_job(&job, true, true)

@@ -1041,6 +1041,13 @@ async fn collect(
                     tokio::task::spawn_blocking(move || runtime.stop_job(&job, false, true))
                         .await?
                         .context("stop job VM after terminal acknowledgement failed")?;
+                } else {
+                    // Writing it can have taken minutes.
+                    runtime
+                        .guest_ends
+                        .lock()
+                        .expect("guest ends")
+                        .insert(claims.jti.clone(), now_ms());
                 }
                 return Ok(ack_written);
             }

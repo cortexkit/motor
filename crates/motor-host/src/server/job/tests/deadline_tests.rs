@@ -494,6 +494,90 @@ async fn a_start_reported_too_late_is_not_passed_on() {
     assert_eq!(first["type"], "terminal", "no start before the refusal");
 }
 
+#[tokio::test]
+async fn a_vm_that_does_not_end_after_its_job_is_stopped_and_its_disk_checked() {
+    for restarted in [false, true] {
+        let (runtime, fake, _) = fixture();
+        delivered_job(&runtime, LONG_RUN_S);
+        let told = BILLING_ISSUED_S * 1000 + 120_000;
+        runtime
+            .host
+            .lock()
+            .unwrap()
+            .job_started(JOB, told - 60_000)
+            .unwrap();
+        let c = runtime.host.lock().unwrap().snapshot.leases[JOB]
+            .claims
+            .clone();
+        let (relay, guest) = UnixStream::pair().unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+        let result = json!({"type":"terminal","job_id":JOB,"outcome":{"type":"exit","code":0},
+            "wall_ms":1,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,
+            "workspace_changes":null});
+        write_frame(&mut guest, &result).await.unwrap();
+        let (collected, ()) = tokio::join!(
+            stream::collect_for_test(&runtime, &c, relay, None, || told),
+            async {
+                let reply = read_frame(&mut guest).await.unwrap();
+                assert_eq!(reply["type"], "terminal_stored");
+                drop(guest);
+            }
+        );
+        collected.unwrap();
+        let mut began = told;
+        if restarted {
+            runtime.guest_ends.lock().unwrap().clear();
+            began = told + 5 * 60_000;
+            runtime.tick_jobs(began).unwrap();
+        }
+        let deadline = began + GUEST_END_MS;
+        runtime.tick_jobs(deadline - 1).unwrap();
+        assert!(!fake.stopped.load(Ordering::Acquire));
+        let logs = crate::test_logs::capture(|| runtime.tick_jobs(deadline).unwrap());
+        assert!(fake.stopped.load(Ordering::Acquire));
+        assert!(
+            logs.iter().any(|line| line.contains("job_vm_did_not_end")),
+            "{logs:?}"
+        );
+        let host = runtime.host.lock().unwrap();
+        // The result and the bill stay what the job reported.
+        let billing = &host.snapshot.billing[JOB];
+        assert_eq!(
+            billing.terminal.as_ref().unwrap()["outcome"],
+            result["outcome"]
+        );
+        assert_eq!(
+            billing.usage.as_ref().unwrap().outcome,
+            motor_lease::UsageOutcome::Exit
+        );
+        let disk = &host.snapshot.per_job.executions[JOB].disk_id;
+        assert!(host.snapshot.per_job.disks[disk].quarantined);
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_used_its_whole_time_limit_may_still_end_its_vm() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, 300);
+    let started = BILLING_ISSUED_S * 1000 + 1000;
+    let over = started + 300_000;
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.job_started(JOB, started).unwrap();
+        let result = json!({"type":"terminal","job_id":JOB,"outcome":{"type":"signal","signal":9},
+            "wall_ms":1,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,
+            "workspace_changes":null,"killed":"deadline"});
+        host.receive_terminal(JOB, result, over).unwrap();
+        host.job_stop_intent(JOB, false).unwrap();
+    }
+    runtime.tick_jobs(over).unwrap();
+    runtime.tick_jobs(over + GUEST_END_MS - 1).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    runtime.tick_jobs(over + GUEST_END_MS).unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+}
+
 #[test]
 fn a_job_adopted_after_a_restart_is_never_called_unstarted() {
     let (runtime, fake, _) = fixture();
