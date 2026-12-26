@@ -34,6 +34,32 @@ impl ExecClient for FakeRunner {
     }
 }
 
+/// Somebody works in the checkout while the job runs.
+struct Editing<F> {
+    runner: FakeRunner,
+    edit: F,
+}
+
+#[async_trait]
+impl<F: Fn() + Send + Sync> ExecClient for Editing<F> {
+    fn local_workspace(&self) -> Option<&Path> {
+        self.runner.local_workspace()
+    }
+    async fn run(&self, request: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError> {
+        (self.edit)();
+        self.runner.run(request).await
+    }
+    async fn attach(&self, id: Uuid, secret: &str) -> Result<Box<dyn RecordStream>, SubmitError> {
+        self.runner.attach(id, secret).await
+    }
+    async fn status(&self, _: Uuid, _: &str) -> Result<JobStatusReply, SubmitError> {
+        unreachable!()
+    }
+    async fn cancel(&self, _: Uuid, _: Option<&str>) -> Result<(), String> {
+        unreachable!()
+    }
+}
+
 fn terminal(id: Uuid) -> serde_json::Value {
     json!(StreamRecord::Terminal(TerminalRecord::new(
         id,
@@ -88,7 +114,7 @@ fn stream(id: Uuid, paths: &[String], chunked: bool, bytes: &[u8]) -> Vec<serde_
     records
 }
 
-async fn run(client: &FakeRunner, paths: Vec<String>, attach: bool) -> (u8, String) {
+async fn run<C: ExecClient>(client: &C, paths: Vec<String>, attach: bool) -> (u8, String) {
     let (_tx, mut interrupts) = mpsc::channel(1);
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -107,15 +133,11 @@ async fn run(client: &FakeRunner, paths: Vec<String>, attach: bool) -> (u8, Stri
         )
         .await
     } else {
-        let request = RunRequest::new(
-            client.root.to_str().unwrap(),
-            client.root.to_str().unwrap(),
-            client.root.to_str().unwrap(),
-            "true",
-        )
-        .with_return_paths(paths)
-        .with_return_chunked(true)
-        .with_return_max_bytes(shared::RETURN_CHUNKED_MAX_BYTES_CAP);
+        let root = client.local_workspace().unwrap().to_str().unwrap();
+        let request = RunRequest::new(root, root, root, "true")
+            .with_return_paths(paths)
+            .with_return_chunked(true)
+            .with_return_max_bytes(shared::RETURN_CHUNKED_MAX_BYTES_CAP);
         drive_run(client, &request, None, &mut out, &mut err, &mut interrupts).await
     };
     assert!(out.is_empty());
@@ -605,4 +627,115 @@ fn cli_return_refuses_names_that_windows_reads_as_another_file() {
     }
     assert_eq!(fs::read(root.join("file")).unwrap(), b"keep");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn cli_return_keeps_a_file_that_changed_while_the_job_ran() {
+    let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for chunked in [false, true] {
+        for (old, edited, kept) in [
+            // Edited, or created only after the copy.
+            (Some("old"), Some("mine"), true),
+            (None, Some("mine"), true),
+            // Untouched, or saved again with the same contents.
+            (Some("old"), None, false),
+            (Some("old"), Some("old"), false),
+            // Already the returned contents.
+            (Some("old"), Some("new"), false),
+        ] {
+            let scratch = cortexkit_test_support::ScratchDir::new("cli-return-changed");
+            let root = canonicalize(scratch.path()).unwrap();
+            let path = root.join("folder/out");
+            fs::create_dir(root.join("folder")).unwrap();
+            if let Some(old) = old {
+                fs::write(&path, old).unwrap();
+            }
+            let id = Uuid::now_v7();
+            let paths = vec![path.to_str().unwrap().to_owned()];
+            let edit = || {
+                if let Some(edited) = edited {
+                    fs::write(&path, edited).unwrap();
+                    crate::local_files::set_modified(&path, some_day).unwrap();
+                }
+            };
+            let client = Editing {
+                runner: FakeRunner {
+                    root: root.clone(),
+                    records: stream(id, &paths, chunked, b"new"),
+                    submissions: AtomicUsize::new(0),
+                },
+                edit,
+            };
+            let (code, err) = run(&client, paths.clone(), false).await;
+            assert_eq!(code, 23, "{err}");
+            let beside = path.with_file_name(format!("out.returned-{}", &id.to_string()[..8]));
+            let said: Vec<_> = err
+                .lines()
+                .filter(|line| line.contains(&paths[0]))
+                .collect();
+            if kept {
+                assert_eq!(fs::read(&path).unwrap(), b"mine");
+                assert_eq!(fs::read(&beside).unwrap(), b"new");
+                assert_eq!(
+                    said,
+                    [format!(
+                        "ck motor run: kept your changed {}; the returned file is beside it as {} (3 bytes)",
+                        path.display(),
+                        beside.display()
+                    )]
+                );
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"new", "{old:?} {edited:?}");
+                assert!(!beside.exists());
+                assert_eq!(
+                    said,
+                    [format!(
+                        "ck motor run: returned {} (3 bytes)",
+                        path.display()
+                    )]
+                );
+                let written = fs::metadata(&path).unwrap().modified().unwrap() != some_day;
+                assert_eq!(
+                    written,
+                    edited != Some("new"),
+                    "the same bytes stay as they are"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_return_on_attach_replaces_only_its_own_earlier_file() {
+    let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-attach");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let id = Uuid::now_v7();
+    let client = FakeRunner {
+        root: root.clone(),
+        records: stream(id, &paths, true, b"new"),
+        submissions: AtomicUsize::new(0),
+    };
+    let beside = root.join(format!("out.returned-{}", &id.to_string()[..8]));
+    fs::write(&path, b"mine").unwrap();
+    for earlier in [None, Some("new"), Some("stale")] {
+        if let Some(earlier) = earlier {
+            fs::write(&beside, earlier).unwrap();
+            crate::local_files::set_modified(&beside, some_day).unwrap();
+        }
+        let (code, err) = run(&client, paths.clone(), true).await;
+        assert_eq!(code, 23, "{err}");
+        assert_eq!(err.matches("kept your changed").count(), 1, "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert_eq!(fs::read(&beside).unwrap(), b"new");
+        let written = fs::metadata(&beside).unwrap().modified().unwrap() != some_day;
+        assert_eq!(written, earlier != Some("new"), "{earlier:?}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+    // A removed file comes back under its own name.
+    fs::remove_file(&path).unwrap();
+    run(&client, paths, true).await;
+    assert_eq!(fs::read(&path).unwrap(), b"new");
 }

@@ -984,6 +984,16 @@ non-executable when the bit is reported. A runner that doesn't report the bit
 from the build folder (`target/`) don't report the bit yet and are left as
 before.
 
+A returned file never replaces a local file that changed since the job was
+submitted, or that was created since then: the local file stays, and the returned
+one is written beside it as `NAME.returned-` and the first 8 characters of the job
+ID, with one line on stderr. `ck motor run` compares size, modification time and
+SHA-256. `ck motor attach` has nothing to compare with and treats every local file
+with other contents as changed. A local file that already has the returned
+contents is left alone. Tests: `cli_return_keeps_a_file_that_changed_while_the_job_ran`,
+`cli_return_on_attach_replaces_only_its_own_earlier_file`
+(`crates/motor-module/src/cli/return_tests.rs`).
+
 `--memory N`: Refused if `memory_sizes` is off. On Linux, it requests a job memory limit
 in GiB. On macOS and Windows, it requests a minimum VM size in GiB; the lease
 uses the corresponding size from the table above. Without the flag, the

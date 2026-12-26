@@ -939,6 +939,15 @@ async fn drive_run_with_secret_directory<C: ExecClient + ?Sized>(
     err: &mut dyn Write,
     interrupts: &mut mpsc::Receiver<()>,
 ) -> u8 {
+    let workspace = PathBuf::from(&request.workspace_key);
+    let before = if request.return_paths.is_empty() {
+        returned_files::Before::new()
+    } else {
+        let (root, paths) = (workspace.clone(), request.return_paths.clone());
+        tokio::task::spawn_blocking(move || returned_files::before(&root, &paths))
+            .await
+            .unwrap_or_default()
+    };
     let stream = match client.run(request).await {
         Ok(stream) => stream,
         Err(SubmitError::NotSent(message) | SubmitError::CapabilityUnavailable(message)) => {
@@ -958,12 +967,13 @@ async fn drive_run_with_secret_directory<C: ExecClient + ?Sized>(
         stream,
         Session {
             returns: returned_files::Returns::new(
-                Some(PathBuf::from(&request.workspace_key)),
+                Some(workspace),
                 Some(request.return_paths.clone()),
                 request
                     .return_max_bytes
                     .unwrap_or(cortexkit_exec_remote_types::RETURN_CHUNKED_MAX_BYTES_CAP),
-            ),
+            )
+            .with_before(before),
             files_copied: Some(files_copied::notice(request)),
             job_id: None,
             secret: None,
@@ -1771,7 +1781,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 };
             }
             StreamRecord::Terminal(terminal) => {
-                session.returns.finish(err);
+                session.returns.finish(terminal.job_id, err).await;
                 if let Some(state) = &hosted {
                     let _ = writeln!(
                         err,

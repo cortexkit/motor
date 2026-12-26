@@ -27,6 +27,34 @@ pub(super) fn stage(_: &Path) -> io::Result<File> {
         )
 }
 
+/// The file at `relative` below `root`, or nothing if there is none. Like
+/// [`install`] it follows no link.
+pub(super) fn open(root: &Path, relative: &Path) -> io::Result<Option<File>> {
+    for component in relative.components() {
+        check_name(component.as_os_str())?;
+    }
+    let opened = (|| {
+        let mut held = HeldFolders::new(root)?;
+        let mut folder = root.to_path_buf();
+        for component in relative.parent().unwrap().components() {
+            if let Component::Normal(component) = component {
+                folder.push(component);
+                held.add(&folder)?;
+            }
+        }
+        let path = root.join(relative);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::other(super::NOT_REGULAR));
+        }
+        File::open(path)
+    })();
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Puts `data` at `relative` below `root` in one step, and creates missing
 /// folders. Nothing outside `root` is touched, whatever happens to the folders
 /// meanwhile. Windows has no executable bit to set, and a new file takes its

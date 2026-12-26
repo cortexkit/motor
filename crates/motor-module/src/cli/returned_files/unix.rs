@@ -68,6 +68,42 @@ fn open_root(root: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
+/// The file at `relative` below `root`, or nothing if there is none. Like
+/// [`install`] it follows no link.
+pub(super) fn open(root: &Path, relative: &Path) -> io::Result<Option<File>> {
+    let opened = (|| {
+        let mut directory = open_root(root)?;
+        for component in relative.parent().unwrap().components() {
+            if let Component::Normal(component) = component {
+                directory = open_directory(&directory, &name(component)?)?;
+            }
+        }
+        let file = name(relative.file_name().unwrap())?;
+        // Without O_NONBLOCK, opening a pipe would wait for a writer.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                file.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(libc::ELOOP) => io::Error::other(super::NOT_REGULAR),
+                _ => error,
+            });
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    })();
+    match opened {
+        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
+        Ok(_) => Err(io::Error::other(super::NOT_REGULAR)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Puts `data` at `relative` below `root` in one step, and creates missing
 /// folders. Nothing outside `root` is touched, whatever happens to the folders
 /// meanwhile. Without a `reported_mode` an existing file keeps its permissions.

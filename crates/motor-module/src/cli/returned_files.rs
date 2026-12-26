@@ -1,10 +1,13 @@
 //! Local installation of returned files, bounded by the submitting checkout.
 use cortexkit_exec_remote_types as shared;
+use motor_protocol::Uuid;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::File,
-    io::{self, Seek, Write},
-    path::{Component, Path},
+    io::{self, Read, Seek, Write},
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 #[cfg(unix)]
@@ -18,8 +21,54 @@ use windows as disk;
 
 const NOT_REGULAR: &str = "destination is not a regular file (symlinks are refused)";
 
+/// The local file of each return path when the job got its copy of the folder.
+/// A path without an entry had no file, or nothing is known about it: either way
+/// a file found there later is somebody's work.
+pub(super) type Before = BTreeMap<String, Local>;
+
+/// What tells one version of a local file from another.
+#[derive(Clone)]
+pub(super) struct Local {
+    size: u64,
+    modified: Option<SystemTime>,
+    sha256: String,
+}
+
+/// Reads the return paths whole, so call it from a blocking thread, and before
+/// the job is submitted: an edit made while ck-motor copies the folder must
+/// count as a change, whether or not the copy has it.
+pub(super) fn before(root: &Path, paths: &[String]) -> Before {
+    let read = |path: &String| -> Option<Local> {
+        let relative = relative_path(root, Path::new(path)).ok()?;
+        let file = disk::open(root, relative).ok()??;
+        let metadata = file.metadata().ok()?;
+        Some(Local {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            sha256: digest(file).ok()?,
+        })
+    };
+    paths
+        .iter()
+        .filter_map(|path| Some((path.clone(), read(path)?)))
+        .collect()
+}
+
+fn digest(mut file: File) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&buffer[..read]);
+    }
+}
+
 pub(super) struct Returns {
-    root: Option<std::path::PathBuf>,
+    root: Option<PathBuf>,
+    before: Before,
     requested: Vec<String>,
     from_run: bool,
     workspace_from_job: bool,
@@ -31,13 +80,10 @@ pub(super) struct Returns {
 }
 
 impl Returns {
-    pub(super) fn new(
-        root: Option<std::path::PathBuf>,
-        requested: Option<Vec<String>>,
-        cap: u64,
-    ) -> Self {
+    pub(super) fn new(root: Option<PathBuf>, requested: Option<Vec<String>>, cap: u64) -> Self {
         Self {
             root,
+            before: Before::new(),
             from_run: requested.is_some(),
             workspace_from_job: false,
             requested: requested.unwrap_or_default(),
@@ -47,6 +93,13 @@ impl Returns {
             result: None,
             invalid: None,
         }
+    }
+
+    /// What [`before`] read. Without it, as on a later attach, every local file
+    /// with other contents counts as changed.
+    pub(super) fn with_before(mut self, before: Before) -> Self {
+        self.before = before;
+        self
     }
 
     pub(super) fn requested(&mut self, paths: Vec<String>) {
@@ -205,46 +258,154 @@ impl Returns {
         }
     }
 
-    pub(super) fn finish(&mut self, err: &mut dyn Write) {
+    /// Puts the returned files in place and says for each what happened to it.
+    /// Comparing and writing them can take a while, so it happens on a blocking
+    /// thread.
+    pub(super) async fn finish(&mut self, job: Uuid, err: &mut dyn Write) {
+        let delivery = self.delivery(job);
+        if delivery.files.is_empty() {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || delivery.install()).await {
+            Ok(lines) => {
+                for line in lines {
+                    let _ = writeln!(err, "{line}");
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    err,
+                    "ck motor run: writing the returned files failed: {error}"
+                );
+            }
+        }
+    }
+
+    fn delivery(&mut self, job: Uuid) -> Delivery {
         let results = self.result.take().unwrap_or_else(|| {
             self.requested
                 .iter()
                 .map(|_| Err("read_error (no return result received)".into()))
                 .collect()
         });
-        for (path, result) in self.requested.iter().zip(results) {
-            let result = match &self.invalid {
-                Some(cause) => Err(cause.clone()),
-                None => result,
-            }
-            .and_then(|mut data| {
-                let root = self
-                    .root
-                    .as_deref()
-                    .ok_or_else(|| "escape (local workspace unavailable)".to_string())?;
-                install(root, Path::new(path), &mut data.file, data.executable)?;
-                Ok(data.size)
-            });
-            match result {
-                Ok(size) => {
-                    let _ = writeln!(err, "ck motor run: returned {path} ({size} bytes)");
-                }
-                Err(cause) => {
-                    let hint = match cause.as_str() {
-                        "missing" => " (the job didn't create it, or it is outside the workspace)",
-                        "not_regular" => " (the path does not name a regular file)",
-                        "escape" => " (the path leaves the checkout or crosses a link or junction)",
-                        "over_cap" => " (the returned files would exceed the byte limit)",
-                        "frame_limit" => " (the return data would exceed the message size limit)",
-                        "read_error" => " (the file could not be read or verified)",
-                        "expired" => " (the runner no longer has the returned file)",
-                        _ => "",
-                    };
-                    let _ = writeln!(err, "ck motor run: not returned {path}: {cause}{hint}");
-                }
-            }
+        let files = self
+            .requested
+            .iter()
+            .zip(results)
+            .map(|(path, result)| {
+                let result = match &self.invalid {
+                    Some(cause) => Err(cause.clone()),
+                    None => result,
+                };
+                (path.clone(), self.before.get(path).cloned(), result)
+            })
+            .collect();
+        Delivery {
+            root: self.root.clone(),
+            job,
+            files,
         }
     }
+}
+
+/// Returned files on their way to the local checkout, each with the local file
+/// from before the job.
+struct Delivery {
+    root: Option<PathBuf>,
+    job: Uuid,
+    files: Vec<(String, Option<Local>, Result<Staged, String>)>,
+}
+
+impl Delivery {
+    /// Returns the lines for stderr.
+    fn install(self) -> Vec<String> {
+        let (root, job) = (self.root, self.job);
+        self.files
+            .into_iter()
+            .map(|(path, before, staged)| {
+                let result = staged.and_then(|mut staged| {
+                    let root = root
+                        .as_deref()
+                        .ok_or_else(|| "escape (local workspace unavailable)".to_string())?;
+                    let beside =
+                        deliver(root, Path::new(&path), &mut staged, before, job)?;
+                    Ok((staged.size, beside))
+                });
+                match result {
+                    Ok((size, None)) => format!("ck motor run: returned {path} ({size} bytes)"),
+                    Ok((size, Some(beside))) => format!(
+                        "ck motor run: kept your changed {path}; the returned file is beside it as {} ({size} bytes)",
+                        beside.display()
+                    ),
+                    Err(cause) => {
+                        let hint = match cause.as_str() {
+                            "missing" => {
+                                " (the job didn't create it, or it is outside the workspace)"
+                            }
+                            "not_regular" => " (the path does not name a regular file)",
+                            "escape" => {
+                                " (the path leaves the checkout or crosses a link or junction)"
+                            }
+                            "over_cap" => " (the returned files would exceed the byte limit)",
+                            "frame_limit" => {
+                                " (the return data would exceed the message size limit)"
+                            }
+                            "read_error" => " (the file could not be read or verified)",
+                            "expired" => " (the runner no longer has the returned file)",
+                            _ => "",
+                        };
+                        format!("ck motor run: not returned {path}: {cause}{hint}")
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// Puts a returned file at `path`, unless that would take away what somebody
+/// wrote there since the job got its copy. Then it goes beside the local file,
+/// and the result is where.
+fn deliver(
+    root: &Path,
+    path: &Path,
+    staged: &mut Staged,
+    before: Option<Local>,
+    job: Uuid,
+) -> Result<Option<PathBuf>, String> {
+    let refused = |error: io::Error| format!("read_error (local write refused: {error})");
+    let relative = relative_path(root, path)?;
+    let returned = format!("{:x}", staged.hash.clone().finalize());
+    if let Some(file) = disk::open(root, relative).map_err(refused)? {
+        let metadata = file.metadata().map_err(refused)?;
+        let local = match &before {
+            // Like Git, take a file with its old size and time as unchanged.
+            Some(before)
+                if before.size == metadata.len()
+                    && before.modified.is_some()
+                    && before.modified == metadata.modified().ok() =>
+            {
+                before.sha256.clone()
+            }
+            _ => digest(file).map_err(refused)?,
+        };
+        if local == returned {
+            return Ok(None);
+        }
+        if before.is_none_or(|before| before.sha256 != local) {
+            let mut name = path.file_name().unwrap_or_default().to_owned();
+            name.push(format!(".returned-{}", &job.simple().to_string()[..8]));
+            let beside = path.with_file_name(name);
+            let earlier = disk::open(root, relative_path(root, &beside)?)
+                .and_then(|file| file.map(digest).transpose())
+                .map_err(refused)?;
+            if earlier.as_ref() != Some(&returned) {
+                install(root, &beside, &mut staged.file, staged.executable)?;
+            }
+            return Ok(Some(beside));
+        }
+    }
+    install(root, path, &mut staged.file, staged.executable)?;
+    Ok(None)
 }
 
 struct Staged {
@@ -319,7 +480,8 @@ mod tests {
             Some(root.clone()),
             None,
             shared::RETURN_CHUNKED_MAX_BYTES_CAP,
-        );
+        )
+        .with_before(before(&root, std::slice::from_ref(&path)));
         returns.requested(vec![path.clone()]);
         returns.job_cap(shared::RETURN_LARGE_MAX_BYTES_CAP);
         let id = motor_protocol::Uuid::now_v7();
@@ -361,9 +523,7 @@ mod tests {
         );
         returns.manifest(&manifest, 0);
         assert_eq!(std::fs::read(&destination).unwrap(), b"original");
-        let mut err = Vec::new();
-        returns.finish(&mut err);
-        assert!(String::from_utf8(err).unwrap().contains("134217728 bytes"));
+        assert!(returns.delivery(id).install()[0].contains("134217728 bytes"));
         assert_eq!(std::fs::metadata(&destination).unwrap().len(), 134_217_728);
         assert_eq!(
             std::fs::read_dir(&root).unwrap().count(),
@@ -399,7 +559,7 @@ mod tests {
         );
         returns.manifest(&manifest, 0);
         assert!(returns.chunks.is_empty());
-        returns.finish(&mut Vec::new());
+        returns.delivery(id).install();
         assert!(!destination.exists());
         returns.restart();
         returns.chunk(&chunk);
@@ -412,7 +572,7 @@ mod tests {
         );
         returns.manifest(&bad, 0);
         assert!(returns.chunks.is_empty());
-        returns.finish(&mut Vec::new());
+        returns.delivery(id).install();
         assert!(!destination.exists());
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
