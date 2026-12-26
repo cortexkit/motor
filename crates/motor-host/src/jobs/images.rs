@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
 };
 
 pub struct Images {
@@ -161,6 +161,9 @@ impl Images {
         Ok(())
     }
 
+    /// Deletes every image that is neither current nor held by a job. It skips
+    /// an image that is being published or copied, for which it would have to
+    /// wait minutes; the tick calls this again a few seconds later.
     pub fn gc(&self) -> Result<()> {
         let candidates = self
             .host
@@ -174,7 +177,11 @@ impl Images {
             .collect::<Vec<_>>();
         for id in candidates {
             let operation = self.operation(&id);
-            let _operation = operation.lock().expect("image operation");
+            let _operation = match operation.try_lock() {
+                Ok(operation) => operation,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => panic!("image operation"),
+            };
             if self
                 .host
                 .lock()
@@ -234,6 +241,9 @@ impl Resources for Images {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.gc()
+    }
+    fn remove_unused(&self) -> Result<()> {
         self.gc()
     }
     fn acquire_recovery(

@@ -429,6 +429,10 @@ and tool prerequisites. No drain is needed. From the repository root:
    If publication is refused for space, it needs more room than the host can
    free now; retry after running jobs end.
 
+   Publishing takes minutes, because the helper copies the image and then once
+   more for each account. Builds start and end as usual meanwhile, on the
+   previous image. The host deletes that image within seconds of its last use.
+
 ### New per-job worktrees
 
 An existing checkout disk keeps its own files. For a new worktree with

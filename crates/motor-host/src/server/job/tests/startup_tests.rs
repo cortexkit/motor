@@ -212,6 +212,66 @@ fn running_host_publishes_a_new_generation_through_the_admin_socket() {
     assert!(runtime.host.lock().unwrap().snapshot.per_job.images["gen-2"].current);
 }
 
+#[test]
+fn a_job_that_ends_during_a_publication_does_not_stop_the_tick() {
+    let (runtime, fake, _storage) = managed();
+    runtime
+        .select_initial_job_images("gen-1", unix_ms())
+        .unwrap();
+    runtime.prepare_job_startup().unwrap();
+    runtime.recover().unwrap();
+    runtime.tick(unix_ms()).unwrap();
+    claim(&runtime, &claims(JOB));
+    *fake.hang.lock().unwrap() = "publish";
+    let publisher = runtime.clone();
+    let publication =
+        std::thread::spawn(move || publisher.publish_job_images("gen-2", unix_ms()).unwrap());
+    let deadline = std::time::Instant::now() + STUCK;
+    while !fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|call| call == "publish:gen-2")
+    {
+        assert!(std::time::Instant::now() < deadline, "publication stuck");
+        std::thread::yield_now();
+    }
+    let ending = runtime.clone();
+    let (sent, ticked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        ending.stop_job(JOB, true, false).unwrap();
+        ending.tick(unix_ms()).unwrap();
+        let _ = sent.send(());
+    });
+    let ticked = ticked.recv_timeout(STUCK);
+    *fake.gate.0.lock().unwrap() = true;
+    fake.gate.1.notify_all();
+    publication.join().unwrap();
+    ticked.expect("the tick waits for the publication");
+    assert!(runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].ended);
+}
+
+#[test]
+fn the_tick_deletes_an_unused_image_although_no_job_ends() {
+    let (runtime, fake, _storage) = managed();
+    runtime
+        .select_initial_job_images("gen-1", unix_ms())
+        .unwrap();
+    fake.fail_image_removal.store(true, Ordering::SeqCst);
+    assert!(runtime.publish_job_images("gen-2", unix_ms()).is_err());
+    let removed = || {
+        let host = runtime.host.lock().unwrap();
+        let images = &host.snapshot.per_job.images;
+        assert!(images["gen-2"].current);
+        images["gen-1"].removed
+    };
+    assert!(!removed());
+    fake.fail_image_removal.store(false, Ordering::SeqCst);
+    runtime.tick(unix_ms()).unwrap();
+    assert!(removed());
+}
+
 #[tokio::test]
 async fn image_managed_runtime_starts_and_serves_a_job() {
     let (runtime, fake, _storage) = managed();

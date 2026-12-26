@@ -108,6 +108,7 @@ struct Fake {
     fail_ack: AtomicBool,
     fail_poll: AtomicBool,
     fail_adopt: AtomicBool,
+    fail_image_removal: AtomicBool,
     exit_polls: std::sync::atomic::AtomicU64,
     disconnect_on_run: AtomicBool,
     terminal_after_run: Mutex<Option<Value>>,
@@ -208,6 +209,7 @@ impl Control for Fake {
             .lock()
             .unwrap()
             .push(format!("publish:{generation}"));
+        self.wait("publish");
         Ok(())
     }
     fn prepare_job_images(&self, generation: &str, _: &str) -> Result<()> {
@@ -222,6 +224,10 @@ impl Control for Fake {
             .lock()
             .unwrap()
             .push(format!("remove:{generation}"));
+        ensure!(
+            !self.fail_image_removal.load(Ordering::SeqCst),
+            "image removal failed"
+        );
         Ok(())
     }
     fn host_available_mib(&self) -> anyhow::Result<u64> {

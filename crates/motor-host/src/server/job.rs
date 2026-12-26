@@ -900,6 +900,11 @@ impl Runtime {
         if full_pass {
             self.unload_finished_jobs();
             tick_step(&mut failure, "forget_jobs", self.forget_finished_jobs());
+            tick_step(
+                &mut failure,
+                "remove_images",
+                self.job_resources.remove_unused(),
+            );
         }
         tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
         tick_step(

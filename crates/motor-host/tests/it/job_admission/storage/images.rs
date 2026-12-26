@@ -214,6 +214,41 @@ fn one_accounts_copy_does_not_hold_up_a_job_of_an_account_that_has_its_copy() {
 }
 
 #[test]
+fn an_unused_image_that_is_being_copied_is_deleted_once_the_copy_ends() {
+    let root = scratch();
+    let storage = Storage::new(FLOOR + 20 * CAP);
+    let mut h = durable_host(root.path(), 10_000);
+    enable(&mut h, &storage);
+    publish(&mut h, "gen-1");
+    h.claim(job(JOB), AT).unwrap();
+    publish(&mut h, "gen-2");
+    let execution = h.snapshot.per_job.executions[JOB].clone();
+    let host = Arc::new(HostMutex::new(h));
+    let resources = Arc::new(Images::new(host.clone(), storage.clone()));
+    let (began, go_on) = storage.hold_next_prepare();
+    let copier = resources.clone();
+    let copy = std::thread::spawn(move || copier.prepare(&execution));
+    began.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The job is refused while its account's copy is still being made.
+    host.lock().unwrap().job_stopped(JOB, false).unwrap();
+    let releasing = resources.clone();
+    let (sent, released) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(releasing.release(JOB).is_ok());
+    });
+    assert!(released
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a job's end waits for an image copy"));
+    assert!(storage.removed_images.lock().unwrap().is_empty());
+    go_on.send(()).unwrap();
+    // The copy lost its reservation with the job.
+    assert!(copy.join().unwrap().is_err());
+    resources.remove_unused().unwrap();
+    assert_eq!(*storage.removed_images.lock().unwrap(), ["gen-1"]);
+    assert!(host.lock().unwrap().snapshot.per_job.images["gen-1"].removed);
+}
+
+#[test]
 fn failed_first_copy_releases_its_unready_account_reservation_after_job_refusal() {
     let root = scratch();
     let storage = Storage::new(FLOOR + 10 * CAP);
