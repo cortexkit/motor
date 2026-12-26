@@ -114,13 +114,13 @@ struct Request {
 /// caller. A slow caller can take minutes to read it all, and its cancel must
 /// not wait for that.
 #[derive(Default)]
-struct Intake {
+pub(super) struct Intake {
     requests: std::collections::VecDeque<Request>,
     failed: Option<anyhow::Error>,
 }
 impl Intake {
     /// Reading stops at this many. They are answered after the current frame.
-    const LIMIT: usize = 4;
+    pub(super) const LIMIT: usize = 4;
 
     async fn next(
         &mut self,

@@ -347,8 +347,9 @@ async fn memory_wait_with_a_full_spool_ends_at_prestart_deadline() {
     let chunk = json!({"type":"bundle_chunk","index":0,"offset":0,"data":"YWFh".repeat(175_000)});
     let chunk_len = serde_json::to_vec(&chunk).unwrap().len() as u64 + 4;
     let threshold = SPOOL_LIMIT - FRAME_LIMIT as u64 - 4;
-    // Outrun both the spool and the test connection's 1 MiB input buffer.
-    let chunks = threshold.div_ceil(chunk_len) + 2;
+    // Outrun the spool, the test connection's 1 MiB input buffer, and the
+    // requests that the host still reads while it writes the final result.
+    let chunks = threshold.div_ceil(chunk_len) + 2 + stream::Intake::LIMIT as u64;
     let upload_bytes = chunks * 525_000;
     request["bundles"] = json!([{
         "index": 0, "repository": request["repository_root"],
