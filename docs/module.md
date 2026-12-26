@@ -1281,8 +1281,11 @@ waiting builds. It sends `hosted.first`, a direct-only operation that needs no
 job secret because it changes only the order. ck-motor finds the job in its
 store and passes the job's lease queue key to the broker's
 `POST /v1/leases/first`; the broker keeps the order and decides which accounts
-may use it. Exit status 0 means the build goes first, 200 that it can't, with
-the reason on stderr. Source: `crates/motor-module/src/motor/first.rs`.
+may use it. Because customers may not, the overview of `ck motor --help` leaves it
+out; `ck motor first --help` works (test:
+`the_overview_leaves_out_only_the_command_that_customers_may_not_use`). Exit
+status 0 means the build goes first, 200 that it can't, with the reason on
+stderr. Source: `crates/motor-module/src/motor/first.rs`.
 
 `attach` replays output from the start in order, then follows a still-running
 job to its terminal outcome. If the job wrote more than is kept, a line on stderr

@@ -160,6 +160,28 @@ async fn help_walks_every_command_path_without_contacting_the_daemon() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Only accounts that the broker allows may put a build first, so the overview
+/// that every customer reads doesn't offer it. Whoever knows it gets its help.
+#[tokio::test]
+async fn the_overview_leaves_out_only_the_command_that_customers_may_not_use() {
+    let cli = Cli::new().await;
+    for args in [&[][..], &["help"], &["--help"]] {
+        let output = cli.offline(args).await;
+        let overview = String::from_utf8(output.stdout).unwrap();
+        for shown in ["run", "attach", "cancel", "list", "hosted-check"] {
+            assert!(
+                overview.contains(&format!("\n  ck motor {shown} ")),
+                "{shown} is missing in {overview}"
+            );
+        }
+        assert!(!overview.contains("first"), "{overview}");
+    }
+    let output = cli.offline(&["first", "--help"]).await;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("Put a waiting build before"), "{help}");
+}
+
 fn assert_usage_error(args: &[&str], output: Output, help: &str, message: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(204), "{args:?}: {stderr}");

@@ -249,7 +249,7 @@ When `/admit_direct_exec` is on, any program running as your user on your comput
 
 On your computer, under the CortexKit data folder (`~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows, or `cortexkit` in `$XDG_DATA_HOME` when that is set):
 
-- **Job records** for 24 hours: each job's state, its queue-wait limit, any pending cancellation, which session started it, whether `ck motor first` or `ck motor cancel --any` was used on it, and for direct runs a hash of the job's secret (never the secret itself).
+- **Job records** for 24 hours: each job's state, its queue-wait limit, any pending cancellation, which session started it, whether `ck motor cancel --any` was used on it, and for direct runs a hash of the job's secret (never the secret itself).
 - **Upload bookkeeping:** which commits each remote workspace already has, so later uploads send only what is missing.
 - **Direct-run secrets:** `ck motor run` saves each job's reattach secret in its own file, readable only by you, named by the job ID. Files older than 24 hours are removed the next time any `ck motor` command runs. Anyone who has a job's secret can attach to, check and cancel that job, and nothing else.
 
@@ -475,13 +475,13 @@ ck motor list [--platform linux|windows|macos] [--json]
 Jobs that have a server come first. The waiting ones follow, grouped by platform, in the order they were asked for, and last the ones whose files are still being copied:
 
 ```text
-JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         REASON
-01a2a1b2-3c4d  running         linux     my-app   39 min  1 h    ~/work/my-app
-01a2a1b4-0011  waiting, first  macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
+JOB            STATE    PLATFORM  PROJECT  FOR     LIMIT  FOLDER         REASON
+01a2a1b2-3c4d  running  linux     my-app   39 min  1 h    ~/work/my-app
+01a2a1b4-0011  waiting  macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
 ```
 
-- **JOB:** the first 13 characters of the job ID. `ck motor first` and `ck motor cancel --any` accept them.
-- **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; `running`; or `returning`, when its command has ended and the files it returns are on their way. A waiting job that `ck motor first` put first is marked `first`.
+- **JOB:** the first 13 characters of the job ID. `ck motor cancel --any` accepts them.
+- **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; `running`; or `returning`, when its command has ended and the files it returns are on their way.
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.
@@ -492,22 +492,12 @@ The list never shows a job's command, output or environment, and it says nothing
 `--json` prints one object instead, with every job in `builds`:
 
 ```json
-{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":true,"reason":"waiting for a free macOS server","gives_up_at_ms":1798043200000}]}
+{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":false,"reason":"waiting for a free macOS server","gives_up_at_ms":1798043200000}]}
 ```
 
-`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. `gives_up_at_ms` is when a waiting job gives up, or `null` while its waiting time stands still. An empty list is `{"builds":[]}`.
+`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. `first` is for CortexKit's own use and is `false` for your jobs. `gives_up_at_ms` is when a waiting job gives up, or `null` while its waiting time stands still. An empty list is `{"builds":[]}`.
 
 Exit status 0 means the list was printed, also when it is empty; 200 means Remote Builds couldn't answer, with the reason on stderr; 204 means bad arguments.
-
-### `ck motor first`
-
-Puts one waiting build before its project's other waiting builds. The build takes the place of the project's oldest waiting build for the same platform. Other projects' builds keep their places, and a running build is never stopped.
-
-```text
-ck motor first JOB_ID
-```
-
-`JOB_ID` is the full job ID, or at least its first 13 characters, as `ck motor list` and the waiting text of a build show them. Exit status 0 means the build goes first; 200 means it can't, with the reason on stderr; 204 means bad arguments.
 
 ## Troubleshooting
 

@@ -114,6 +114,8 @@ struct Spec {
     options: &'static [OptionSpec],
     details: &'static str,
     json: Json,
+    /// Whether `ck motor --help` names the command. Its own `--help` always works.
+    in_overview: bool,
 }
 
 impl Spec {
@@ -132,6 +134,7 @@ impl Spec {
             options: &[],
             details: "",
             json: Json::Refuse,
+            in_overview: true,
         }
     }
 
@@ -197,6 +200,9 @@ const COMMANDS: &[Spec] = &[
     Spec {
         motor: true,
         details: super::first::DETAILS,
+        // Only accounts that the broker allows may use it, so customers don't
+        // get it offered.
+        in_overview: false,
         ..Spec::new(Command::First, "first", "JOB_ID", "Put a waiting build before its project's other waiting builds.")
     },
     Spec {
@@ -267,10 +273,9 @@ impl Command {
                 ("For the ck daemon and operators", false),
             ] {
                 let _ = writeln!(help, "\n{heading}:");
-                for entry in COMMANDS
-                    .iter()
-                    .filter(|entry| entry.command != Self::Top && entry.motor == motor)
-                {
+                for entry in COMMANDS.iter().filter(|entry| {
+                    entry.command != Self::Top && entry.motor == motor && entry.in_overview
+                }) {
                     let synopsis = if entry.synopsis.is_empty() {
                         String::new()
                     } else {
