@@ -3,7 +3,7 @@
 //! then replays it once both the runner Hello and a validated Run are present.
 use super::*;
 use crate::jobs::{Assignment, SPOOL_LIMIT};
-use crate::state::jobs::{storage::ReplayCompletion, Execution};
+use crate::state::jobs::{billing_window, storage::ReplayCompletion, Execution};
 use tokio::io::AsyncSeekExt;
 
 mod runner_diagnostics;
@@ -35,6 +35,8 @@ pub(super) struct Launch {
     /// over a slow line can take longer than the preparation may, so the time
     /// until the start counts from here. The runner ends an upload that stalls.
     upload_moved_at_ms: Mutex<Option<u64>>,
+    /// When it took the first part.
+    upload_began_at_ms: Mutex<Option<u64>>,
     #[cfg(test)]
     relay_result_gate: Mutex<Option<Arc<RelayResultGate>>>,
 }
@@ -64,6 +66,14 @@ impl Launch {
         let ready = *self.boot_ready_at_ms.lock().expect("boot ready time");
         let moved = *self.upload_moved_at_ms.lock().expect("upload time");
         ready.max(moved)
+    }
+
+    fn upload_ms(&self) -> u64 {
+        let began = *self.upload_began_at_ms.lock().expect("upload time");
+        let moved = *self.upload_moved_at_ms.lock().expect("upload time");
+        moved
+            .zip(began)
+            .map_or(0, |(moved, began)| moved.saturating_sub(began))
     }
 }
 
@@ -120,9 +130,20 @@ pub(super) struct FinishedJobs {
 struct ExpiredDeadline {
     reason: &'static str,
     limit_source: &'static str,
-    detail: &'static str,
+    detail: String,
     measured_from_ms: Option<u64>,
     deadline_ms: Option<u64>,
+    /// The job ends as never started, and ck-motor books it again.
+    never_started: bool,
+}
+
+/// A length of time as a person reads it.
+fn minutes(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => "less than a minute".into(),
+        1 => "1 minute".into(),
+        n => format!("{n} minutes"),
+    }
 }
 
 impl Runtime {
@@ -201,6 +222,11 @@ impl Runtime {
     fn note_upload_moved(&self, job: &str, now_ms: u64) {
         let launches = self.job_launches.lock().expect("job launches");
         if let Some(launch) = launches.get(job) {
+            launch
+                .upload_began_at_ms
+                .lock()
+                .expect("upload time")
+                .get_or_insert(now_ms);
             *launch.upload_moved_at_ms.lock().expect("upload time") = Some(now_ms);
         }
     }
@@ -536,12 +562,17 @@ impl Runtime {
         });
     }
 
-    /// The broker gives up on a job at its newest Run token's `exp` plus the
-    /// job limit plus 10 minutes: it settles the job as lost and refuses a
-    /// later usage report. A job that could not boot, run its whole limit and
-    /// report by then is refused here as never started, so a long wait on this
-    /// host never turns into unbilled work. Returns true when it refused.
-    fn refuse_job_past_billing_window(host: &mut Host, job: &str, now_ms: u64) -> Result<bool> {
+    /// A job that could not boot, run its whole limit and report before the
+    /// broker gives up on it (see `billing_window`) is refused here as never
+    /// started, so a long wait on this host never turns into unbilled work. An
+    /// upload that takes long after this check is judged again at the start.
+    /// Returns true when it refused.
+    fn refuse_job_past_billing_window(
+        &self,
+        host: &mut Host,
+        job: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
         let crate::config::HostSettings::PerJob(settings) = &host.settings else {
             return Ok(false);
         };
@@ -549,28 +580,80 @@ impl Runtime {
         if lease.delivered || lease.state == LeaseState::Ended {
             return Ok(false);
         }
-        let runtime_ms = u128::from(lease.claims.max_s) * 1000;
-        let deadline_ms = u128::from(lease.claims.exp) * 1000 + runtime_ms + 600_000;
-        let latest_finish_ms =
-            u128::from(now_ms) + u128::from(settings.boot_deadline_ms) + runtime_ms + 60_000;
+        let deadline_ms = billing_window::window_end_ms(lease);
+        let latest_finish_ms = now_ms
+            .saturating_add(settings.boot_deadline_ms)
+            .saturating_add(lease.claims.max_s.saturating_mul(1000))
+            .saturating_add(billing_window::REPORT_MS);
         if latest_finish_ms <= deadline_ms {
             return Ok(false);
         }
-        host.job_refused(
-            job,
-            refusal(
-                job,
-                "queue_wait_exceeded",
-                "waited too long to start within its billing window; it never started, resubmit it",
-            ),
-            now_ms,
-        )?;
+        let detail = self.never_started_detail(host, job, now_ms);
+        host.job_refused(job, refusal(job, "transfer_interrupted", &detail), now_ms)?;
         tracing::info!(
             jti = job,
             deadline_ms,
             latest_finish_ms,
             "job_billing_window_refused"
         );
+        Ok(true)
+    }
+
+    /// Why a job could not start in time. ck-motor books it again a few times
+    /// and then gives up, so a person with a slow line has to see the reason.
+    fn never_started_detail(&self, host: &Host, job: &str, now_ms: u64) -> String {
+        let uploaded = self
+            .job_launches
+            .lock()
+            .expect("job launches")
+            .get(job)
+            .map_or(0, |launch| launch.upload_ms());
+        let rest = "too little time was left to run it on this server, so it never started";
+        if uploaded >= 60_000 {
+            return format!(
+                "the upload took {}; {rest}; on a slow connection a smaller upload helps",
+                minutes(uploaded)
+            );
+        }
+        let issued_ms = host.snapshot.per_job.executions[job]
+            .claims
+            .iat
+            .saturating_mul(1000);
+        let waited = minutes(now_ms.saturating_sub(issued_ms));
+        format!("the job waited {waited}; {rest}")
+    }
+
+    /// Ends a job whose Run has reached its VM as never started. The caller
+    /// stops the VM.
+    fn end_never_started(&self, host: &mut Host, job: &str, now_ms: u64) -> Result<()> {
+        let detail = self.never_started_detail(host, job, now_ms);
+        let terminal = refusal(job, "transfer_interrupted", &detail);
+        host.receive_terminal_observed(job, terminal, now_ms, false)?;
+        tracing::info!(jti = job, detail, "job_never_started");
+        Ok(())
+    }
+
+    /// Whether the start that the runner reports comes too late. The job then
+    /// ends as never started, and the report must not be stored: ck-motor books
+    /// a job again only if it never saw a start.
+    pub(super) fn refuse_late_start(&self, job: &str, now_ms: u64) -> Result<bool> {
+        {
+            let mut host = self.host.lock_for("judge job start").expect("host lock");
+            let ended = host
+                .snapshot
+                .billing
+                .get(job)
+                .and_then(|billing| billing.terminal.as_ref())
+                .is_some_and(stream::is_interrupted_upload_terminal);
+            if !ended {
+                if !host.job_starts_too_late(job, now_ms) {
+                    return Ok(false);
+                }
+                self.end_never_started(&mut host, job, now_ms)?;
+            }
+        }
+        self.publish_job_settlement(job)?;
+        self.stop_job(job, false, true)?;
         Ok(true)
     }
 
@@ -590,7 +673,7 @@ impl Runtime {
             .lock()
             .expect("boot ready time")
             .get_or_insert(now);
-        if Self::refuse_job_past_billing_window(&mut host, job, now)? {
+        if self.refuse_job_past_billing_window(&mut host, job, now)? {
             drop(host);
             self.stop_job(job, false, false)?;
             return Ok(None);
@@ -657,65 +740,188 @@ impl Runtime {
                 return Some(ExpiredDeadline {
                     reason: "boot_deadline",
                     limit_source: "host_boot_deadline",
-                    detail: "server stopped the job at its VM boot deadline",
+                    detail: "server stopped the job at its VM boot deadline".into(),
                     measured_from_ms: e.boot_started_at_ms,
                     deadline_ms,
+                    never_started: false,
                 });
             }
         }
-        let (at, limit, reason, limit_source, detail) =
-            if let Some(at) = host.snapshot.leases[&e.claims.jti].started_at_ms {
-                (
-                    at,
-                    e.claims.max_s.saturating_mul(1000),
-                    "runtime_limit",
-                    "claim_runtime_limit",
-                    "server stopped the job at its runtime limit",
-                )
-            } else {
-                let launch = self
-                    .job_launches
-                    .lock()
-                    .expect("job launches")
-                    .get(&e.claims.jti)
-                    .cloned();
-                // Waiting for another job to release the checkout disk does not
-                // spend the caller's queue budget. Recovery handles unbooted jobs separately.
-                let (limit, limit_source) = match &launch {
-                    // A reused checkout can boot before Run arrives. Until
-                    // then the boot deadline and lease expiry bound the launch.
-                    Some(launch) => (
-                        launch.start_limit_ms(e.boot_started)?,
-                        "run_queue_wait_limit",
-                    ),
-                    None => (
-                        e.claims.max_s.saturating_mul(1000),
-                        "restart_claim_runtime_limit",
-                    ),
-                };
-                let at = launch
-                    .as_ref()
-                    .and_then(|launch| launch.start_limit_from_ms())
-                    .or(e.boot_started_at_ms)
-                    .or_else(|| e.boot_started.then(|| e.claims.iat.saturating_mul(1000)))?;
-                (
-                    at,
-                    limit,
-                    "prestart_limit",
-                    limit_source,
-                    "server stopped the job at its pre-start limit",
-                )
-            };
+        let lease = &host.snapshot.leases[&e.claims.jti];
+        let Some(started) = lease.started_at_ms else {
+            return [
+                self.expired_start_window(host, e, now_ms),
+                self.expired_start_limit(e, now_ms),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|expired| expired.deadline_ms);
+        };
+        let finish = started.saturating_add(e.claims.max_s.saturating_mul(1000));
+        let last_finish = billing_window::last_finish_ms(lease);
+        let (deadline, limit_source, detail) = if last_finish < finish {
+            let waited = started.saturating_sub(e.claims.iat.saturating_mul(1000));
+            let detail = format!(
+                "server stopped the job: its time limit was shortened to {}, because it waited or uploaded for {} before it started",
+                minutes(last_finish.saturating_sub(started)),
+                minutes(waited),
+            );
+            (last_finish, "billing_window", detail)
+        } else {
+            let detail = "server stopped the job at its runtime limit".to_owned();
+            let deadline = finish.saturating_add(crate::billing::BACKSTOP_CANCEL_GRACE_MS);
+            (deadline, "claim_runtime_limit", detail)
+        };
+        (now_ms >= deadline).then_some(ExpiredDeadline {
+            reason: "runtime_limit",
+            limit_source,
+            detail,
+            measured_from_ms: Some(started),
+            deadline_ms: Some(deadline),
+            never_started: false,
+        })
+    }
+
+    /// A job that has not started and no longer can before the broker gives up
+    /// on it, however well its upload goes on.
+    fn expired_start_window(
+        &self,
+        host: &Host,
+        e: &Execution,
+        now_ms: u64,
+    ) -> Option<ExpiredDeadline> {
+        let crate::config::HostSettings::PerJob(settings) = &host.settings else {
+            return None;
+        };
+        let job = &e.claims.jti;
+        let lease = &host.snapshot.leases[job];
+        // A delivered job that this process did not watch from its boot may have
+        // started long ago. It can only be given up at the last moment, and
+        // without a word on whether it ran.
+        let never_started = !lease.delivered || host.job_watched_since_boot(job);
+        let deadline = if !lease.delivered {
+            // Before the Run is passed on, the job is refused as soon as it
+            // can't have its full time any more.
+            billing_window::last_full_start_ms(lease).saturating_sub(settings.boot_deadline_ms)
+        } else if never_started {
+            billing_window::last_start_ms(lease)
+        } else {
+            billing_window::last_finish_ms(lease)
+        };
+        (now_ms > deadline).then(|| ExpiredDeadline {
+            reason: "billing_window",
+            limit_source: "billing_window",
+            detail: "server stopped the job: no time was left in which the broker accepts its usage report".into(),
+            measured_from_ms: Some(e.claims.iat.saturating_mul(1000)),
+            deadline_ms: Some(deadline),
+            never_started,
+        })
+    }
+
+    /// The caller's own limit for the time before the start.
+    fn expired_start_limit(&self, e: &Execution, now_ms: u64) -> Option<ExpiredDeadline> {
+        let launch = self
+            .job_launches
+            .lock()
+            .expect("job launches")
+            .get(&e.claims.jti)
+            .cloned();
+        // Waiting for another job to release the checkout disk does not
+        // spend the caller's queue budget. Recovery handles unbooted jobs separately.
+        let (limit, limit_source) = match &launch {
+            // A reused checkout can boot before Run arrives. Until
+            // then the boot deadline and lease expiry bound the launch.
+            Some(launch) => (
+                launch.start_limit_ms(e.boot_started)?,
+                "run_queue_wait_limit",
+            ),
+            None => (
+                e.claims.max_s.saturating_mul(1000),
+                "restart_claim_runtime_limit",
+            ),
+        };
+        let at = launch
+            .as_ref()
+            .and_then(|launch| launch.start_limit_from_ms())
+            .or(e.boot_started_at_ms)
+            .or_else(|| e.boot_started.then(|| e.claims.iat.saturating_mul(1000)))?;
         let deadline = at
             .saturating_add(limit)
             .saturating_add(crate::billing::BACKSTOP_CANCEL_GRACE_MS);
-        (now_ms >= deadline).then_some(ExpiredDeadline {
-            reason,
+        (now_ms >= deadline).then(|| ExpiredDeadline {
+            reason: "prestart_limit",
             limit_source,
-            detail,
+            detail: "server stopped the job at its pre-start limit".into(),
             measured_from_ms: Some(at),
             deadline_ms: Some(deadline),
+            never_started: false,
         })
+    }
+
+    /// Stops the jobs that the broker no longer counts on this server: it has
+    /// settled them, or given them to another one. Its contract asks for that.
+    /// The host's own entries, for jobs past their time limit, only go away: the
+    /// deadlines above have stopped those jobs already.
+    fn stop_disowned_jobs(&self, now_ms: u64) -> Result<()> {
+        let pending: Vec<_> = {
+            let host = self.host.lock().expect("host lock");
+            let running = |job: &str| {
+                let lease = host.snapshot.leases.get(job).filter(|lease| {
+                    lease.state != LeaseState::Ended
+                        && lease.refusal == Some(crate::state::Refusal::Auth)
+                });
+                let execution = host.snapshot.per_job.executions.get(job);
+                lease
+                    .and(execution)
+                    .filter(|execution| !execution.ended)
+                    .map(|e| {
+                        let gone = e.evidence.as_ref().is_some_and(|e| e.gone_at_ms.is_some());
+                        (e.runner_hello, gone)
+                    })
+            };
+            let jobs = host.snapshot.pending_cancels.keys();
+            jobs.map(|job| (job.clone(), running(job))).collect()
+        };
+        let mut failure = None;
+        for (job, running) in pending {
+            let result = (|| -> Result<()> {
+                // A VM that is gone needs no stop, and the helper may still say
+                // how it ended.
+                let gone = running.is_some_and(|(hello, gone)| {
+                    gone || (hello && matches!(self.poll_job_adoption(&job, now_ms), Ok(false)))
+                });
+                if gone {
+                    self.host
+                        .lock()
+                        .expect("host lock")
+                        .job_vmm_gone(&job, now_ms)?;
+                } else if running.is_some() {
+                    let detail = "server stopped the job: the CortexKit service no longer counts it on this server";
+                    let mut host = self.host.lock().expect("host lock");
+                    let booted = host.snapshot.per_job.executions[&job].boot_started;
+                    if booted {
+                        host.job_deadline_stop(&job, detail, now_ms)?;
+                    } else {
+                        let refused = refusal(&job, "transfer_interrupted", detail);
+                        host.job_refused(&job, refused, now_ms)?;
+                    }
+                    tracing::info!(jti = job, "job_disowned_by_broker");
+                    drop(host);
+                    self.stop_job(&job, true, booted)?;
+                }
+                // The end of the job is stored. A stop that failed is repeated
+                // for as long as the VM lives.
+                self.host
+                    .lock()
+                    .expect("host lock")
+                    .cancel_delivered(&job)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     pub(super) fn tick_jobs(self: &Arc<Self>, now_ms: u64) -> Result<()> {
@@ -786,6 +992,20 @@ impl Runtime {
                 let Some(deadline) = self.expired_job_deadline(&host, execution, now_ms) else {
                     return Ok(());
                 };
+                if deadline.never_started {
+                    // No command wrote to the disk of a job without its Run.
+                    let delivered = host.snapshot.leases[&job].delivered;
+                    if delivered {
+                        if host.snapshot.leases[&job].state != LeaseState::Ended {
+                            self.end_never_started(&mut host, &job, now_ms)?;
+                        }
+                    } else {
+                        self.refuse_job_past_billing_window(&mut host, &job, now_ms)?;
+                    }
+                    drop(host);
+                    self.publish_job_settlement(&job)?;
+                    return self.stop_job(&job, false, delivered);
+                }
                 if !execution.boot_started {
                     host.job_refused(
                         &job,
@@ -796,7 +1016,7 @@ impl Runtime {
                         ),
                         now_ms,
                     )?;
-                } else if host.job_deadline_stop(&job, deadline.detail, now_ms)? {
+                } else if host.job_deadline_stop(&job, &deadline.detail, now_ms)? {
                     tracing::info!(
                         jti = job,
                         reason = deadline.reason,
@@ -811,6 +1031,11 @@ impl Runtime {
             })();
             tick_step(&mut failure, "stop_expired", stop);
         }
+        tick_step(
+            &mut failure,
+            "stop_disowned_jobs",
+            self.stop_disowned_jobs(now_ms),
+        );
         tick_step(
             &mut failure,
             "stop_overdue_setups",

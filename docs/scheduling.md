@@ -308,9 +308,9 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   (`crates/motor-host/src/server/job/tests/deadline_tests.rs`).
 
   In per-job mode, a job waiting for its checkout disk starts only if there is
-  enough time left in its billing window to boot the VM, run for the full job
-  limit, and report usage. Otherwise the host refuses the job as never started
-  (`queue_wait_exceeded`); resubmit it to try again.
+  enough time left in its [billing window](hosted-host.md#the-billing-window) to
+  boot the VM, run for the full job limit, and report usage. Otherwise it ends as
+  never started and ck-motor books it again.
 
   If a job’s checkout disk stays ready for at least one minute but the job still
   cannot boot for lack of memory, the host reserves that job’s memory and

@@ -986,6 +986,11 @@ impl Host {
                 crate::billing::log_settled_terminal(&next, &job, now_ms);
                 return self.save(next);
             }
+            if event.event == TenantEventKind::Started && self.job_starts_too_late(&job, now_ms) {
+                // The runner's own connection or the next tick ends the job as
+                // never started; its start must not be recorded before.
+                return self.save(next);
+            }
             if let Some(lease) = next.leases.get_mut(&job).filter(|l| l.tenant == tenant) {
                 if next.billing.get(&job).is_some_and(|b| b.host_settled) {
                     tracing::warn!(jti = job, "host_settled_runner_event_ignored");

@@ -136,12 +136,12 @@ fn assert_billing_window_refusal(host: &Host, job: &str) {
     let terminal = host.snapshot.billing[job].terminal.as_ref().unwrap();
     assert_eq!(
         terminal["outcome"],
-        json!({"type":"refused_before_start","reason":"queue_wait_exceeded"})
+        json!({"type":"refused_before_start","reason":"transfer_interrupted"})
     );
     assert_eq!(terminal["ran"], "none");
     assert_eq!(
         terminal["refusal_detail"],
-        "waited too long to start within its billing window; it never started, resubmit it"
+        "the job waited 13 minutes; too little time was left to run it on this server, so it never started"
     );
     assert!(!host.snapshot.leases[job].delivered);
     assert!(host.snapshot.per_job.executions[job].ended);
@@ -311,6 +311,265 @@ async fn billing_window_rechecked_before_spooled_run_reaches_guest() {
     assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
     assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
     assert_billing_window_refusal(&runtime.host.lock().unwrap(), JOB);
+}
+
+/// The broker gives up on such a job 75 minutes after its issue:
+/// 5 minutes until the token expires, one hour of runtime, 10 more minutes.
+const LONG_RUN_S: u64 = 3600;
+const LONG_GIVE_UP_MS: u64 = (BILLING_ISSUED_S + 300 + LONG_RUN_S + 600) * 1000;
+
+/// A delivered job whose command has not started, booted by this process.
+fn delivered_job(runtime: &Arc<Runtime>, max_s: u64) {
+    let mut c = billing_claim(JOB, BILLING_ISSUED_S);
+    c.max_s = max_s;
+    let at = BILLING_ISSUED_S * 1000;
+    let mut host = runtime.host.lock().unwrap();
+    memory_sample(&mut host, at, 1000);
+    let id = host.claim(c, at).unwrap().0;
+    host.begin_job_boot_at(JOB, at).unwrap().unwrap();
+    host.job_runner_hello(JOB).unwrap();
+    host.delivered(id).unwrap();
+    let launch = Launch::default();
+    launch.started.store(true, Ordering::Release);
+    let launch = Arc::new(launch);
+    *launch.boot_ready_at_ms.lock().unwrap() = Some(at);
+    *launch.prestart_limit_ms.lock().unwrap() = Some(12 * 60 * 60 * 1000);
+    let mut launches = runtime.job_launches.lock().unwrap();
+    launches.insert(JOB.into(), launch);
+}
+
+fn terminal_of(runtime: &Runtime) -> Option<Value> {
+    let host = runtime.host.lock().unwrap();
+    host.snapshot.billing.get(JOB)?.terminal.clone()
+}
+
+fn assert_never_started(runtime: &Runtime, detail: &str) {
+    let terminal = terminal_of(runtime).unwrap();
+    assert_eq!(
+        terminal["outcome"],
+        json!({"type":"refused_before_start","reason":"transfer_interrupted"})
+    );
+    assert_eq!(terminal["ran"], "none");
+    assert_eq!(terminal["refusal_detail"], detail);
+    let host = runtime.host.lock().unwrap();
+    assert_eq!(host.snapshot.leases[JOB].started_at_ms, None);
+    let inputs = host.snapshot.per_job.executions[JOB]
+        .evidence
+        .as_ref()
+        .and_then(|evidence| evidence.usage_inputs.as_ref())
+        .unwrap();
+    assert_eq!(
+        inputs.started_at_ms, inputs.ended_at_ms,
+        "nothing is billed"
+    );
+}
+
+#[test]
+fn a_late_start_shortens_the_time_limit_and_says_so_when_it_ends_the_job() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    let last_finish = LONG_GIVE_UP_MS - 60_000;
+    let started = last_finish - 20 * 60_000;
+    runtime.tick_jobs(started - 1).unwrap();
+    assert!(!runtime.refuse_late_start(JOB, started).unwrap());
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .job_started(JOB, started)
+        .unwrap();
+    runtime.tick_jobs(last_finish - 1).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    let logs = crate::test_logs::capture(|| runtime.tick_jobs(last_finish).unwrap());
+    assert!(fake.stopped.load(Ordering::Acquire));
+    assert!(
+        logs.iter().any(|line| line.contains("job_deadline_stop")
+            && line.contains("limit_source=\"billing_window\"")),
+        "{logs:?}"
+    );
+    let terminal = terminal_of(&runtime).unwrap();
+    assert_eq!(terminal["outcome"]["type"], "outcome_unknown");
+    assert_eq!(
+        terminal["refusal_detail"],
+        "server stopped the job: its time limit was shortened to 20 minutes, because it waited or uploaded for 54 minutes before it started"
+    );
+    let host = runtime.host.lock().unwrap();
+    let usage = host.snapshot.billing[JOB].usage.as_ref().unwrap();
+    assert_eq!(usage.ended_at_ms - usage.started_at_ms, 20 * 60_000);
+}
+
+#[test]
+fn a_job_with_its_full_time_left_keeps_its_time_limit() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    let started = LONG_GIVE_UP_MS - 60_000 - LONG_RUN_S * 1000;
+    assert!(!runtime.refuse_late_start(JOB, started).unwrap());
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .job_started(JOB, started)
+        .unwrap();
+    let end = started + LONG_RUN_S * 1000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
+    runtime.tick_jobs(end - 1).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    runtime.tick_jobs(end).unwrap();
+    assert_eq!(
+        terminal_of(&runtime).unwrap()["refusal_detail"],
+        "server stopped the job at its runtime limit"
+    );
+}
+
+#[test]
+fn an_upload_that_trickles_past_the_last_useful_start_ends_as_never_started() {
+    // A tenth of an hour must be left, a minute of ten minutes, and never more
+    // than the whole limit.
+    for (max_s, shortest_s) in [(LONG_RUN_S, 360), (300, 60), (30, 30)] {
+        let (runtime, fake, _) = fixture();
+        delivered_job(&runtime, max_s);
+        let give_up = (BILLING_ISSUED_S + 300 + max_s + 600) * 1000;
+        let last_start = give_up - 60_000 - shortest_s * 1000;
+        runtime.note_upload_moved(JOB, last_start - 14 * 60_000);
+        runtime.note_upload_moved(JOB, last_start);
+        runtime.tick_jobs(last_start).unwrap();
+        assert!(!fake.stopped.load(Ordering::Acquire), "{max_s}");
+        assert_eq!(terminal_of(&runtime), None);
+        runtime.tick_jobs(last_start + 1).unwrap();
+        assert!(fake.stopped.load(Ordering::Acquire), "{max_s}");
+        assert_never_started(
+            &runtime,
+            "the upload took 14 minutes; too little time was left to run it on this server, so it never started; on a slow connection a smaller upload helps",
+        );
+        let stream = runtime.job_stream(JOB).unwrap();
+        let stored = stream
+            .with_store(|store| Ok(store.cursor_value(0, 0)?.unwrap().2))
+            .unwrap();
+        assert_eq!(stored["outcome"]["reason"], "transfer_interrupted");
+    }
+}
+
+#[tokio::test]
+async fn a_start_reported_too_late_is_not_passed_on() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    let late = LONG_GIVE_UP_MS - 60_000 - 360_000 + 1;
+    let event: motor_protocol::TenantEvent = serde_json::from_value(json!({
+        "event_seq": 1, "event": "admitted", "jti": JOB
+    }))
+    .unwrap();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.event(JOB, &event, late - 1000).unwrap();
+        let mut started = event.clone();
+        started.event_seq = 2;
+        started.event = motor_protocol::TenantEventKind::Started;
+        host.event(JOB, &started, late).unwrap();
+        assert_eq!(host.snapshot.leases[JOB].started_at_ms, None);
+    }
+    let c = runtime.host.lock().unwrap().snapshot.leases[JOB]
+        .claims
+        .clone();
+    let (relay, guest) = UnixStream::pair().unwrap();
+    guest.set_nonblocking(true).unwrap();
+    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+    write_frame(&mut guest, &json!({"type":"started","seq":0,"job_id":JOB}))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        stream::collect_for_test(&runtime, &c, relay, None, || late),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+    assert_never_started(
+        &runtime,
+        "the job waited 68 minutes; too little time was left to run it on this server, so it never started",
+    );
+    let stream = runtime.job_stream(JOB).unwrap();
+    let first = stream
+        .with_store(|store| Ok(store.cursor_value(0, 0)?.unwrap().2))
+        .unwrap();
+    assert_eq!(first["type"], "terminal", "no start before the refusal");
+}
+
+#[test]
+fn a_job_adopted_after_a_restart_is_never_called_unstarted() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    runtime.job_launches.lock().unwrap().clear();
+    let last_finish = LONG_GIVE_UP_MS - 60_000;
+    runtime.host.lock().unwrap().restart_ms = last_finish - 3 * 60_000;
+    // It started before the restart; the host only hears of it now.
+    assert!(!runtime.refuse_late_start(JOB, last_finish - 1000).unwrap());
+    assert!(!runtime
+        .host
+        .lock()
+        .unwrap()
+        .job_starts_too_late(JOB, last_finish - 1000));
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .job_started(JOB, last_finish - 3 * 60_000)
+        .unwrap();
+    runtime.tick_jobs(last_finish).unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+    let terminal = terminal_of(&runtime).unwrap();
+    assert_eq!(terminal["outcome"]["type"], "outcome_unknown");
+    assert_eq!(terminal["ran"], "remote");
+}
+
+#[test]
+fn jobs_the_broker_disowns_are_stopped_and_forgotten() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    let now = BILLING_ISSUED_S * 1000 + 60_000;
+    runtime.host.lock().unwrap().job_started(JOB, now).unwrap();
+    let heartbeat = crate::billing::Request {
+        path: "/v1/hosts/test/heartbeat".into(),
+        body: vec![],
+        created_ms: now,
+        job: None,
+    };
+    let reply = json!({"ignored":[JOB, JOB2]});
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.finish_request_at(&heartbeat, 200, &reply, now)
+            .unwrap();
+        assert!(host.snapshot.pending_cancels.contains_key(JOB));
+    }
+    runtime.tick_jobs(now + 1000).unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+    {
+        let host = runtime.host.lock().unwrap();
+        assert!(host.snapshot.per_job.executions[JOB].ended);
+        assert!(host.snapshot.pending_cancels.is_empty());
+    }
+    let stops = || {
+        let calls = fake.calls.lock().unwrap();
+        calls.iter().filter(|c| c.starts_with("stop:")).count()
+    };
+    assert_eq!(stops(), 1);
+    // Entries for a job that has ended, or that nobody knows, only go away.
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let mut next = host.snapshot.clone();
+        for job in [JOB, JOB2] {
+            next.pending_cancels.insert(job.into(), job.into());
+        }
+        host.save(next).unwrap();
+    }
+    runtime.tick_jobs(now + 2000).unwrap();
+    assert!(runtime
+        .host
+        .lock()
+        .unwrap()
+        .snapshot
+        .pending_cancels
+        .is_empty());
+    assert_eq!(stops(), 1);
 }
 
 #[tokio::test]
@@ -515,7 +774,9 @@ async fn ended_lease_during_preparation_replays_its_stored_terminal() {
 #[tokio::test]
 async fn prestart_deadline_uses_validated_run_queue_budget() {
     let (runtime, fake, _) = fixture();
-    let c = claims(JOB);
+    let mut c = claims(JOB);
+    // Otherwise the end of the billing window comes before this limit.
+    c.exp += 60 * 60;
     let id = claim(&runtime, &c);
     let (mut client, task) = start(runtime.clone(), c, id).await;
     next_type(&mut client, "lease_ok").await;

@@ -700,7 +700,7 @@ async fn collect(
                             .host
                             .lock_for("authorize relay Run")
                             .expect("host lock");
-                        if Runtime::refuse_job_past_billing_window(
+                        if runtime.refuse_job_past_billing_window(
                             &mut host,
                             &claims.jti,
                             now_ms(),
@@ -943,6 +943,18 @@ async fn collect(
                 continue;
             }
             store_chunks(runtime, store, &mut chunks).await?;
+            if frame.value["type"] == "started" {
+                let runtime = runtime.clone();
+                let job = claims.jti.clone();
+                let now = now_ms();
+                let late =
+                    tokio::task::spawn_blocking(move || runtime.refuse_late_start(&job, now))
+                        .await?
+                        .context("judge the time left at the job's start")?;
+                if late {
+                    return Ok::<bool, anyhow::Error>(false);
+                }
+            }
             let terminal = frame.value["type"] == "terminal";
             let response = is_reply(&frame.value).then(|| frame.clone());
             let s = store.clone();
@@ -1175,7 +1187,7 @@ pub(super) fn publish_settlement(runtime: &Runtime, job: &str, stream: &Stream) 
     stream.with_store(|store| publish_to_store(runtime, job, store))
 }
 
-fn is_interrupted_upload_terminal(terminal: &Value) -> bool {
+pub(super) fn is_interrupted_upload_terminal(terminal: &Value) -> bool {
     terminal["type"] == "terminal"
         && terminal["ran"] == "none"
         && terminal["outcome"]["type"] == "refused_before_start"
