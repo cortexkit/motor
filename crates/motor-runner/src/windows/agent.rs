@@ -188,6 +188,13 @@ impl Runtime {
             .get(&id)
             .map(|c| !c.done.load(Ordering::Acquire))
     }
+    pub(super) fn command_ended(&self, id: Uuid) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|c| c.command_ended.load(Ordering::Acquire))
+    }
     pub(super) fn abort_setup(&self, id: Uuid) {
         let mut jobs = self.jobs.lock().unwrap();
         let control = jobs.entry(id).or_default();
@@ -393,6 +400,9 @@ struct Control {
     cancel: AtomicU8,
     abandoned: AtomicBool,
     done: AtomicBool,
+    /// Set when the agent's `Exit` frame arrives. The VM still runs then, to
+    /// hand over the job's files.
+    command_ended: AtomicBool,
     /// The pipeline report from the agent's `Exit` frame.
     pipestatus: Mutex<Option<Vec<i32>>>,
     worker: Mutex<Option<std::thread::Thread>>,
@@ -1092,6 +1102,7 @@ fn materialize_attempt(
                         }
                     }
                     Frame::Exit { code, pipestatus } => {
+                        thread_control.command_ended.store(true, Ordering::Release);
                         *thread_control.pipestatus.lock().unwrap() =
                             pipestatus.and_then(motor_winagent::pipestatus::checked);
                         exit_code = Some(code);

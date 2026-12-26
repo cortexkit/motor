@@ -147,6 +147,9 @@ pub(super) struct Entry {
     /// True once the job's build disk is published. Held from publication's
     /// last cancellation check through its rename, and by every cancel.
     publication: Mutex<bool>,
+    /// Set when the agent reports the command's exit or signal. The VM is
+    /// stopped and the job's files are read only after that.
+    pub command_ended: AtomicBool,
     /// The pipeline report from the agent's `Exit` frame.
     pub pipestatus: Mutex<Option<Vec<i32>>>,
     #[cfg(test)]
@@ -167,6 +170,7 @@ impl Entry {
             failed: AtomicBool::new(false),
             cleanup: Mutex::new(()),
             publication: Mutex::new(false),
+            command_ended: AtomicBool::new(false),
             pipestatus: Mutex::new(None),
             #[cfg(test)]
             output_blocked: AtomicBool::new(false),

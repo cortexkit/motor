@@ -1471,11 +1471,25 @@ impl Drop for MaintenanceTimings {
     }
 }
 
+/// How long an ended job's monitor may take to read the rest of its output and
+/// record its exit before the scheduler finishes the job in its place.
+const ENDED_UNIT_GRACE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct OverdueLook {
+    /// When to look again.
+    next: std::time::Instant,
+    ended: bool,
+}
+
 #[derive(Default)]
 struct JobLog {
     /// Remember the first successful deadline signal, including a TERM on
     /// time, so later KILL retries do not report a new late first signal.
     deadline_signalled: std::sync::atomic::AtomicBool,
+    /// The last look at an overdue job whose unit had ended or could not be
+    /// inspected.
+    overdue_look: Mutex<Option<OverdueLook>>,
     /// Acquire before the state lock, never while waiting under it. Serializes
     /// output/index commits with cancellation, deadlines and terminal commits.
     /// Output commits take it through `write_for_output` and cancellation
@@ -6203,6 +6217,57 @@ impl Runner {
         }
     }
 
+    /// Whether an overdue job's command is still running, so that its time
+    /// limit is what ends it. A command that already ended keeps its own exit,
+    /// however late the job's monitor records it. Only if the monitor has not
+    /// done so after `ENDED_UNIT_GRACE` is the job finished from here. Call
+    /// with the job's `write` and `signalling` held, so that nobody else stops
+    /// or finishes it meanwhile, and without the state lock.
+    fn overdue_command_runs(&self, job: &Job, log: &JobLog, instant: std::time::Instant) -> bool {
+        if self
+            .core
+            .backend
+            .command_ended(&self.core.config, job.process)
+        {
+            return false;
+        }
+        let mut last_look = log.overdue_look.lock().unwrap();
+        if last_look.is_some_and(|look| instant < look.next) {
+            return false;
+        }
+        let ended_before = last_look.is_some_and(|look| look.ended);
+        match self.unit_alive(job.process) {
+            Ok(Some(false)) => {
+                *last_look = Some(OverdueLook {
+                    next: instant + ENDED_UNIT_GRACE,
+                    ended: true,
+                });
+                if ended_before {
+                    let (runner, id) = (self.clone(), job.id);
+                    std::thread::spawn(move || {
+                        if let Err(error) = runner.finish_unobserved_unit(
+                            id,
+                            "unit ended, but its monitor did not record it",
+                            true,
+                        ) {
+                            tracing::error!(%id, %error, "terminal bookkeeping failed");
+                        }
+                    });
+                }
+                false
+            }
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(job_id = %job.id, %error, "cannot inspect overdue unit; retrying");
+                *last_look = Some(OverdueLook {
+                    next: instant + Duration::from_secs(5),
+                    ended: ended_before,
+                });
+                false
+            }
+        }
+    }
+
     fn enforce_kills(&self, instant: std::time::Instant) -> io::Result<()> {
         let now = self.now();
         let ids: Vec<_> = self
@@ -6236,23 +6301,33 @@ impl Runner {
                 .as_ref()
                 .and_then(|request| request.timeout)
                 .map(|seconds| seconds.saturating_mul(1000));
+            // The exited job's results are being collected and recorded. The
+            // time limit applies to the command, not to that work.
+            if inner.finalizing.contains(&id) {
+                continue;
+            }
+            let mut deadline_recorded = false;
             if job.kill.is_none()
                 && timeout_ms
                     .is_some_and(|limit| now.saturating_sub(job.started_ms.unwrap()) >= limit)
             {
-                let mut updated = job.clone();
                 // Storage contention may defer this pass past the deadline.
                 // Keep the original expiry time so a late pass cannot restart
                 // the TERM-to-KILL grace period for an already-overdue command.
                 let deadline = job.started_ms.unwrap().saturating_add(timeout_ms.unwrap());
+                let job = job.clone();
+                drop(inner);
+                if !self.overdue_command_runs(&job, &log, instant) {
+                    continue;
+                }
+                inner = self.core.inner.lock().unwrap();
+                let mut updated = inner.jobs[&id].clone();
                 updated.kill = Some((Killed::Deadline, deadline));
                 drop(inner);
                 self.save(&updated)?;
                 inner = self.core.inner.lock().unwrap();
                 inner.jobs.insert(id, updated);
-            }
-            if inner.finalizing.contains(&id) {
-                continue;
+                deadline_recorded = true;
             }
             let job = inner.jobs[&id].clone();
             let Some((_, killed_at)) = job.kill else {
@@ -6273,6 +6348,18 @@ impl Runner {
                 Err(error) => {
                     tracing::warn!(job_id = %id, %error, "cannot inspect cancelled unit; retrying");
                     (attempts, instant + Duration::from_secs(5))
+                }
+                Ok(Some(false)) if deadline_recorded => {
+                    // The command ended by itself while its time limit was
+                    // being recorded, and nothing has signalled it.
+                    let mut inner = self.core.inner.lock().unwrap();
+                    inner.kill_retries.remove(&id);
+                    let mut updated = inner.jobs[&id].clone();
+                    updated.kill = None;
+                    inner.jobs.insert(id, updated.clone());
+                    drop(inner);
+                    self.save(&updated)?;
+                    continue;
                 }
                 Ok(alive) if job.process.is_none() || alive == Some(false) => {
                     let runner = self.clone();

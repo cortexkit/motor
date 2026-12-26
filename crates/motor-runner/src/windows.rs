@@ -276,6 +276,11 @@ impl Backend for WindowsBackend {
             .and_then(|process| process.unit)
             .and_then(|unit| config.windows_runtime.alive(unit)))
     }
+    fn command_ended(&self, config: &Config, process: Option<platform::ProcessIdentity>) -> bool {
+        process
+            .and_then(|process| process.unit)
+            .is_some_and(|unit| config.windows_runtime.command_ended(unit))
+    }
     fn collect_changes(
         &self,
         _config: &Config,

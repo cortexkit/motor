@@ -258,6 +258,9 @@ impl Backend for InProcessWindows {
     ) -> io::Result<Option<bool>> {
         WindowsBackend.unit_alive(config, process)
     }
+    fn command_ended(&self, config: &Config, process: Option<platform::ProcessIdentity>) -> bool {
+        WindowsBackend.command_ended(config, process)
+    }
     fn collect_changes(
         &self,
         config: &Config,

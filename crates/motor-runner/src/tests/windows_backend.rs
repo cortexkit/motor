@@ -1875,6 +1875,34 @@ async fn windows_backend_deadline_hard_stop_does_not_require_agent_exit() {
 }
 
 #[tokio::test]
+async fn windows_backend_deadline_while_collecting_does_not_mark_or_stop_the_job() {
+    let f = Fixture::new();
+    source(&f);
+    let (mut config, agent) = configure(&f, Fault::Collect, 0);
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let (mut request, bytes) = request(&f);
+    request.timeout = Some(1);
+    f.submit(&runner, &request, &bytes);
+    runner.tick().unwrap();
+    // The guest has reported the exit and is asked for the job's files.
+    phase(&agent, 6).await;
+    f.clock.fetch_add(3_000, Ordering::SeqCst);
+    runner.enforce_kills(std::time::Instant::now()).unwrap();
+    assert_eq!(agent.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        runner.core.inner.lock().unwrap().jobs[&request.job_id].kill,
+        None
+    );
+    // Collection has a limit of its own.
+    agent.clock.store(60_000, Ordering::SeqCst);
+    let terminal = terminal(&runner, request.job_id).await;
+    assert_eq!(terminal.outcome, Outcome::WindowsExit { code: 0 });
+    assert_eq!(terminal.killed, None);
+    cleaned(runner.config(), request.job_id, &agent);
+}
+
+#[tokio::test]
 async fn windows_backend_cancel_during_boot_never_releases_command() {
     let f = Fixture::new();
     source(&f);

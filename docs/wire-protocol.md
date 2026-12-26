@@ -149,7 +149,11 @@ The record also carries:
 - `ran`: `"remote"` or `"none"`; `null` only for `history_expired`. An unknown
   value must never be read as `"none"`. Test: `unknown_ran_is_not_a_guarantee_of_no_execution`.
 - `killed`: `"deadline"` or `"cancel"` when the runner killed a running command;
-  omitted otherwise. Unknown values are kept. Test: `unknown_killed_reason_is_retained`.
+  omitted otherwise. A command that ended by itself never gets `"deadline"`, even
+  if its time limit passes while its results are still being collected. Unknown
+  values are kept. Tests: `unknown_killed_reason_is_retained`,
+  `a_time_limit_that_passes_while_files_are_collected_does_not_mark_the_job`
+  (`crates/motor-runner/src/tests/return_paths.rs`).
 - `tree_hash` (null before hashing or after expiry) and `workspace_changes`
   (an array only when `ran` is `"remote"`; an empty array means no changes).
   Both are always present, explicitly null when unavailable. Test:

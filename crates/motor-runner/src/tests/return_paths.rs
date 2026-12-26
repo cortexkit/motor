@@ -789,6 +789,33 @@ async fn return_reservation_stays_full_while_collecting() {
 }
 
 #[tokio::test]
+async fn a_time_limit_that_passes_while_files_are_collected_does_not_mark_the_job() {
+    let f = Fixture::new();
+    let hold = Hold::new("returned_files_collect");
+    let _release = Release(hold.clone());
+    let mut config = large_config(&f);
+    config.long_work = Some(hold.hook());
+    let runner = Runner::open(config.clone()).unwrap();
+    let (mut request, bytes) = chunked_request(&f, "printf x > one", &["one"]);
+    request.timeout = Some(1);
+    hold.arm();
+    f.submit(&runner, &request, &bytes);
+    runner.tick().unwrap();
+    assert!(poll(Duration::from_secs(5), || hold.held()));
+    f.clock.fetch_add(3_000, Ordering::SeqCst);
+    runner.tick().unwrap();
+    let stored: Job = read_json(&runner.record_path(request.job_id)).unwrap();
+    assert_eq!(stored.kill, None);
+    hold.release();
+    let live = terminal(&runner, request.job_id).await;
+    assert_eq!(live.outcome, Outcome::Exit { code: 0 });
+    assert_eq!(live.killed, None);
+    drop(runner);
+    let replayed = reopen(config).replay(request.job_id, 0).unwrap();
+    assert_eq!(replayed.last(), Some(&Frame::Terminal(live)));
+}
+
+#[tokio::test]
 async fn a_finished_return_never_holds_more_budget_than_was_reserved_for_it() {
     let f = Fixture::new();
     let runner = Runner::open(large_config(&f)).unwrap();

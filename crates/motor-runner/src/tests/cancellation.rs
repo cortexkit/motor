@@ -66,6 +66,8 @@ struct CancellationFixture {
     retry_at: Instant,
     writes: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
+    /// The job exits by itself during the next save of its record.
+    exits_during_save: Arc<AtomicBool>,
 }
 
 impl CancellationFixture {
@@ -78,8 +80,13 @@ impl CancellationFixture {
         let mut config = fixture.config();
         config.manual_tick = true;
         let recorded_writes = writes.clone();
+        let exits_during_save = Arc::new(AtomicBool::new(false));
+        let (exits, ended) = (exits_during_save.clone(), exited.clone());
         config.before_job_write = Some(Arc::new(move |_| {
             recorded_writes.fetch_add(1, Ordering::SeqCst);
+            if exits.swap(false, Ordering::SeqCst) {
+                ended.store(true, Ordering::SeqCst);
+            }
             Ok(())
         }));
         let runner = Runner::open_with_backend(
@@ -118,7 +125,17 @@ impl CancellationFixture {
             retry_at,
             writes,
             exited,
+            exits_during_save,
         }
+    }
+
+    /// Let the job's one-second time limit pass now.
+    fn pass_time_limit(&self) {
+        let mut inner = self.runner.core.inner.lock().unwrap();
+        let request = inner.jobs.get_mut(&self.id).unwrap().request.as_mut();
+        request.unwrap().timeout = Some(1);
+        drop(inner);
+        self.fixture.clock.fetch_add(1000, Ordering::SeqCst);
     }
 
     fn retry(&self, instant: Instant) {
@@ -450,6 +467,53 @@ fn overdue_deadline_keeps_its_origin_when_an_output_writer_delays_enforcement() 
         ["kill"],
         "a deadline past its grace must hard-stop a TERM-ignoring group"
     );
+}
+
+#[test]
+fn a_command_that_exits_while_its_time_limit_is_recorded_keeps_its_own_exit() {
+    let f = CancellationFixture::new();
+    f.pass_time_limit();
+    f.exits_during_save.store(true, Ordering::SeqCst);
+    f.retry(f.retry_at);
+    assert!(
+        f.exited.load(Ordering::SeqCst),
+        "the limit was not recorded"
+    );
+    let stored: Job = read_json(&f.runner.record_path(f.id)).unwrap();
+    assert_eq!(stored.kill, None);
+    f.runner
+        .finish(f.id, Ok(std::process::ExitStatus::from_raw(0)))
+        .unwrap();
+    let stored: Job = read_json(&f.runner.record_path(f.id)).unwrap();
+    let terminal = stored.terminal.unwrap();
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 0 });
+    assert_eq!(terminal.killed, None);
+    assert_eq!(*f.events.lock().unwrap(), ["collect_changes"]);
+}
+
+#[test]
+fn an_ended_job_whose_monitor_never_finishes_it_is_finished_after_a_grace_period() {
+    let f = CancellationFixture::new();
+    f.pass_time_limit();
+    f.exited.store(true, Ordering::SeqCst);
+    f.retry(f.retry_at);
+    f.retry(f.retry_at + ENDED_UNIT_GRACE - Duration::from_nanos(1));
+    assert!(
+        f.runner.core.inner.lock().unwrap().finalizing.is_empty()
+            && f.events.lock().unwrap().is_empty(),
+        "the job's monitor must get time to record the real exit"
+    );
+    f.retry(f.retry_at + ENDED_UNIT_GRACE);
+    let finished = || {
+        f.runner.core.inner.lock().unwrap().jobs[&f.id]
+            .terminal
+            .clone()
+    };
+    assert!(poll(Duration::from_secs(10), || finished().is_some()));
+    let terminal = finished().unwrap();
+    assert_eq!(terminal.outcome, Outcome::OutcomeUnknown);
+    assert_eq!(terminal.killed, None);
+    assert_eq!(*f.events.lock().unwrap(), ["collect_changes"]);
 }
 
 #[test]

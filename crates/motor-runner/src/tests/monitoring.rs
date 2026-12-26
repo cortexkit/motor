@@ -757,6 +757,59 @@ async fn cancel_recorded_after_unit_exit_finalizes_without_signalling() {
 }
 
 #[tokio::test]
+async fn a_unit_that_ended_by_itself_is_not_marked_by_its_time_limit_even_after_a_restart() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    config.systemd_command = Some(Arc::new(|_| {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"ActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=0\n".to_vec(),
+            stderr: Vec::new(),
+        })
+    }));
+    let runner = Runner::open(config.clone()).unwrap();
+    // Nothing monitors this job, as when its monitor has yet to notice the
+    // exit or the runner stops before recording it.
+    let id = running_record(&f, &runner);
+    {
+        let mut inner = runner.core.inner.lock().unwrap();
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.request.as_mut().unwrap().timeout = Some(1);
+        job.process = Some(platform::ProcessIdentity {
+            pid: 0,
+            start: 0,
+            unit: Some(Uuid::now_v7()),
+        });
+        runner.save(job).unwrap();
+    }
+    let output = config
+        .state_dir()
+        .join("sandboxes")
+        .join(id.to_string())
+        .join("output");
+    fs::create_dir_all(&output).unwrap();
+    fs::write(output.join("stdout"), "").unwrap();
+    fs::write(output.join("stderr"), "").unwrap();
+    fs::write(output.join("exit"), "0\n").unwrap();
+    f.clock.fetch_add(3_000, Ordering::SeqCst);
+    runner.tick().unwrap();
+    let stored: Job = read_json(&runner.record_path(id)).unwrap();
+    assert!(stored.terminal.is_none());
+    assert_eq!(stored.kill, None);
+    drop(runner);
+
+    let runner = reopen(config);
+    runner.tick().unwrap();
+    let terminal = terminal(&runner, id).await;
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 0 });
+    assert_eq!(terminal.killed, None);
+    let stored: Job = read_json(&runner.record_path(id)).unwrap();
+    assert_eq!(stored.terminal.unwrap().killed, None);
+}
+
+#[tokio::test]
 async fn pipe_output_failure_drains_verbose_child_and_releases_workspace() {
     let f = Fixture::new();
     let mut config = f.config();

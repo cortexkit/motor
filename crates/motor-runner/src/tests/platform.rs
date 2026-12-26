@@ -690,6 +690,9 @@ impl Backend for MacosTerminalBackend {
     ) -> io::Result<Option<bool>> {
         crate::macos::MacosBackend.unit_alive(config, process)
     }
+    fn command_ended(&self, config: &Config, process: Option<platform::ProcessIdentity>) -> bool {
+        crate::macos::MacosBackend.command_ended(config, process)
+    }
     fn collect_changes(
         &self,
         config: &Config,
@@ -789,18 +792,29 @@ fn macos_missing_agent_exit_stays_unknown_even_if_deadline_has_elapsed() {
 
 #[cfg(unix)]
 #[test]
-fn macos_deadline_stop_preserves_an_observed_signal() {
-    let f = Fixture::new();
-    let (runner, id, wait, mut peer) = macos_running_session(&f);
-    motor_winagent::write_frame(&mut peer, &motor_winagent::Frame::Signal { signal: 15 }).unwrap();
-    let status = wait();
-    f.clock.fetch_add(1_000, Ordering::SeqCst);
-    runner.enforce_kills(std::time::Instant::now()).unwrap();
-    runner.finish_execution(id, status, true).unwrap();
-    let job: Job = read_json(&runner.record_path(id)).unwrap();
-    let terminal = job.terminal.unwrap();
-    assert_eq!(terminal.outcome, Outcome::Signal { signal: 15 });
-    assert_eq!(terminal.killed, Some(Killed::Deadline));
+fn macos_command_that_ended_before_its_deadline_keeps_its_own_end() {
+    // The VM is still stopped and scanned after the command's end, which is
+    // when its time limit passes here.
+    for (frame, outcome) in [
+        (
+            motor_winagent::Frame::Signal { signal: 15 },
+            Outcome::Signal { signal: 15 },
+        ),
+        (motor_winagent::Frame::exit(0), Outcome::Exit { code: 0 }),
+    ] {
+        let f = Fixture::new();
+        let (runner, id, wait, mut peer) = macos_running_session(&f);
+        motor_winagent::write_frame(&mut peer, &frame).unwrap();
+        let status = wait();
+        f.clock.fetch_add(1_000, Ordering::SeqCst);
+        runner.enforce_kills(std::time::Instant::now()).unwrap();
+        assert!(!runner.config().macos_runtime.cancelled(id));
+        runner.finish_execution(id, status, true).unwrap();
+        let job: Job = read_json(&runner.record_path(id)).unwrap();
+        let terminal = job.terminal.unwrap();
+        assert_eq!(terminal.outcome, outcome);
+        assert_eq!(terminal.killed, None);
+    }
 }
 
 #[cfg(unix)]

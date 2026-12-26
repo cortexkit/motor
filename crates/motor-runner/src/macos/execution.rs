@@ -157,6 +157,12 @@ impl Backend for MacosBackend {
             })
         }))
     }
+    fn command_ended(&self, config: &Config, process: Option<platform::ProcessIdentity>) -> bool {
+        process
+            .and_then(|p| p.unit)
+            .and_then(|id| config.macos_runtime.entry(id))
+            .is_some_and(|entry| entry.command_ended.load(Ordering::Acquire))
+    }
     fn collect_changes(
         &self,
         config: &Config,
@@ -1063,11 +1069,15 @@ fn forward_output(
                 }
             }
             Frame::Exit { code, pipestatus } => {
+                transport.entry.command_ended.store(true, Ordering::Release);
                 *transport.entry.pipestatus.lock().unwrap() =
                     pipestatus.and_then(motor_winagent::pipestatus::checked);
                 return Ok((ExecutionOutcome::Unix(exit_status(code)?), released));
             }
-            Frame::Signal { signal } => return Ok((ExecutionOutcome::Signal { signal }, released)),
+            Frame::Signal { signal } => {
+                transport.entry.command_ended.store(true, Ordering::Release);
+                return Ok((ExecutionOutcome::Signal { signal }, released));
+            }
             _ => return Err(invalid("unexpected macOS agent frame")),
         }
     }

@@ -379,6 +379,12 @@ pub(crate) trait Backend: Send + Sync {
         config: &Config,
         process: Option<platform::ProcessIdentity>,
     ) -> io::Result<Option<bool>>;
+    /// Whether the job's command is known to have ended although `unit_alive`
+    /// may still say true: a job's VM outlives its command while the runner
+    /// collects its results. The time limit does not apply to that work.
+    fn command_ended(&self, _config: &Config, _process: Option<platform::ProcessIdentity>) -> bool {
+        false
+    }
     fn oom_stopped(
         &self,
         _config: &Config,
