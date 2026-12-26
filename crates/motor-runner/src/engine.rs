@@ -183,14 +183,10 @@ pub struct Config {
     pub(crate) macos_runtime: Arc<crate::macos::Runtime>,
     #[cfg(test)]
     pub(crate) macos_hold_paths: Option<(PathBuf, PathBuf)>,
-    /// Host CPUs used by the Windows job VM, in CPU-list syntax. Linux placements
-    /// also avoid their SMT siblings while the shared slot lock is held.
-    pub windows_cpus: Option<String>,
-    pub windows_slot_lock: Option<PathBuf>,
     /// Host CPUs Linux jobs may use, in CPU-list syntax. When set, no core is
     /// kept back for the daemon and `max_weight`, not the list's length, is the
     /// largest vCPU claim admitted; a larger claim is refused before start
-    /// instead of waiting. Windows avoidance still applies within the list.
+    /// instead of waiting.
     pub linux_cpus: Option<String>,
     #[cfg(any(windows, test))]
     pub(crate) windows: Option<Arc<crate::windows::VmConfig>>,
@@ -554,8 +550,6 @@ impl Config {
             macos_runtime: Arc::default(),
             #[cfg(test)]
             macos_hold_paths: None,
-            windows_cpus: None,
-            windows_slot_lock: None,
             linux_cpus: None,
             #[cfg(any(windows, test))]
             windows: None,
@@ -6664,14 +6658,12 @@ impl Runner {
             return Ok(());
         }
         let mut queued_job = job.clone();
-        let placement = self
+        queued_job.cpus = self
             .core
             .cpus
-            .place_with_status(job.weight, claims.values().map(Vec::as_slice));
+            .place(job.weight, claims.values().map(Vec::as_slice));
         tracing::info!(job_id = %id, requested_cpus = job.weight,
-            cpus = ?placement.cpus, windows_active = ?placement.windows_active,
-            avoided_cpus = ?placement.avoided_cpus, "placed job CPUs");
-        queued_job.cpus = placement.cpus;
+            cpus = ?queued_job.cpus, "placed job CPUs");
         if self.core.config.return_budget_bytes.is_some()
             && r.return_chunked
             && !paths::run(&r).caller_return_paths.is_empty()
