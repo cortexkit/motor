@@ -27,10 +27,11 @@ proves them; protocol tests live in `crates/motor-protocol/tests/it/`.
 ## 1. Framing
 
 1.1. A frame is a four-byte big-endian unsigned length, then exactly that many
-bytes of UTF-8 JSON. No delimiter or newline follows. Test:
+bytes of UTF-8 JSON, or of a payload record (1.6). No delimiter or newline
+follows. Test:
 `codec_pins_big_endian_prefix_and_detects_truncation` (`contract.rs`).
 
-1.2. The JSON body may be at most 1 MiB (`MAX_FRAME_BYTES`, 1048576 bytes). A
+1.2. The body may be at most 1 MiB (`MAX_FRAME_BYTES`, 1048576 bytes). A
 body of exactly that size is accepted. A larger length prefix is refused before
 the body is read or allocated, and a writer refuses to emit an oversized frame
 without writing anything. Tests:
@@ -48,10 +49,54 @@ Test: `byte_payloads_preserve_split_utf8_and_reject_invalid_base64`.
 1.5. `job_id` and `transfer_id` are UUIDv7 strings. The codec checks UUID
 syntax; the version is the producer's policy. Not covered by a test.
 
+1.6. A `bundle_chunk` or `return_chunk` can travel as a payload record. Its body
+holds the file bytes as they are, so it saves the third that base64 adds:
+
+`0x00 | header length (u32, big endian) | header | file bytes`
+
+The header is the frame's JSON with an empty `data`. A JSON body begins with `{`,
+so the first byte tells the two apart. A reader makes the ordinary frame of the
+record. Sequence numbers, offsets and all limits stay the same, because they count
+file bytes. The connection ends, as after any malformed frame, if the header is
+broken or longer than the body, if its `data` isn't empty, or if it has any other
+`type`, even one that the reader doesn't know. Tests:
+`both_chunk_kinds_round_trip_as_payload_records`,
+`a_payload_record_body_may_be_exactly_one_mebibyte`,
+`malformed_payload_records_end_the_connection`,
+`random_bodies_never_panic_a_reader` and, for the recorded bytes in the corpus,
+`recorded_payload_records_keep_their_bytes_and_meaning`
+(`crates/motor-protocol/tests/it/payload_records.rs`).
+
+1.7. A peer sends a payload record only if the `hello` that it got on the same
+connection has `payload_records: true`. A peer that doesn't know the record would
+drop the connection. Every new connection of a job decides again, so one upload,
+or one replay, can be partly JSON and partly payload records. Tests:
+`uploads_are_payload_records_only_on_a_connection_that_offered_them`
+(`crates/motor-module/src/transport_payload_tests.rs`),
+`returned_files_are_payload_records_only_for_the_connection_that_asked`
+(`crates/motor-host/src/server/job/tests/replay_tests/payload_record_tests.rs`).
+
+1.8. `ck-motor` offers payload records on every connection. Of the servers, only a
+`motor-host` that runs one VM per job offers them. Its connection to the job's
+runner stays JSON: it turns an uploaded record into a JSON frame before the frame
+goes to the runner or into the queued upload on disk, and it takes
+`payload_records` out of the `hello` that it hands on. It ends the connection on a
+record whose JSON frame would be larger than 1 MiB. The stored replay keeps JSON
+frames, so an earlier version of `motor-host` can read it. The host turns a stored
+`return_chunk` into a record while it sends it. Other hosts and overflow sandboxes
+pass frames through and offer nothing. Tests:
+`an_upload_in_payload_records_reaches_the_runner_as_json_frames`,
+`an_upload_cut_inside_a_payload_record_proves_that_nothing_started`,
+`an_answer_never_splits_a_payload_record`,
+`a_client_connection_ends_on_a_record_the_runner_could_not_take`
+(`payload_record_tests.rs`, as in 1.7) and
+`ten_megabytes_of_random_data_cost_less_than_ten_point_one_on_the_line`
+(`crates/motor-module/src/motor/upload_cancel_tests/payload_record_tests.rs`).
+
 ## 2. Frames
 
 Every frame is a JSON object with a `type` field; its other fields sit beside
-it.
+it. For a payload record, that object is the header.
 
 | `type` | Direction | Purpose |
 | --- | --- | --- |
@@ -59,7 +104,7 @@ it.
 | `have` / `have_reply` | client → runner / reply | Which commits and Git dependencies the runner already has. |
 | `run` | client → runner | Submit a job: workspace, command, filtered environment, snapshot commit, tree hash, siblings, bundle manifest, optional `weight_hint`, `timeout`, `queue_wait_limit_s`, `platform`, `network`, `workspace_kind`, `gate_job`. |
 | `accepted` | runner → client | The job is durably accepted; carries queue position, granted network and platform echo. |
-| `bundle_chunk` | client → runner | Bundle bytes by bundle index and offset. |
+| `bundle_chunk` | client → runner | Bundle bytes by bundle index and offset. Can be a payload record (1.6). |
 | `started` | runner → client | The job took capacity and began; carries `seq`, counted queue wait (8.1), start time, optional `path_mapping`. |
 | `output` | runner → client | Sequenced stdout or stderr bytes. |
 | `heartbeat` | runner → client | Keeps the stream alive; optional `queue_wait_ms` while waiting for capacity, optional `setup` while the checkout is prepared (8.1). |
@@ -112,6 +157,7 @@ the original bytes. Test: `hello_without_started_capability_keeps_legacy_wire_by
 | `gate_jobs: true` | The peer understands `run.gate_job`; see [scheduling.md](scheduling.md#queue-order). Test: `gate_capability_and_mark_are_additive_motor_only_fields`. |
 | `sibling_paths: true` | The runner mounts sibling snapshots at any authorized workspace path, not only beside the repository root. Only snapshot-mode Linux runners advertise it; absence retains the neighbour rule for Run and Prepare. Tests: `hello_sibling_paths_capability_is_additive_and_defaults_false`, `sibling_paths_capability_tracks_snapshot_mode`. |
 | `dependency_deltas: true` | The runner accepts a Git dependency bundle with prerequisites when its mirror of the same URL already holds their checked history; see [snapshot-contents.md](snapshot-contents.md#7-history-transfer). Without it, a client sends every dependency bundle with its full history. Tests: `hello_dependency_deltas_capability_is_additive_and_defaults_false`, `users_runner_hello_matches_pre_mapping_bytes`, `image_hello_offers_dependency_deltas_to_every_client`. |
+| `payload_records: true` | The sender of this `hello` reads file chunks as payload records (1.6, 1.7) on this connection. Test: `hello_payload_records_capability_is_additive_and_defaults_false`. |
 | `platforms: ["windows"]` | The runner serves Windows jobs; see [windows-jobs.md](windows-jobs.md). Test: `windows_hello_advertises_explicit_platforms`. |
 
 `run.integration_tip` and `prepare.integration_tip` remain readable for
@@ -667,7 +713,8 @@ so old and new peers interoperate in both directions. Tests:
 `hello_empty_platforms_keep_both_legacy_wire_shapes`, and
 `scripts/mixed-version.py`, which builds the client pinned in
 `scripts/compat-client-revision` and runs it against the current runner and the
-reverse.
+reverse. The reverse also checks that the current client sends no payload record
+to the earlier runner.
 
 10.2. The protocol corpus in `test-vectors/exec-remote-v1/` is checked byte for byte by `golden_vectors_are_complete_and_canonical`
 and `sha256sums_covers_every_corpus_file`, and regenerated by
