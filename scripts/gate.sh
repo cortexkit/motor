@@ -304,19 +304,6 @@ lane_vcpus() {
   esac
 }
 
-# Lanes wait up to 3 hours for a server (--queue-wait 10800), not ck motor run's
-# 12-hour default. Lanes that only compile may also run on overflow machines;
-# the lanes that run tests stay on the registered servers, where their results
-# are comparable.
-lane_placement() {
-  echo --queue-wait 10800
-  case "$1" in
-    linux-lint | windows-clippy | musl) echo --allow-spill ;;
-    macos-clippy) echo --platform macos ;;
-    mixed-version) echo --net ;;
-  esac
-}
-
 echo "gate logs: $logs"
 # Per lane: its name, its ck argument count, then each ck argument and body.
 lane_jobs=()
@@ -325,9 +312,15 @@ for lane in "${lanes[@]}"; do
   # Serial mode makes no lane checkouts, so lane_root is unset there.
   if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
   if [ "$lane" = remote-serial ]; then body=$serial_body; fi
-  # lane_placement prints separate arguments on purpose.
-  # shellcheck disable=SC2046
-  lane_command=(ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$cwd" -- "$body")
+  # When the registered servers are full, compilation can use a temporary
+  # sandbox. Keep tests on the same servers for comparable results.
+  lane_command=(ck motor run --vcpus "$(lane_vcpus "$lane")" --queue-wait 10800)
+  case "$lane" in
+    linux-lint | windows-clippy | musl) lane_command+=(--allow-spill) ;;
+    macos-clippy) lane_command+=(--platform macos) ;;
+    mixed-version) lane_command+=(--net) ;;
+  esac
+  lane_command+=(--cwd "$cwd" -- "$body")
   lane_jobs+=("$lane" "${#lane_command[@]}" "${lane_command[@]}")
 done
 
