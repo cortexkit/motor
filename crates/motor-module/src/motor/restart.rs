@@ -48,10 +48,16 @@ pub(super) struct ResumeData<R = RunRequest, O = crate::ReturnOptions, C = Strin
     pub submitted_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<snapshot::SnapshotCapture>,
+    /// The names of variables that were left out of `request`. The caller learns
+    /// them once the job is accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_not_forwarded: Vec<String>,
 }
 
 pub(super) struct Restored {
-    pub snapshots: Snapshots,
+    /// `None` when ck-motor stopped before the job's files were all copied. They
+    /// are copied again then.
+    pub snapshots: Option<Snapshots>,
     pub placement: PlacementBudget,
 }
 
@@ -316,6 +322,32 @@ impl Motor {
         emit(tx, StreamRecord::Terminal(terminal)).await
     }
 
+    /// What a new submission is refused for before anything reads its folder,
+    /// apart from the checks that `run_job_with_progress` makes itself. ck-motor
+    /// may have stopped before it came to that.
+    fn refusal_before_copy(&self, request: &RunRequest) -> Option<(RefusalReason, Option<String>)> {
+        if !request.ignored_files.is_empty() && !self.config.allow_named_ignored_files {
+            return Some((RefusalReason::NamedIgnoredFilesDisabled, None));
+        }
+        if request.memory_mib.is_some() && !self.config.memory_sizes {
+            let detail = crate::setting_refusals::memory_sizes_off();
+            return Some((RefusalReason::RequestRejected, Some(detail)));
+        }
+        let folders = [
+            &request.workspace_key,
+            &request.repository_root,
+            &request.cwd,
+        ];
+        self.wsl
+            .refusal(
+                folders
+                    .into_iter()
+                    .chain(request.siblings.iter())
+                    .map(Path::new),
+            )
+            .map(|message| (RefusalReason::WorkspaceKeyRejected, Some(message)))
+    }
+
     async fn run_restarted(
         &self,
         id: Uuid,
@@ -346,6 +378,7 @@ impl Motor {
             caller,
             submitted_at_ms,
             capture,
+            env_not_forwarded,
         }) = data
         else {
             return self
@@ -382,22 +415,52 @@ impl Motor {
                 .await;
         }
         let mut budget = QueueBudget::new(job.queue_wait_limit_s, limit_ms - remaining);
-        let Some(capture) = capture else {
+        // Once the caller was told that the files are copied, the folder may hold
+        // something else, or be gone. A job that asked for a server had its files.
+        let copy_again = capture.is_none()
+            && job.inputs_captured.is_none()
+            && hosted
+                .as_ref()
+                .is_some_and(|route| !route.booked_or_attempted() && route.lease_request.is_none());
+        if capture.is_none() && !copy_again {
             return self
                 .restart_refusal(id, "the saved snapshot is missing", tx)
                 .await;
-        };
-        // The new acceptance replaces the saved one. The names of variables
-        // that were not forwarded are known only from the first.
+        }
+        // The new acceptance replaces the saved one, which still has the names
+        // for a job of an older ck-motor.
         let env_not_forwarded = job
             .submission
             .and_then(|record| record.accepted?.env_not_forwarded)
-            .unwrap_or_default();
+            .unwrap_or(env_not_forwarded);
         if request.progress() {
             let notice = self.resume_notice(id).unwrap_or(NOTICE);
             let captured = job.inputs_captured.map(|captured| captured.at_ms);
             emit(tx, progress_notice(id, notice, captured)).await?;
         }
+        let Some(capture) = capture else {
+            if let Some((reason, detail)) = self.refusal_before_copy(&request) {
+                return self.refused(id, reason, None, detail, tx).await;
+            }
+            let restored = Restored {
+                snapshots: None,
+                placement: PlacementBudget {
+                    budget,
+                    probe,
+                    only_waiting,
+                },
+            };
+            return self
+                .run_job_boxed(
+                    id,
+                    (request, returns, caller),
+                    env_not_forwarded,
+                    (remaining.div_ceil(1000), Some(restored)),
+                    tx,
+                    wake,
+                )
+                .await;
+        };
         let parent = self.spool_root.clone();
         let config = self.config.clone();
         let cache = self.git_dependency_cache.clone();
@@ -480,7 +543,7 @@ impl Motor {
             (
                 remaining.div_ceil(1000),
                 Some(Restored {
-                    snapshots,
+                    snapshots: Some(snapshots),
                     placement: PlacementBudget {
                         budget,
                         probe,
@@ -539,6 +602,7 @@ mod tests {
                         caller: "direct".to_owned(),
                         submitted_at_ms,
                         capture: Some(snapshots.capture()),
+                        env_not_forwarded: Vec::new(),
                     })
                     .unwrap(),
                 ),
@@ -674,6 +738,138 @@ mod tests {
     #[tokio::test]
     async fn unsent_hosted_job_rejoins_the_same_queue_after_restart() {
         assert_hosted_restart(false, false).await;
+    }
+
+    /// Runs a job whose ck-motor stopped before it had saved a copy of its files.
+    /// `copied_at_ms` is when the job's caller was told that they are copied.
+    async fn restart_without_a_copy(
+        request: impl FnOnce(RunRequest) -> RunRequest,
+        copied_at_ms: Option<u64>,
+    ) -> (Vec<StreamRecord>, TerminalRecord, crate::storage::Job) {
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
+        let (id, _) = hosted_job(&before, 120);
+        let data = ResumeData {
+            request: request(Harness::request(&repo).with_progress(true)),
+            returns: crate::ReturnOptions::default(),
+            caller: "direct".to_owned(),
+            submitted_at_ms: crate::storage::now_ms(),
+            capture: None,
+            env_not_forwarded: vec!["DEPLOY_TOKEN".into()],
+        };
+        before
+            .storage
+            .save_resume(id, Some(serde_json::to_value(data).unwrap()))
+            .unwrap();
+        // A caller that asks again with its key gets the saved acceptance.
+        let mut job = before.storage.job(id).unwrap();
+        job.submission = Some(submission_key::KeyRecord {
+            principal: "reserved:aft".into(),
+            key: "caller:copied-again".into(),
+            digest: "digest".into(),
+            run_sent: false,
+            accepted: None,
+        });
+        before.storage.insert_job(id, job).unwrap();
+        if let Some(at_ms) = copied_at_ms {
+            let captured = crate::storage::inputs_captured::InputsCaptured {
+                at_ms,
+                progress: true,
+            };
+            before
+                .storage
+                .save_snapshot(id, serde_json::Value::Null, Some(captured))
+                .unwrap();
+        }
+        before.close().await;
+
+        let config = Config {
+            memory_sizes: false,
+            ..h.config()
+        };
+        let after = test_motor(config, &root, ssh).unwrap();
+        after.resume_finishes().await;
+        let mut attached = after.attach(AttachRequest::new(id, 0)).unwrap();
+        let mut records = Vec::new();
+        let terminal = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match attached.records.recv().await.unwrap().unwrap() {
+                    StreamRecord::Terminal(terminal) => break terminal,
+                    record => records.push(record),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(terminal.job_id, id);
+        drop(attached);
+        let job = after.storage.job(id).unwrap();
+        after.close().await;
+        let asked = usize::from(terminal.outcome == Outcome::Exit { code: 23 });
+        assert_eq!(lease_bodies(&h).len(), asked);
+        (records, terminal, job)
+    }
+
+    #[tokio::test]
+    async fn files_that_were_still_being_copied_are_copied_again_after_a_restart() {
+        let (records, terminal, job) = restart_without_a_copy(|request| request, None).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+        assert!(
+            records.iter().any(|record| matches!(record,
+                StreamRecord::Progress(p) if p.inputs_captured_at_ms().is_some())),
+            "the caller must learn that the folder is free: {records:?}"
+        );
+        assert!(job.inputs_captured.is_some());
+        let accepted = job.submission.unwrap().accepted.unwrap();
+        assert_eq!(
+            accepted.env_not_forwarded,
+            Some(vec!["DEPLOY_TOKEN".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_was_called_free_is_not_copied_again_after_a_restart() {
+        let (_, terminal, _) = restart_without_a_copy(|request| request, Some(7)).await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart
+            }
+        );
+        assert_eq!(
+            terminal.refusal_detail(),
+            Some("the saved snapshot is missing")
+        );
+    }
+
+    /// ck-motor may have stopped before it checked its settings for the job.
+    #[tokio::test]
+    async fn a_second_copy_after_a_restart_still_needs_the_settings_that_the_job_uses() {
+        let (_, terminal, _) = restart_without_a_copy(
+            |mut request| {
+                request.ignored_files = vec![".env".into()];
+                request
+            },
+            None,
+        )
+        .await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::NamedIgnoredFilesDisabled
+            }
+        );
+        let (_, terminal, _) =
+            restart_without_a_copy(|request| request.with_memory_mib(4096), None).await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RequestRejected
+            }
+        );
     }
 
     /// A job that got a server, and whose ck-motor then went away before it sent

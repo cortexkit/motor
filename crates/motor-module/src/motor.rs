@@ -614,6 +614,7 @@ impl Motor {
                 caller: &caller,
                 submitted_at_ms,
                 capture: None,
+                env_not_forwarded: env_not_forwarded.clone(),
             })?),
             None => None,
         };
@@ -1200,8 +1201,8 @@ impl Motor {
                 )
                 .await;
         }
-        let snapshots = match restored {
-            Some(saved) => saved.snapshots,
+        let snapshots = match restored.and_then(|saved| saved.snapshots) {
+            Some(snapshots) => snapshots,
             None => match self.capture_for_run(id, &request, tx, progress).await? {
                 Some(snapshots) => snapshots,
                 None => return Ok(()),

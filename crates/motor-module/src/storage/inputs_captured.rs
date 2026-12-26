@@ -10,7 +10,8 @@ mod tests;
 /// Stored only once the copy is complete, so its presence means the caller may
 /// edit the checkout and its siblings, or remove a linked worktree. A job
 /// without it may still be copying, may have failed to copy, or may come from
-/// a version that did not record it. It is shown to callers and decides nothing.
+/// a version that did not record it. It is shown to callers, and a job that has it
+/// never reads the folder again after a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InputsCaptured {
     pub at_ms: u64,

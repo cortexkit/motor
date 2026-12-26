@@ -1295,7 +1295,12 @@ then ends the command at once with 201, and the job goes on. Tests:
 When ck-motor restarts, a job whose command provably never started continues as
 the same job: ck-motor queues it again and uploads the snapshot it captured at
 submission. This covers jobs not yet sent to a server or runner, and Linux jobs
-whose server confirms the upload was cut before the command started. A cancel
+whose server confirms the upload was cut before the command started. A job whose
+files were still being copied has no snapshot yet. ck-motor copies the folder
+again, unless the caller was already told that the folder is free: then the job
+ends `lost_to_restart`, because the folder may have changed (tests:
+`files_that_were_still_being_copied_are_copied_again_after_a_restart`,
+`a_folder_that_was_called_free_is_not_copied_again_after_a_restart`). A cancel
 that arrived first still cancels the job. If a job that was only waiting for a
 server uses up its queue-wait budget, it ends `queue_wait_exceeded`, including
 when the budget expired before ck-motor returned. ck-motor first releases the
