@@ -1653,6 +1653,11 @@ async fn consume<C: ExecClient + ?Sized>(
                         );
                         return EXIT_UNKNOWN;
                     }
+                    // Ctrl-C came before the job's ID. A job that waits for a server
+                    // isn't accepted for hours, so the cancel can't wait for that.
+                    if cancel_wanted && !cancel_sent {
+                        cancel_sent = send_cancel(client, id, Some(secret), name, err).await;
+                    }
                 }
             }
         }

@@ -86,3 +86,57 @@ async fn an_interrupt_ends_an_attach_that_waits_for_ck_motor() {
         assert!(client.cancelled.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn an_interrupt_before_the_job_id_cancels_a_job_that_still_waits() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-early-interrupt");
+    let directory = prepare_default_secret_directory_under(scratch.path()).unwrap();
+    let id = Uuid::now_v7();
+    let (records, run) = mpsc::unbounded_channel();
+    let client = Motor {
+        run: StdMutex::new(Some(run)),
+        ..Motor::default()
+    };
+    let (interrupt, mut interrupts) = mpsc::channel(1);
+    interrupt.send(()).await.unwrap();
+    let request = RunRequest::new("/nowhere", "/nowhere", "/nowhere", "true");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let drive = drive_run_with_secret_directory(
+        &client,
+        &request,
+        (None, None),
+        Some(directory),
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    );
+    let job = async {
+        // The interrupt is taken while nothing is known about the job yet.
+        while interrupt.capacity() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let waiting =
+            motor_protocol::Progress::new(motor_protocol::ProgressPhase::PlacementWait, 0, None);
+        let mut first = json!(StreamRecord::Progress(waiting.unwrap()));
+        first["direct_job"] = json!({"job_id": id, "secret": "private"});
+        records
+            .send(Ok(serde_json::to_vec(&first).unwrap()))
+            .unwrap();
+        // It isn't accepted before a server is free, and the cancel comes first.
+        while client.cancelled.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let ended = TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0);
+        let ended = serde_json::to_vec(&StreamRecord::Terminal(ended)).unwrap();
+        records.send(Ok(ended)).unwrap();
+    };
+    let ((), code) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(job, drive) })
+            .await
+            .expect("the cancel waited for a server");
+    assert_eq!(code, EXIT_CANCELLED);
+    assert_eq!(
+        *client.cancelled.lock().unwrap(),
+        [(id, Some("private".to_owned()))]
+    );
+}
