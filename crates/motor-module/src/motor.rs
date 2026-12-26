@@ -102,6 +102,7 @@ pub(crate) mod cancel_any;
 #[cfg(test)]
 mod copy_choice_tests;
 mod direct_placement;
+pub(crate) mod find_job;
 pub(crate) mod first;
 mod health;
 #[cfg(test)]

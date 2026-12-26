@@ -79,9 +79,13 @@ impl Cli {
     }
 }
 
-/// A CortexKit service whose ck-motor has `admit_direct_exec` off: it opens a
-/// route only for the list. Runs until it is dropped.
-async fn serve_with_direct_runs_off(cli: &Cli, refusal: &str) {
+/// The start of [`JOB`], as the list shows it.
+const SHORT: &str = "00000000-0000";
+
+/// A CortexKit service whose ck-motor knows only [`JOB`], which has ended. With
+/// a `refusal` its `admit_direct_exec` is off, and it opens a route only for the
+/// list. Runs until it is dropped.
+async fn serve(cli: &Cli, refusal: Option<&str>) {
     loop {
         let (mut stream, _) = cli.listener.accept().await.unwrap();
         let connection = &cli.connection;
@@ -115,11 +119,27 @@ async fn serve_with_direct_runs_off(cli: &Cli, refusal: &str) {
                         },
                     }]
                 })),
-                "route.open" if request["identity"]["harness"] == "ck-motor-list" => {
+                "route.open"
+                    if refusal.is_none() || request["identity"]["harness"] == "ck-motor-list" =>
+                {
                     Ok(json!({"op":op, "route_channel":7, "route_epoch":1}))
                 }
                 "route.open" => Err(json!({"code":"motor_direct_refused", "message":refusal})),
                 "hosted.list" => Ok(json!({"builds":[]})),
+                "hosted.find_job" if request["params"]["job_id"] == SHORT => {
+                    Ok(json!({"job_id":JOB}))
+                }
+                "hosted.find_job" => {
+                    Err(json!({"code":"motor_job_not_found", "message":"no such build"}))
+                }
+                "exec.status" => {
+                    assert_eq!(request["params"]["job_id"], JOB);
+                    assert_eq!(request["direct_secret"], "private");
+                    let ended = motor_protocol::Outcome::Exit { code: 0 };
+                    let id = JOB.parse().unwrap();
+                    let terminal = motor_protocol::TerminalRecord::new(id, ended, 0, 0, 0);
+                    Ok(json!({"job_id":JOB, "state":"terminal", "terminal":terminal}))
+                }
                 _ => panic!("unexpected {request}"),
             };
             let (ty, body) = match reply {
@@ -168,7 +188,7 @@ async fn the_list_works_while_direct_runs_are_off_and_other_commands_name_the_se
         ),
     ] {
         let output = tokio::select! {
-            () = serve_with_direct_runs_off(&cli, refusal) => unreachable!(),
+            () = serve(&cli, Some(refusal)) => unreachable!(),
             output = tokio::time::timeout(
                 Duration::from_secs(60),
                 cli.command(args).env_remove("AFT_GH_SHIM_WORKER").output(),
@@ -177,6 +197,54 @@ async fn the_list_works_while_direct_runs_are_off_and_other_commands_name_the_se
         assert_eq!(String::from_utf8_lossy(&output.stderr), err, "{args:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout), out, "{args:?}");
         assert_eq!(output.status.code(), Some(code), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn cancel_and_attach_take_the_shortened_id_and_name_any() {
+    const ANY: &str = "to end a build that another program on this computer started, use --any";
+    let cli = Cli::new().await;
+    let run = |args: Vec<&'static str>, worker: &'static str| {
+        let mut command = cli.command(&args);
+        command
+            .env("AFT_GH_SHIM_WORKER", worker)
+            .stdin(std::process::Stdio::null());
+        let cli = &cli;
+        async move {
+            tokio::select! {
+                () = serve(cli, None) => unreachable!(),
+                output = tokio::time::timeout(Duration::from_secs(60), command.output()) => {
+                    let output = output.unwrap().unwrap();
+                    let text = |bytes| String::from_utf8(bytes).unwrap();
+                    (output.status.code().unwrap(), text(output.stdout), text(output.stderr))
+                }
+            }
+        }
+    };
+    std::fs::write(cli.scratch.path().join("secret"), "private").unwrap();
+    let secret = "--secret-file=secret";
+    let (code, out, err) = run(vec!["cancel", SHORT, "--force", secret], "0").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("already finished: exit 0 (job_id={JOB})\n"));
+    let (code, out, err) = run(vec!["attach", SHORT, "--status", secret], "0").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["job_id"], JOB);
+
+    for command in ["cancel", "attach"] {
+        let unknown = run(vec![command, "00000000-0001", secret], "0").await;
+        let said = format!("ck motor {command}: no such build\n");
+        assert_eq!(unknown, (200, String::new(), said));
+    }
+    // An agent started the job, so no secret is saved here.
+    for (worker, named) in [("0", true), ("1", false)] {
+        let (code, _, err) = run(vec!["cancel", SHORT], worker).await;
+        assert_eq!(code, 204, "{err}");
+        assert!(err.contains(&format!("no saved secret for {JOB}")), "{err}");
+        assert_eq!(err.contains(ANY), named, "{err}");
+        let (code, _, err) = run(vec!["cancel", "01a2b1f1"], worker).await;
+        assert_eq!(code, 204, "{err}");
+        assert!(err.contains("at least its first 13 characters"), "{err}");
+        assert_eq!(err.contains(ANY), named, "{err}");
     }
 }
 

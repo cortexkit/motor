@@ -425,6 +425,8 @@ Main options:
 - `--status`: print the state as JSON without streaming. Exits 0 while the job is still running, or with the job's exit status once it has ended.
 - `--secret-file PATH`: read the job's secret from this file. Needed when the job was started with `--secret-file`.
 
+`JOB_ID` can also be the first 13 characters or more of a job ID, as [`ck motor list`](#ck-motor-list) shows them. If several jobs of this computer fit, `attach` lists them and does nothing else. The same goes for `ck motor cancel`.
+
 Without `--secret-file`, `attach` uses the secret `ck motor run` saved for that job ID; if there is none, it reads one line from standard input. Secrets are never accepted as arguments or environment variables. The exit statuses are the same as for `ck motor run`, and Ctrl-C cancels the job the same way.
 
 Example:
@@ -456,7 +458,9 @@ Example:
 ck motor cancel 2f6c1e4a-8d3b-4f7a-9c21-5b0e7d9a1c34
 ```
 
-With `--any`, `JOB_ID` can also be the first 13 characters of a job ID, as [`ck motor list`](#ck-motor-list) shows them. It ends the job whether it waits, uploads, prepares or runs. It prints one line that names the project, the folder and what the job was doing:
+`JOB_ID` can also be the first 13 characters or more of a job ID, as [`ck motor list`](#ck-motor-list) shows them.
+
+With `--any`, the command ends the job whether it waits, uploads, prepares or runs. It prints one line that names the project, the folder and what the job was doing:
 
 ```text
 cancelled: my-app (~/work/my-app), was waiting for a macOS server for 41 min
@@ -482,7 +486,7 @@ JOB            STATE    PLACE  PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 01a2a1b4-0011  waiting  1      macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
 ```
 
-- **JOB:** the first 13 characters of the job ID. `ck motor cancel --any` accepts them.
+- **JOB:** the first 13 characters of the job ID. `ck motor attach` and `ck motor cancel` accept them.
 - **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; `running`; or `returning`, when its command has ended and the files it returns are on their way.
 - **PLACE:** the job's place among this computer's waiting jobs for the same platform; 1 is next. Jobs of other people, and your own jobs on other computers, aren't counted, so 1 doesn't mean that the next free server is yours.
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.

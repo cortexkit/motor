@@ -1544,6 +1544,7 @@ async fn a_list_route_serves_the_list_and_nothing_else_while_the_switch_is_off()
         "exec.status",
         "hosted.first",
         "hosted.cancel_any",
+        "hosted.find_job",
         "hosted.check",
         "hosted.fence_probe",
         "remote_builds.eligibility",

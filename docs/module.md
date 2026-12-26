@@ -387,7 +387,7 @@ operation separately. Binding to the module grants nothing by itself.
 | --- | --- |
 | AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`, `remote_builds.eligibility` |
 | The CortexKit core (`reserved:prefrontal`) | None |
-| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting job in the store; `hosted.list` and `hosted.cancel_any` for every job in the store |
+| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting job in the store; `hosted.find_job`, `hosted.list` and `hosted.cancel_any` for every job in the store |
 | A direct local caller whose route uses the harness name `ck-motor-list`, when `admit_direct_exec` is off | `hosted.list` only |
 | A direct connection the daemon verified as the CortexKit desktop app, when `admit_direct_exec` is off | `remote_builds.eligibility` only |
 | Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any other direct, unverified or absent principal | Nothing; refused by name |
@@ -1250,6 +1250,17 @@ get the same refusal), 201 when the cancel may not have reached ck-motor, and
 204 for bad arguments or when the checkout cannot be matched. The command does
 not wait for the job to end; `attach JOB_ID` then shows its final output. A saved
 default secret file is kept, so `attach` can still read it.
+
+`attach` and `cancel` also take a job ID's first 13 characters or more. They need
+the whole ID to find the job's secret, so they first ask ck-motor for it with
+`hosted.find_job`, a direct-only operation. It answers only if exactly one job in
+the store fits, ended jobs included. If several fit, the refusal lists them. A full
+ID is never looked up, so `attach` can still wait for a ck-motor that restarts.
+When `cancel` finds no secret or can't read its arguments, it names `--any`,
+except in the shell of an agent's worker. Source:
+`crates/motor-module/src/motor/find_job.rs`; tests:
+`a_shortened_id_finds_one_job_and_several_are_listed`,
+`cancel_and_attach_take_the_shortened_id_and_name_any`.
 
 `cancel JOB_ID --any` ends a job that something else on this computer started,
 without its secret and from any folder. It resolves the ID as `first` does and

@@ -16,9 +16,23 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// decides. This prevents mistakes, not misuse: anyone can unset it.
 const WORKER_SHELL: &str = "AFT_GH_SHIM_WORKER";
 
+fn is_worker_shell() -> bool {
+    std::env::var_os(WORKER_SHELL).is_some_and(|value| value == "1")
+}
+
+/// Added to what `ck motor cancel` says when it can't use the caller's secret
+/// or arguments. Empty in a worker's shell, which may not use `--any`.
+pub(super) fn any_hint() -> &'static str {
+    if is_worker_shell() {
+        ""
+    } else {
+        "; to end a build that another program on this computer started, use --any"
+    }
+}
+
 /// In a worker's shell, says whom to ask to do `what` with `command`.
 pub(super) fn refuses_worker(name: &str, what: &str, command: &str) -> bool {
-    let worker = std::env::var_os(WORKER_SHELL).is_some_and(|value| value == "1");
+    let worker = is_worker_shell();
     if worker {
         eprintln!("ck motor {name}: ask the Fonso you work for to {what} ({command})");
     }

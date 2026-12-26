@@ -40,6 +40,7 @@ mod cancel_any;
 mod commands;
 mod files_copied;
 pub mod first;
+mod job_id;
 mod last_pipe;
 pub mod list;
 mod operator;
@@ -162,9 +163,10 @@ no secret is found, or when the checkout cannot be matched.
 The job's reattach secret file is kept, so `ck motor attach JOB_ID` can still
 read the job's final output.
 
+JOB_ID may also be the first 13 characters, as `ck motor list` shows them.
+
 With --any, cancel ends a build that something else on this computer started, in
-any state, without its secret and from any folder. JOB_ID may then also be the
-first 13 characters, as `ck motor list` shows them. Whoever waits for the build is
+any state, without its secret and from any folder. Whoever waits for the build is
 told that `ck motor cancel --any` ended it. It prints one line with the project,
 the folder and what the build was doing:
   cancelled: PROJECT (FOLDER), was STATE for TIME
@@ -200,11 +202,16 @@ pub fn parse_cancel_args(args: &[String]) -> Result<Option<CancelArgs>, String> 
             }
             _ if word.starts_with('-') => return Err(unknown_option(word)),
             // An unrecognized positional argument may be a misplaced secret.
-            _ => return Err("cancel accepts only JOB_ID, --force and --secret-file PATH".into()),
+            _ => {
+                return Err(format!(
+                    "cancel accepts only JOB_ID or at least its first 13 characters, --force and --secret-file PATH{}",
+                    operator::any_hint()
+                ))
+            }
         }
     }
     Ok(Some(CancelArgs {
-        job_id: job_id.ok_or("cancel needs a job ID")?,
+        job_id: job_id.ok_or("cancel needs a job ID or at least its first 13 characters")?,
         secret_file,
         force,
     }))
@@ -509,6 +516,7 @@ Uses the saved default secret for JOB_ID when available, otherwise reads one
 line of stdin; --secret-file PATH selects an explicit secret file. A job started
 with --secret-file has its secret only in that file, so pass the same path.
 With no secret found, nothing is sent and the exit status is 204.
+JOB_ID may also be the first 13 characters, as `ck motor list` shows them.
 Secrets are never accepted as arguments or from environment variables.
 `ck motor cancel JOB_ID` uses the same lookup to stop a job that is still running.
 Replays output from the start, then streams until the job ends. --status prints
@@ -535,7 +543,7 @@ pub fn parse_attach_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
         job_id: args
             .first()
             .and_then(|id| id.parse().ok())
-            .ok_or("attach needs a job ID")?,
+            .ok_or("attach needs a job ID or at least its first 13 characters")?,
         secret_file: None,
         status: false,
     };
@@ -2645,7 +2653,12 @@ mod fence_probe_tests {
 }
 
 pub async fn attach_main(args: &[String]) -> u8 {
-    let args = match parse_attach_args(args) {
+    let valid = |args: &[String]| matches!(parse_attach_args(args), Ok(Some(_)));
+    let args = match job_id::complete("attach", args, valid).await {
+        Ok(args) => args,
+        Err(status) => return status,
+    };
+    let args = match parse_attach_args(&args) {
         Ok(Some(args)) => args,
         Ok(None) => {
             print!("{}", Command::Attach.help());
@@ -2715,7 +2728,12 @@ pub async fn cancel_main(args: &[String]) -> u8 {
     if let Some(status) = cancel_any::run(args).await {
         return status;
     }
-    let args = match parse_cancel_args(args) {
+    let valid = |args: &[String]| matches!(parse_cancel_args(args), Ok(Some(_)));
+    let args = match job_id::complete("cancel", args, valid).await {
+        Ok(args) => args,
+        Err(status) => return status,
+    };
+    let args = match parse_cancel_args(&args) {
         Ok(Some(args)) => args,
         Ok(None) => {
             print!("{}", Command::Cancel.help());
@@ -2729,7 +2747,8 @@ pub async fn cancel_main(args: &[String]) -> u8 {
         std::io::stdin().lock(),
     );
     if let Some(message) = missing_secret(args.job_id, args.secret_file.as_deref(), &found) {
-        eprintln!("ck motor cancel: {message}; no cancel sent");
+        let hint = operator::any_hint();
+        eprintln!("ck motor cancel: {message}{hint}; no cancel sent");
         return EXIT_USAGE;
     }
     let workspace = match std::env::current_dir() {

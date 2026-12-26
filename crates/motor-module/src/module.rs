@@ -905,6 +905,7 @@ impl Handler {
                 | crate::motor::first::OPERATION
                 | crate::motor::builds::OPERATION
                 | crate::motor::cancel_any::OPERATION
+                | crate::motor::find_job::OPERATION
         ) {
             return Ok(HandlerOutcome::Error {
                 code: "motor_op_not_permitted_for_principal".into(),
@@ -946,6 +947,11 @@ impl Handler {
             crate::motor::cancel_any::OPERATION => {
                 let request: crate::motor::cancel_any::Request = parse(envelope.params)?;
                 operator_reply(self.initialized()?.cancel_any(&request.job_id).await)
+            }
+            // No job secret: `hosted.list` shows whole job IDs too.
+            crate::motor::find_job::OPERATION => {
+                let request: crate::motor::find_job::Request = parse(envelope.params)?;
+                operator_reply(self.initialized()?.find_job(&request.job_id))
             }
             "exec.run" => {
                 #[derive(Deserialize, Default)]
