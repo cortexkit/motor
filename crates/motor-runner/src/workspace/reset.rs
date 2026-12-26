@@ -59,14 +59,11 @@ impl Trees {
         self.interrupted_mark(checkout).exists()
     }
 
-    /// Moves the mark along with a checkout that changed its path.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn adopt_interrupted(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if self.is_interrupted(from) {
-            self.mark_interrupted(to)?;
-            fs::remove_file(self.interrupted_mark(from))?;
+    pub(crate) fn forget_interrupted(&self, checkout: &Path) -> io::Result<()> {
+        match fs::remove_file(self.interrupted_mark(checkout)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Empties a marked checkout except for `target`.
@@ -113,12 +110,9 @@ impl Drop for Changes<'_> {
         if !self.usable || std::thread::panicking() || crate::setup_control::check().is_err() {
             return;
         }
-        let removed = self.flushed().and_then(|()| {
-            match fs::remove_file(self.trees.interrupted_mark(&self.checkout)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            }
-        });
+        let removed = self
+            .flushed()
+            .and_then(|()| self.trees.forget_interrupted(&self.checkout));
         if let Err(error) = removed {
             tracing::warn!(checkout = %self.checkout.display(), %error, "cannot take the mark off a prepared checkout; its next preparation starts anew");
         }

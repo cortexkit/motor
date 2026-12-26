@@ -145,6 +145,51 @@ fn adoption_rekeys_whole_entry_persists_and_preserves_snapshot_pins() {
     }
 }
 
+/// A checkout that is half written has to be known as such at its new path before
+/// it gets there. Otherwise it stays where it is.
+#[test]
+fn a_half_written_checkout_is_not_adopted_if_its_mark_cannot_go_first() {
+    let (source, destination) = ("/home/r", "/home/new");
+    let f = Fixture::new();
+    let roots = f.scratch.join("roots");
+    let request = adoption_request(&f);
+    let mut config = f.config();
+    config.manual_tick = true;
+    config
+        .owned_workspace_roots
+        .extend([PathBuf::from("/home"), PathBuf::from("/Users")]);
+    let runner = Runner::open(config).unwrap();
+    let checkout = crate::fork_adoption::checkout_path(&roots, source).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    let trees = &runner.core.trees;
+    trees.mark_interrupted(Path::new(source)).unwrap();
+    // A directory in its place makes writing the new mark fail.
+    let blocked = trees
+        .state
+        .join("interrupted-checkouts")
+        .join(workspace::name(destination));
+    fs::create_dir(&blocked).unwrap();
+    let mut inner = runner.core.inner.lock().unwrap();
+    inner
+        .catalog
+        .workspaces
+        .insert(source.into(), entry(&request));
+    assert!(matches!(
+        runner.adopt_checkout(&mut inner, &request, &roots),
+        Err(crate::fork_adoption::MoveError::Refused(_))
+    ));
+    assert!(checkout.exists());
+    assert!(inner.catalog.workspaces.contains_key(source));
+    assert!(!inner.catalog.workspaces.contains_key(destination));
+    assert!(trees.is_interrupted(Path::new(source)));
+
+    fs::remove_dir(&blocked).unwrap();
+    runner.adopt_checkout(&mut inner, &request, &roots).unwrap();
+    assert!(!checkout.exists());
+    assert!(!trees.is_interrupted(Path::new(source)));
+    assert!(trees.is_interrupted(Path::new(destination)));
+}
+
 fn forked_config(f: &Fixture) -> Config {
     let mut config = f.config();
     config.manual_tick = true;

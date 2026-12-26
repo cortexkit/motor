@@ -3542,6 +3542,15 @@ impl Runner {
         }
         let donor = crate::fork_adoption::donor(&inner.catalog, request)?;
         let source = self.adoption_path(roots, &donor)?;
+        // The mark goes by the checkout's path as its jobs' preparations use it.
+        // It has to be at the new path before the checkout is: a machine that goes
+        // down in between must not leave a half-written checkout that looks
+        // complete. A mark without a checkout does no harm.
+        let [from, to] = [&donor, caller].map(|key| paths::host_path(&self.core.config, key));
+        let interrupted = self.core.trees.is_interrupted(&from);
+        if interrupted {
+            self.core.trees.mark_interrupted(&to)?;
+        }
         let previous = inner.catalog.clone();
         let mut rekeyed = false;
         let result = crate::fork_adoption::move_checkout(roots, &source, &destination, || {
@@ -3577,10 +3586,10 @@ impl Runner {
                 .eviction_retry_after
                 .remove(&paths::host_path(&self.core.config, key));
         }
-        // The mark goes by the checkout's path as its jobs' preparations use it.
-        let [from, to] = [&donor, caller].map(|key| paths::host_path(&self.core.config, key));
-        if let Err(error) = self.core.trees.adopt_interrupted(&from, &to) {
-            tracing::error!(%donor, %error, "cannot mark an adopted checkout for its reset");
+        if interrupted {
+            if let Err(error) = self.core.trees.forget_interrupted(&from) {
+                tracing::warn!(%donor, %error, "cannot remove the mark of a checkout that moved away");
+            }
         }
         tracing::info!(%donor, workspace = %caller, "checkout adopted");
         Ok(())
