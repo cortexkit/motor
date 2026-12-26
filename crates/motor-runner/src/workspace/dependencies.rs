@@ -283,6 +283,28 @@ fn alias_target(mirror: &Path, commits: &BTreeSet<String>) -> io::Result<String>
     Ok(String::from_utf8_lossy(&merged.stdout).trim().to_owned())
 }
 
+/// Those of `objects` that `mirror` has and that are commits, found with one Git
+/// process: a mirror keeps a ref for every commit a build ever locked.
+fn present_commits(mirror: &Path, objects: &[&str]) -> io::Result<BTreeSet<String>> {
+    if objects.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut command = super::git_command(mirror);
+    command.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
+    let mut input = objects.join("\n");
+    input.push('\n');
+    let checked = super::git_input(command, input.as_bytes())?;
+    if !checked.status.success() {
+        return Err(invalid(String::from_utf8_lossy(&checked.stderr)));
+    }
+    // A missing object is answered with its name and the word "missing".
+    Ok(String::from_utf8_lossy(&checked.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit"))
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Whether every step that sets up a dependency mirror was finished.
 fn mirror_complete(mirror: &Path) -> bool {
     super::mirror_has_repository(mirror)
@@ -377,15 +399,19 @@ impl Trees {
                 ],
             )
             .unwrap_or_default();
-            let commits = listed
+            let pinned: Vec<_> = listed
                 .lines()
                 .filter_map(|line| line.split_once(' '))
                 .filter(|(oid, reference)| {
-                    valid_commit(oid)
-                        && *reference == format!("refs/ck-motor/dep/{oid}")
-                        && git(&mirror, &["cat-file", "-t", oid]).is_ok_and(|t| t == "commit")
+                    valid_commit(oid) && *reference == format!("refs/ck-motor/dep/{oid}")
                 })
-                .map(|(oid, _)| oid.to_owned())
+                .map(|(oid, _)| oid)
+                .collect();
+            let present = present_commits(&mirror, &pinned).unwrap_or_default();
+            let commits = pinned
+                .into_iter()
+                .filter(|oid| present.contains(*oid))
+                .map(str::to_owned)
                 .collect();
             reply.push(GitDependencyCandidates { url, commits });
         }

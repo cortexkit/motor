@@ -279,6 +279,42 @@ fn a_dependency_mirror_left_half_created_accepts_the_next_upload() {
     }
 }
 
+#[test]
+fn a_dependency_reply_names_only_refs_whose_commits_are_there() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let mut expected = BTreeSet::new();
+    for index in 0..3 {
+        let (oid, _) = commit(&f.main, &format!("dependency {index}\n"));
+        let (dependency, bytes) = dep_bundle(&f, &f.main, &oid, index, &[]);
+        let directory = stage(&f, &dependency, &bytes);
+        import(&runner, &directory, std::slice::from_ref(&dependency));
+        expected.insert(oid);
+    }
+    let mirror = runner.core.trees.dependency_mirror(URL);
+    let kept = expected.first().unwrap().clone();
+    let tree = git(&mirror, &["rev-parse", &format!("{kept}^{{tree}}")]);
+    let missing = "a".repeat(40);
+    for object in [&tree, &missing] {
+        let reference = mirror.join("refs/ck-motor/dep").join(object);
+        fs::create_dir_all(reference.parent().unwrap()).unwrap();
+        fs::write(reference, format!("{object}\n")).unwrap();
+    }
+    // A ref whose name doesn't match its commit proves nothing about the name.
+    let misnamed = "b".repeat(40);
+    let reference = format!("refs/ck-motor/dep/{misnamed}");
+    git(&mirror, &["update-ref", &reference, &kept]);
+    let reply = runner.have_dependencies(vec![URL.into()]).unwrap();
+    assert_eq!(reply.len(), 1);
+    assert_eq!(reply[0].commits.len(), expected.len());
+    assert_eq!(
+        reply[0].commits.iter().cloned().collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
 /// Commits named as prerequisites in a bundle's header.
 fn header_prerequisites(bundle: &[u8]) -> Vec<String> {
     bundle
