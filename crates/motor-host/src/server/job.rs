@@ -638,37 +638,23 @@ impl Runtime {
         format!("the job waited {waited}; {rest}")
     }
 
-    /// Ends a job whose Run has reached its VM as never started. The caller
-    /// stops the VM.
-    fn end_never_started(&self, host: &mut Host, job: &str, now_ms: u64) -> Result<()> {
-        let detail = self.never_started_detail(host, job, now_ms);
+    /// Ends a job whose upload can no longer complete in time as never started,
+    /// and returns whether it did. Only the task that passes the upload on to the
+    /// runner may call this, before the last part, and it must not pass on more
+    /// afterwards: that proves that the runner can't have started the command.
+    fn end_unfinished_upload(&self, job: &str, now_ms: u64) -> Result<bool> {
+        let mut host = self.host.lock_for("judge upload time").expect("host lock");
+        let lease = &host.snapshot.leases[job];
+        if lease.state == LeaseState::Ended
+            || lease.started_at_ms.is_some()
+            || now_ms <= billing_window::last_start_ms(lease)
+        {
+            return Ok(false);
+        }
+        let detail = self.never_started_detail(&host, job, now_ms);
         let terminal = refusal(job, "transfer_interrupted", &detail);
         host.receive_terminal_observed(job, terminal, now_ms, false)?;
         tracing::info!(jti = job, detail, "job_never_started");
-        Ok(())
-    }
-
-    /// Whether the start that the runner reports comes too late. The job then
-    /// ends as never started, and the report must not be stored: ck-motor books
-    /// a job again only if it never saw a start.
-    pub(super) fn refuse_late_start(&self, job: &str, now_ms: u64) -> Result<bool> {
-        {
-            let mut host = self.host.lock_for("judge job start").expect("host lock");
-            let ended = host
-                .snapshot
-                .billing
-                .get(job)
-                .and_then(|billing| billing.terminal.as_ref())
-                .is_some_and(stream::is_interrupted_upload_terminal);
-            if !ended {
-                if !host.job_starts_too_late(job, now_ms) {
-                    return Ok(false);
-                }
-                self.end_never_started(&mut host, job, now_ms)?;
-            }
-        }
-        self.publish_job_settlement(job)?;
-        self.stop_job(job, false, true)?;
         Ok(true)
     }
 
@@ -811,8 +797,7 @@ impl Runtime {
         })
     }
 
-    /// A job that has not started and no longer can before the broker gives up
-    /// on it, however well its upload goes on.
+    /// The end of the billing window for a job whose start isn't known.
     fn expired_start_window(
         &self,
         host: &Host,
@@ -822,20 +807,17 @@ impl Runtime {
         let crate::config::HostSettings::PerJob(settings) = &host.settings else {
             return None;
         };
-        let job = &e.claims.jti;
-        let lease = &host.snapshot.leases[job];
-        // A delivered job that this process did not watch from its boot may have
-        // started long ago. It can only be given up at the last moment, and
-        // without a word on whether it ran.
-        let never_started = !lease.delivered || host.job_watched_since_boot(job);
-        let deadline = if !lease.delivered {
+        let lease = &host.snapshot.leases[&e.claims.jti];
+        // The runner starts a command without asking the host, and its report can
+        // still be on the way. So a job whose Run was passed on is only given up
+        // at the last moment, and without a word on whether it ran. An upload that
+        // can't complete in time ends earlier, see `end_unfinished_upload`.
+        let deadline = if lease.delivered {
+            billing_window::last_finish_ms(lease)
+        } else {
             // Before the Run is passed on, the job is refused as soon as it
             // can't have its full time any more.
             billing_window::last_full_start_ms(lease).saturating_sub(settings.boot_deadline_ms)
-        } else if never_started {
-            billing_window::last_start_ms(lease)
-        } else {
-            billing_window::last_finish_ms(lease)
         };
         (now_ms > deadline).then(|| ExpiredDeadline {
             reason: "billing_window",
@@ -843,7 +825,7 @@ impl Runtime {
             detail: "server stopped the job: no time was left in which the broker accepts its usage report".into(),
             measured_from_ms: Some(e.claims.iat.saturating_mul(1000)),
             deadline_ms: Some(deadline),
-            never_started,
+            never_started: !lease.delivered,
         })
     }
 
@@ -1041,18 +1023,11 @@ impl Runtime {
                     return Ok(());
                 };
                 if deadline.never_started {
-                    // No command wrote to the disk of a job without its Run.
-                    let delivered = host.snapshot.leases[&job].delivered;
-                    if delivered {
-                        if host.snapshot.leases[&job].state != LeaseState::Ended {
-                            self.end_never_started(&mut host, &job, now_ms)?;
-                        }
-                    } else {
-                        self.refuse_job_past_billing_window(&mut host, &job, now_ms)?;
-                    }
+                    self.refuse_job_past_billing_window(&mut host, &job, now_ms)?;
                     drop(host);
                     self.publish_job_settlement(&job)?;
-                    return self.stop_job(&job, false, delivered);
+                    // No command wrote to the disk of a job without its Run.
+                    return self.stop_job(&job, false, false);
                 }
                 if !execution.boot_started {
                     host.job_refused(

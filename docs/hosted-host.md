@@ -382,18 +382,21 @@ later usage report. The host keeps every job inside this window:
 
 - **Before the Run is passed to the VM,** there must be enough time to boot, run for
   the full limit and report within a minute.
-- **At the start,** the job's deadline is its own time limit or the end of the window
-  less one minute, whichever comes first. If the window cut the limit short and the
-  job runs into it, its detail says so: "its time limit was shortened to N minutes,
-  because it waited or uploaded for M minutes before it started".
-- **Until the start,** a job is stopped once a minute, or a tenth of its time limit if
-  that is more, can no longer be left, however well its upload goes on.
+- **While the upload runs,** a job is given up once a minute, or a tenth of its time
+  limit if that is more, can no longer be left for it, however well the upload goes
+  on. The host then passes on no more of the upload, so the runner can't have started
+  the command.
+- **After the upload,** only the runner knows whether the command has started. A
+  start always counts, however late it is reported. The job's deadline is then its
+  own time limit or the end of the window less one minute, whichever comes first. If
+  the window cut the limit short and the job runs into it, its detail says so: "its
+  time limit was shortened to N minutes, because it waited or uploaded for M minutes
+  before it started". A job without a reported start is stopped at the same moment
+  and ends as unknown, because its command may have run.
 
-A job that can't start in time ends as `refused_before_start` /
+A job that is given up before its upload is complete ends as `refused_before_start` /
 `transfer_interrupted` with `ran: none` and no usage, and ck-motor books it again up
-to two times. The detail names the time that the upload took or the job waited. If
-motor-host was restarted after the VM's boot, a missing start proves nothing: such a
-job ends as unknown at the end of the window.
+to two times. The detail names the time that the upload took or the job waited.
 
 The host also stops a job that the broker lists as `ignored` in its heartbeat reply,
 because it has settled the job or placed it elsewhere (`job_disowned_by_broker`).

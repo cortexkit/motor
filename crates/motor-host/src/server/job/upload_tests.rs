@@ -903,3 +903,71 @@ async fn upload_cut_after_boot_replays_no_start_to_early_and_late_attach() {
     .await
     .expect("the interrupted upload settles for both attachments");
 }
+
+#[tokio::test]
+async fn a_caller_that_still_uploads_reads_that_its_job_never_started() {
+    let (runtime, fake, _storage) = fixture();
+    let (host_end, runner_end) = UnixStream::pair().unwrap();
+    fake.scripted.lock().unwrap().push_back(host_end);
+    runner_end.set_nonblocking(true).unwrap();
+    let mut runner = tokio::net::UnixStream::from_std(runner_end).unwrap();
+    let c = claims(JOB);
+    let id = claim(&runtime, &c);
+    let (mut caller, session) = start(runtime.clone(), c, id).await;
+    let mut request = run(JOB);
+    request["bundles"] = json!([{
+        "index":0, "repository":request["repository_root"], "length":600, "sha256":"0".repeat(64)
+    }]);
+    let chunk =
+        |index: u64| json!({"type":"bundle_chunk","index":0,"offset":index * 3,"data":"YWJj"});
+    tokio::time::timeout(Duration::from_secs(30), async {
+        next_type(&mut caller, "lease_ok").await;
+        write_frame(&mut caller, &hello()).await.unwrap();
+        next_type(&mut caller, "hello").await;
+        write_frame(&mut caller, &request).await.unwrap();
+        next_type(&mut caller, "accepted").await;
+        next_type(&mut runner, "verified_lease").await;
+        next_type(&mut runner, "hello").await;
+        write_frame(&mut runner, &hello()).await.unwrap();
+        next_type(&mut runner, "run").await;
+        write_frame(&mut caller, &chunk(0)).await.unwrap();
+        next_type(&mut runner, "bundle_chunk").await;
+        // Time passes: the broker gives this job up in less than its time limit.
+        let now_s = unix_ms() / 1000;
+        let mut host = runtime.host.lock().unwrap();
+        host.snapshot.leases.get_mut(JOB).unwrap().claims.exp = now_s - 600;
+        drop(host);
+        let (mut read, mut write) = tokio::io::split(caller);
+        let trickle = async {
+            for index in 1..200 {
+                if write_frame(&mut write, &chunk(index)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let terminal = tokio::select! {
+            terminal = next_type(&mut read, "terminal") => terminal,
+            () = trickle => unreachable!(),
+        };
+        assert_eq!(
+            terminal["outcome"],
+            json!({"type":"refused_before_start","reason":"transfer_interrupted"})
+        );
+        assert_eq!(terminal["ran"], "none");
+        session.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+    // The runner never got the whole upload.
+    drop(runtime);
+    let mut arrived = 3;
+    while let Ok(Ok(frame)) =
+        tokio::time::timeout(Duration::from_secs(1), read_frame(&mut runner)).await
+    {
+        arrived += 3 * u64::from(frame["type"] == "bundle_chunk");
+    }
+    assert!(arrived < 600, "{arrived}");
+}

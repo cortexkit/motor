@@ -29,6 +29,8 @@ const REPLAY_FRAME_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Report a stalled spool handover before the runner's 60-second timeout.
 const LIVE_UPLOAD_NOTICE: Duration = Duration::from_secs(10);
+/// How often a running upload is checked against the time its job has left.
+const UPLOAD_TIME_CHECK: Duration = Duration::from_secs(1);
 const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Returned files come in chunks of up to 1 MiB. Up to four chunks, or 4 MiB,
@@ -751,7 +753,39 @@ async fn collect(
         // its input must not fail the stream before its terminal is read.
         let mut last_write = tokio::time::Instant::now();
         let mut heartbeats = true;
+        let mut time_checked: Option<tokio::time::Instant> = None;
         loop {
+            if !upload.complete() && time_checked.is_none_or(|at| at.elapsed() >= UPLOAD_TIME_CHECK)
+            {
+                time_checked = Some(tokio::time::Instant::now());
+                if runtime.end_unfinished_upload(&claims.jti, now_ms())? {
+                    // From here on nothing more is passed on. What the caller
+                    // still sends is taken and dropped, so that it goes on to
+                    // read the result.
+                    let r = runtime.clone();
+                    let stream = store.clone();
+                    let job = claims.jti.clone();
+                    let mut stop = tokio::task::spawn_blocking(move || -> Result<()> {
+                        publish_settlement(&r, &job, &stream)?;
+                        r.stop_job(&job, false, true)
+                    });
+                    let mut stopped = false;
+                    loop {
+                        tokio::select! {
+                            result = &mut stop, if !stopped => {
+                                result??;
+                                stopped = true;
+                            }
+                            Some(_) = commands.recv() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(20)), if stopped => {
+                                if store.upload_detached.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if store.upload_detached.load(Ordering::Acquire)
                 && !upload.complete()
                 && commands.is_empty()
@@ -943,18 +977,6 @@ async fn collect(
                 continue;
             }
             store_chunks(runtime, store, &mut chunks).await?;
-            if frame.value["type"] == "started" {
-                let runtime = runtime.clone();
-                let job = claims.jti.clone();
-                let now = now_ms();
-                let late =
-                    tokio::task::spawn_blocking(move || runtime.refuse_late_start(&job, now))
-                        .await?
-                        .context("judge the time left at the job's start")?;
-                if late {
-                    return Ok::<bool, anyhow::Error>(false);
-                }
-            }
             let terminal = frame.value["type"] == "terminal";
             let response = is_reply(&frame.value).then(|| frame.clone());
             let s = store.clone();
@@ -1194,7 +1216,7 @@ pub(super) fn publish_settlement(runtime: &Runtime, job: &str, stream: &Stream) 
     stream.with_store(|store| publish_to_store(runtime, job, store))
 }
 
-pub(super) fn is_interrupted_upload_terminal(terminal: &Value) -> bool {
+fn is_interrupted_upload_terminal(terminal: &Value) -> bool {
     terminal["type"] == "terminal"
         && terminal["ran"] == "none"
         && terminal["outcome"]["type"] == "refused_before_start"

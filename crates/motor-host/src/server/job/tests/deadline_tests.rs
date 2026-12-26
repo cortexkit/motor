@@ -1,5 +1,6 @@
 use super::heartbeat_tests::{hold_disk_waiter_memory, memory_sample};
 use super::*;
+use std::sync::atomic::AtomicU64;
 
 #[tokio::test]
 async fn cancelling_a_memory_waiter_releases_its_hold() {
@@ -371,7 +372,6 @@ fn a_late_start_shortens_the_time_limit_and_says_so_when_it_ends_the_job() {
     let last_finish = LONG_GIVE_UP_MS - 60_000;
     let started = last_finish - 20 * 60_000;
     runtime.tick_jobs(started - 1).unwrap();
-    assert!(!runtime.refuse_late_start(JOB, started).unwrap());
     runtime
         .host
         .lock()
@@ -403,7 +403,6 @@ fn a_job_with_its_full_time_left_keeps_its_time_limit() {
     let (runtime, fake, _) = fixture();
     delivered_job(&runtime, LONG_RUN_S);
     let started = LONG_GIVE_UP_MS - 60_000 - LONG_RUN_S * 1000;
-    assert!(!runtime.refuse_late_start(JOB, started).unwrap());
     runtime
         .host
         .lock()
@@ -420,78 +419,200 @@ fn a_job_with_its_full_time_left_keeps_its_time_limit() {
     );
 }
 
-#[test]
-fn an_upload_that_trickles_past_the_last_useful_start_ends_as_never_started() {
-    // A tenth of an hour must be left, a minute of ten minutes, and never more
-    // than the whole limit.
-    for (max_s, shortest_s) in [(LONG_RUN_S, 360), (300, 60), (30, 30)] {
-        let (runtime, fake, _) = fixture();
-        delivered_job(&runtime, max_s);
-        let give_up = (BILLING_ISSUED_S + 300 + max_s + 600) * 1000;
-        let last_start = give_up - 60_000 - shortest_s * 1000;
-        runtime.note_upload_moved(JOB, last_start - 14 * 60_000);
-        runtime.note_upload_moved(JOB, last_start);
-        runtime.tick_jobs(last_start).unwrap();
-        assert!(!fake.stopped.load(Ordering::Acquire), "{max_s}");
-        assert_eq!(terminal_of(&runtime), None);
-        runtime.tick_jobs(last_start + 1).unwrap();
-        assert!(fake.stopped.load(Ordering::Acquire), "{max_s}");
-        assert_never_started(
-            &runtime,
-            "the upload took 14 minutes; too little time was left to run it on this server, so it never started; on a slow connection a smaller upload helps",
-        );
-        let stream = runtime.job_stream(JOB).unwrap();
-        let stored = stream
-            .with_store(|store| Ok(store.cursor_value(0, 0)?.unwrap().2))
-            .unwrap();
-        assert_eq!(stored["outcome"]["reason"], "transfer_interrupted");
+/// A claimed job whose Run and the first `sent` of 6 upload bytes wait to be
+/// passed on to its booted VM.
+async fn spooled_upload(
+    runtime: &Arc<Runtime>,
+    storage: &Arc<Storage>,
+    max_s: u64,
+    sent: u64,
+) -> (Claims, u64, Replay) {
+    let mut c = billing_claim(JOB, BILLING_ISSUED_S);
+    c.max_s = max_s;
+    let at = BILLING_ISSUED_S * 1000;
+    let (id, execution) = {
+        let mut host = runtime.host.lock().unwrap();
+        memory_sample(&mut host, at, 1000);
+        let id = host.claim(c.clone(), at).unwrap().0;
+        let execution = host.begin_job_boot_at(JOB, at).unwrap().unwrap();
+        host.job_runner_hello(JOB).unwrap();
+        (id, execution)
+    };
+    let launch = Launch::default();
+    launch.started.store(true, Ordering::Release);
+    *launch.boot_ready_at_ms.lock().unwrap() = Some(at);
+    *launch.prestart_limit_ms.lock().unwrap() = Some(12 * 60 * 60 * 1000);
+    let launches = &runtime.job_launches;
+    launches
+        .lock()
+        .unwrap()
+        .insert(JOB.into(), Arc::new(launch));
+    let mut request = run(JOB);
+    request["timeout"] = json!(max_s);
+    request["bundles"] = json!([{
+        "index": 0, "repository": request["repository_root"],
+        "length": 6, "sha256": "0".repeat(64),
+    }]);
+    let assignment = storage.acquire(&execution).unwrap();
+    let mut spool = Spool::create(&assignment.spool).unwrap();
+    let chunk = |offset| json!({"type":"bundle_chunk","index":0,"offset":offset,"data":"YWJj"});
+    let chunks = (0..sent / 3).map(|index| chunk(index * 3));
+    for value in std::iter::once(request).chain(chunks) {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &value).await.unwrap();
+        let frame = Raw {
+            bytes,
+            value,
+            chunk: None,
+        };
+        spool.append(&frame).await.unwrap();
+    }
+    let prelude = Replay {
+        spool,
+        reader: Reader::default(),
+        have_replies: 0,
+        withdraw_replies: 0,
+        hello_len: 0,
+    };
+    (c, id, prelude)
+}
+
+fn first_record(runtime: &Runtime) -> Value {
+    let stream = runtime.job_stream(JOB).unwrap();
+    stream
+        .with_store(|store| Ok(store.cursor_value(0, 0)?.unwrap().2))
+        .unwrap()
+}
+
+/// Reads what the host passes on, up to the last of `chunks` upload parts.
+async fn upload_arrives(guest: &mut tokio::net::UnixStream, chunks: u64) {
+    assert_eq!(next_type(guest, "run").await["job_id"], JOB);
+    for _ in 0..chunks {
+        next_type(guest, "bundle_chunk").await;
     }
 }
 
 #[tokio::test]
-async fn a_start_reported_too_late_is_not_passed_on() {
-    let (runtime, fake, _) = fixture();
-    delivered_job(&runtime, LONG_RUN_S);
-    let late = LONG_GIVE_UP_MS - 60_000 - 360_000 + 1;
-    let event: motor_protocol::TenantEvent = serde_json::from_value(json!({
-        "event_seq": 1, "event": "admitted", "jti": JOB
-    }))
-    .unwrap();
-    {
-        let mut host = runtime.host.lock().unwrap();
-        host.event(JOB, &event, late - 1000).unwrap();
-        let mut started = event.clone();
-        started.event_seq = 2;
-        started.event = motor_protocol::TenantEventKind::Started;
-        host.event(JOB, &started, late).unwrap();
-        assert_eq!(host.snapshot.leases[JOB].started_at_ms, None);
+async fn an_upload_that_trickles_past_the_last_useful_start_ends_as_never_started() {
+    // A tenth of an hour must be left, a minute of ten minutes, and never more
+    // than the whole limit.
+    for (max_s, shortest_s) in [(LONG_RUN_S, 360), (300, 60), (30, 30)] {
+        let (runtime, fake, storage) = fixture();
+        let (c, id, prelude) = spooled_upload(&runtime, &storage, max_s, 3).await;
+        let issued = BILLING_ISSUED_S * 1000;
+        let last_start = issued + (300 + max_s + 600 - 60 - shortest_s) * 1000;
+        runtime.note_upload_moved(JOB, issued);
+        let clock = AtomicU64::new(issued + 2 * 60_000);
+        let (relay, guest) = UnixStream::pair().unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+        let collector = stream::collect_for_test(&runtime, &c, relay, Some((id, prelude)), || {
+            clock.load(Ordering::Acquire)
+        });
+        let watch = async {
+            upload_arrives(&mut guest, 1).await;
+            clock.store(last_start, Ordering::Release);
+            // Longer than the pause between two checks.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(terminal_of(&runtime), None, "{max_s}");
+            clock.store(last_start + 1, Ordering::Release);
+            while !fake.stopped.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(guest);
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(collector, watch)
+        })
+        .await
+        .unwrap();
+        assert_never_started(
+            &runtime,
+            "the upload took 2 minutes; too little time was left to run it on this server, so it never started; on a slow connection a smaller upload helps",
+        );
+        let stored = first_record(&runtime);
+        assert_eq!(stored["outcome"]["reason"], "transfer_interrupted");
     }
-    let c = runtime.host.lock().unwrap().snapshot.leases[JOB]
-        .claims
-        .clone();
+}
+
+/// The runner lets a command go without waiting for the host. Once it has the
+/// whole upload, only its own word tells whether the command started.
+#[tokio::test]
+async fn a_start_reported_late_counts_and_the_job_ends_with_its_billing_window() {
+    let (runtime, fake, storage) = fixture();
+    let (c, id, prelude) = spooled_upload(&runtime, &storage, LONG_RUN_S, 6).await;
+    let last_finish = LONG_GIVE_UP_MS - 60_000;
+    let started = last_finish - 2 * 60_000;
+    assert!(
+        started > last_finish - 360_000,
+        "after the last useful start"
+    );
+    let clock = AtomicU64::new(BILLING_ISSUED_S * 1000 + 60_000);
     let (relay, guest) = UnixStream::pair().unwrap();
     guest.set_nonblocking(true).unwrap();
     let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
-    write_frame(&mut guest, &json!({"type":"started","seq":0,"job_id":JOB}))
-        .await
-        .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        stream::collect_for_test(&runtime, &c, relay, None, || late),
-    )
+    let collector = stream::collect_for_test(&runtime, &c, relay, Some((id, prelude)), || {
+        clock.load(Ordering::Acquire)
+    });
+    let watch = async {
+        upload_arrives(&mut guest, 2).await;
+        clock.store(started, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        runtime.tick_jobs(started).unwrap();
+        assert!(!fake.stopped.load(Ordering::Acquire));
+        assert_eq!(terminal_of(&runtime), None);
+        for (seq, kind) in [
+            (1, motor_protocol::TenantEventKind::Admitted),
+            (2, motor_protocol::TenantEventKind::Started),
+        ] {
+            let mut event: motor_protocol::TenantEvent =
+                serde_json::from_value(json!({"event_seq":seq,"event":"admitted","jti":JOB}))
+                    .unwrap();
+            event.event = kind;
+            let mut host = runtime.host.lock().unwrap();
+            host.event(JOB, &event, started).unwrap();
+        }
+        let report = json!({"type":"started","seq":0,"job_id":JOB});
+        write_frame(&mut guest, &report).await.unwrap();
+        // The report was read once the host reads the end of the connection.
+        drop(guest);
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(collector, watch)
+    })
     .await
-    .unwrap()
     .unwrap();
+    assert_eq!(first_record(&runtime)["type"], "started");
+    let lease_start = || runtime.host.lock().unwrap().snapshot.leases[JOB].started_at_ms;
+    assert_eq!(lease_start(), Some(started));
+    runtime.tick_jobs(last_finish - 1).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    runtime.tick_jobs(last_finish).unwrap();
     assert!(fake.stopped.load(Ordering::Acquire));
-    assert_never_started(
-        &runtime,
-        "the job waited 68 minutes; too little time was left to run it on this server, so it never started",
+    let terminal = terminal_of(&runtime).unwrap();
+    assert_eq!(terminal["outcome"]["type"], "outcome_unknown");
+    assert_eq!(terminal["ran"], "remote");
+    assert_eq!(
+        terminal["refusal_detail"],
+        "server stopped the job: its time limit was shortened to 2 minutes, because it waited or uploaded for 72 minutes before it started"
     );
-    let stream = runtime.job_stream(JOB).unwrap();
-    let first = stream
-        .with_store(|store| Ok(store.cursor_value(0, 0)?.unwrap().2))
-        .unwrap();
-    assert_eq!(first["type"], "terminal", "no start before the refusal");
+}
+
+#[test]
+fn a_job_whose_start_is_unknown_is_stopped_with_its_window_and_not_called_unstarted() {
+    let (runtime, fake, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    let last_finish = LONG_GIVE_UP_MS - 60_000;
+    runtime.tick_jobs(last_finish).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    runtime.tick_jobs(last_finish + 1).unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+    let terminal = terminal_of(&runtime).unwrap();
+    assert_eq!(terminal["outcome"]["type"], "outcome_unknown");
+    assert_eq!(terminal["ran"], "remote");
+    let host = runtime.host.lock().unwrap();
+    let usage = host.snapshot.billing[JOB].usage.as_ref().unwrap();
+    assert_eq!(usage.started_at_ms, usage.ended_at_ms, "nothing is billed");
 }
 
 #[tokio::test]
@@ -576,33 +697,6 @@ async fn a_job_that_used_its_whole_time_limit_may_still_end_its_vm() {
     assert!(!fake.stopped.load(Ordering::Acquire));
     runtime.tick_jobs(over + GUEST_END_MS).unwrap();
     assert!(fake.stopped.load(Ordering::Acquire));
-}
-
-#[test]
-fn a_job_adopted_after_a_restart_is_never_called_unstarted() {
-    let (runtime, fake, _) = fixture();
-    delivered_job(&runtime, LONG_RUN_S);
-    runtime.job_launches.lock().unwrap().clear();
-    let last_finish = LONG_GIVE_UP_MS - 60_000;
-    runtime.host.lock().unwrap().restart_ms = last_finish - 3 * 60_000;
-    // It started before the restart; the host only hears of it now.
-    assert!(!runtime.refuse_late_start(JOB, last_finish - 1000).unwrap());
-    assert!(!runtime
-        .host
-        .lock()
-        .unwrap()
-        .job_starts_too_late(JOB, last_finish - 1000));
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .job_started(JOB, last_finish - 3 * 60_000)
-        .unwrap();
-    runtime.tick_jobs(last_finish).unwrap();
-    assert!(fake.stopped.load(Ordering::Acquire));
-    let terminal = terminal_of(&runtime).unwrap();
-    assert_eq!(terminal["outcome"]["type"], "outcome_unknown");
-    assert_eq!(terminal["ran"], "remote");
 }
 
 #[test]
