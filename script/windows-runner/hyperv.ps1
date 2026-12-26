@@ -28,6 +28,7 @@ Import-Module Hyper-V
 $prefix = 'motor-ally-'
 $owner = "MotorRunner:$Root"
 $parentRecord = "$Root\state\parent-verified.json"
+$ownershipRefusal = 'VM ownership mismatch; preserving it'
 function Convert-RunnerPeerTargets([string]$Json) {
     if (-not $Json.TrimStart().StartsWith('[') -or -not $Json.TrimEnd().EndsWith(']')) { throw 'Peer targets must be a JSON array of UUID strings' }
     $decoded = ConvertFrom-Json -InputObject $Json
@@ -42,26 +43,62 @@ function Convert-RunnerPeerTargets([string]$Json) {
     return '[' + ($quoted -join ',') + ']'
 }
 function Job-Path([string]$Id) { return Join-Path "$Root\vm\jobs" $Id }
-function Owned-VM([string]$Id) {
-    $vm = Get-VM -Name "$prefix$Id" -ErrorAction SilentlyContinue
+# -MustAnswer turns a failed question into an error. Without it a service that
+# doesn't answer looks like a VM that isn't there.
+function Owned-VM([string]$Id, [switch]$MustAnswer) {
+    $whenFailing = 'SilentlyContinue'
+    if ($MustAnswer) { $whenFailing = 'Stop' }
+    $vm = Get-VM -Name "$prefix$Id" -ErrorAction $whenFailing
     if ($vm -and $vm.Notes -cne "$owner`:$Id") {
         # New-VM and Set-VM are separate calls. An off VM may survive a crash
         # between them; its prewritten journal and exact disk path bind it here.
         $directory = Job-Path $Id
         $disks = @(Get-VMHardDiskDrive -VM $vm)
-        if ($vm.Notes -or -not (Test-Path -LiteralPath "$directory\job.json") -or $disks.Count -ne 1 -or $disks[0].Path -cne "$directory\os.vhdx") { throw 'VM ownership mismatch; preserving it' }
+        if ($vm.Notes -or -not (Test-Path -LiteralPath "$directory\job.json") -or $disks.Count -ne 1 -or $disks[0].Path -cne "$directory\os.vhdx") { throw $ownershipRefusal }
     }
     return $vm
 }
 function Evidence([string]$Id, [string]$Event, $Detail) {
     @{utc=[DateTime]::UtcNow.ToString('o'); job=$Id; event=$Event; detail=$Detail} | ConvertTo-Json -Compress -Depth 8 | Add-Content -LiteralPath "$Root\evidence\$Id.jsonl" -Encoding UTF8
 }
+$enhancedSessionRefusal = 'Enhanced Session Mode is turned on in the Hyper-V settings of this host; jobs need it off (Set-VMHost -EnableEnhancedSessionMode $false)'
+# Returns why the VM may not run a job, or nothing. A question that Hyper-V
+# doesn't answer is an error, not a reason.
+function Get-IsolationRefusal($VM) {
+    if (@(Get-VMNetworkAdapter -VM $VM -ErrorAction Stop).Count -ne 0) { return 'VM has a network adapter' }
+    if (@(Get-VMComPort -VMName $VM.Name -ErrorAction Stop | Where-Object Path).Count -ne 0) { return 'VM has a COM mapping' }
+    if (@(Get-VMIntegrationService -VM $VM -ErrorAction Stop | Where-Object Enabled).Count -ne 0) { return 'VM has an enabled integration service' }
+    if ((Get-VMHost -ErrorAction Stop).EnableEnhancedSessionMode) { return $enhancedSessionRefusal }
+    if ($VM.Generation -ne 2) { return 'Job VM is not Generation 2' }
+}
 function Assert-Isolated($VM) {
-    if (@(Get-VMNetworkAdapter -VM $VM).Count -ne 0) { throw 'VM has a network adapter' }
-    if (@(Get-VMComPort -VMName $VM.Name | Where-Object Path).Count -ne 0) { throw 'VM has a COM mapping' }
-    if (@(Get-VMIntegrationService -VM $VM | Where-Object Enabled).Count -ne 0) { throw 'VM has an enabled integration service' }
-    if ((Get-VMHost).EnableEnhancedSessionMode) { throw 'Enhanced Session mode must remain disabled' }
-    if ($VM.Generation -ne 2) { throw 'Job VM is not Generation 2' }
+    $refusal = Get-IsolationRefusal $VM
+    if ($refusal) { throw $refusal }
+}
+# Returns the running job's VM once Hyper-V confirms that it is isolated. A
+# service restart leaves questions unanswered for a moment while the VM runs on,
+# so only failures without a break for $UnansweredSeconds end the job. An answer
+# that the VM isn't isolated ends it at once.
+function Get-IsolatedJobVM([string]$Id, [double]$UnansweredSeconds = 5, [int]$PauseMilliseconds = 250) {
+    $unanswered = $null
+    while ($true) {
+        $refusal = $null
+        try {
+            $vm = Owned-VM $Id -MustAnswer
+            if (-not $vm) { throw 'Hyper-V does not list the job VM' }
+            $refusal = Get-IsolationRefusal $vm
+        } catch {
+            $question = $_
+            if ([string]$question.Exception.Message -ceq $ownershipRefusal) { throw }
+            if (-not $unanswered) { $unanswered = [Diagnostics.Stopwatch]::StartNew() }
+            if ($unanswered.Elapsed.TotalSeconds -ge $UnansweredSeconds) { throw "Hyper-V did not say for $UnansweredSeconds seconds whether the job VM is isolated: $($question.Exception.Message)" }
+            Start-Sleep -Milliseconds $PauseMilliseconds
+            continue
+        }
+        if ($refusal) { throw $refusal }
+        if ($unanswered) { Evidence $Id 'host-isolation-unanswered' @{elapsed_ms=[long]$unanswered.ElapsedMilliseconds} }
+        return $vm
+    }
 }
 function Assert-JobDiskBinding([string]$Id) {
     $destination = "$Root\evidence\$Id-guest"
@@ -180,7 +217,7 @@ if ($Operation -in @('Prepare','Id','Run','Remove','Harvest','QualifyInspect')) 
 switch ($Operation) {
     'Validate' {
         if ((Get-Service vmms).Status -ne 'Running') { throw 'Hyper-V service unavailable' }
-        if ((Get-VMHost).EnableEnhancedSessionMode) { throw 'Enhanced Session mode enabled' }
+        if ((Get-VMHost).EnableEnhancedSessionMode) { throw $enhancedSessionRefusal }
         $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\92c268b0-cddd-40a4-a664-f32e50ad35ea'
         $servicesRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices'
         $registrations = @(Get-ChildItem -LiteralPath $servicesRoot | ForEach-Object { @{service=$_.PSChildName; properties=(Get-ItemProperty -LiteralPath $_.PSPath | Select-Object ElementName)} })
@@ -321,13 +358,12 @@ switch ($Operation) {
                 throw $startFailure
             }
             do {
-                $vm = Owned-VM $Job
-                Assert-Isolated $vm
+                $vm = Get-IsolatedJobVM $Job
                 if ((Get-Item "$directory\os.vhdx").Length -gt $metadata.quota) { throw 'Overlay growth quota exceeded' }
                 Evidence $Job 'host-isolation-sample' @{vm_id=$vm.Id.Guid; state=[string]$vm.State; adapters=0; integration_services=0; enhanced_session=$false}
                 Start-Sleep -Milliseconds 250
             } while ($vm.State -ne 'Off')
-            Assert-Isolated $vm
+            $null = Get-IsolatedJobVM $Job
             $identity = Get-RunnerParentIdentity $parentGuard
             foreach ($key in $identity.Keys) {
                 if ($identity[$key] -cne $parentIdentity[$key]) { throw 'parent changed since verification; restart the service to re-verify' }

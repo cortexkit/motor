@@ -131,6 +131,19 @@ class PeerQualificationTests(unittest.TestCase):
         self.assertIn("throw $failure", failure)
         self.assertIn("exited normally: VM off, parent unchanged", run)
 
+    def test_run_monitor_tells_an_unanswered_question_from_a_refusal(self):
+        script = (HERE / "hyperv.ps1").read_text()
+        run = script.split("'Run' {", 1)[1].split("'Harvest' {", 1)[0]
+        monitor = run.split("throw $startFailure", 1)[1]
+        self.assertEqual(monitor.count("Get-IsolatedJobVM $Job"), 2)
+        self.assertNotIn("Assert-Isolated", monitor)
+        self.assertNotIn("Owned-VM", monitor)
+        questions = script.split("function Get-IsolationRefusal(", 1)[1].split("function Assert-Isolated(", 1)[0]
+        asked = [line for line in questions.splitlines() if "(Get-VM" in line]
+        self.assertEqual(len(asked), 4)
+        for line in asked:
+            self.assertIn("-ErrorAction Stop", line)
+
     def test_start_failure_evidence_uses_only_this_attempt_and_vm(self):
         run = (HERE / "hyperv.ps1").read_text().split("'Run' {", 1)[1].split("'Harvest' {", 1)[0]
         start, monitor = run.split("throw $startFailure", 1)

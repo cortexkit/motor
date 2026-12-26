@@ -117,3 +117,39 @@ fn skips_linked_evidence_and_folders_containing_links() {
         b"guest log"
     );
 }
+
+#[test]
+fn monitor_failure_names_the_reason_the_vm_was_stopped() {
+    let root = ScratchDir::new("monitor-failure");
+    let id = Uuid::now_v7();
+    let path = root.join("evidence").join(format!("{id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = |event: &str, detail: serde_json::Value| {
+        format!(
+            "{}\n",
+            serde_json::json!({"utc": "now", "job": id, "event": event, "detail": detail})
+        )
+    };
+    let samples = record(
+        "host-isolation-sample",
+        serde_json::json!({"state": "Running"}),
+    )
+    .repeat(400);
+    assert!(samples.len() > 16 * 1024);
+    fs::write(&path, &samples).unwrap();
+    assert!(monitor_failure(&root, id).is_none());
+    fs::write(
+        &path,
+        samples
+            + &record(
+                "host-isolation-failed",
+                "Enhanced Session Mode is turned on".into(),
+            ),
+    )
+    .unwrap();
+    assert!(monitor_failure(&root, id)
+        .unwrap()
+        .to_string()
+        .contains("Enhanced Session Mode is turned on"));
+    assert!(monitor_failure(&root, Uuid::now_v7()).is_none());
+}

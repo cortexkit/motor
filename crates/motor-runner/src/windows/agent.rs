@@ -740,10 +740,17 @@ impl Transport {
     }
 }
 fn unit_exit(status: std::process::ExitStatus) -> io::Error {
-    invalid(format!(
-        "Windows VM unit exited before agent reply: {status}"
-    ))
+    io::Error::new(io::ErrorKind::InvalidData, UnitExit(status))
 }
+
+#[derive(Debug)]
+struct UnitExit(std::process::ExitStatus);
+impl std::fmt::Display for UnitExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Windows VM unit exited before agent reply: {}", self.0)
+    }
+}
+impl std::error::Error for UnitExit {}
 
 #[derive(Debug)]
 struct CacheGrantMissing;
@@ -1141,6 +1148,16 @@ fn materialize_attempt(
             }
             Ok(ExecutionOutcome::WindowsExit { code })
         })();
+        let result = result.map_err(|error: io::Error| {
+            // The monitor's exit status says nothing; its evidence has the reason.
+            let layout_root = &thread_config.windows.as_ref().unwrap().layout_root;
+            error
+                .get_ref()
+                .is_some_and(|e| e.is::<UnitExit>())
+                .then(|| super::evidence::monitor_failure(layout_root, id))
+                .flatten()
+                .unwrap_or(error)
+        });
         let finalized = if result.is_ok() {
             resources.finalize_known()
         } else {

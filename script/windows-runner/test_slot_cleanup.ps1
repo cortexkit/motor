@@ -14,6 +14,7 @@ foreach ($name in $names) {
 $Root = Join-Path $PSScriptRoot ('..\..\target\scratch\slot-cleanup-' + [Guid]::NewGuid())
 $Root = [IO.Path]::GetFullPath($Root)
 $prefix = 'motor-ally-'; $owner = "MotorRunner:$Root"
+$ownershipRefusal = 'VM ownership mismatch; preserving it'
 $id = [Guid]::NewGuid().ToString()
 $directory = Job-Path $id
 $script:vm = $null; $script:disks = @(); $script:dvds = @(); $script:harvests = 0; $script:removals = 0

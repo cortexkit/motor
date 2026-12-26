@@ -54,6 +54,40 @@ pub(super) fn start_failure(layout_root: &Path, id: Uuid, memory_mib: u64) -> Op
     None
 }
 
+/// Why the host's monitor ended a job VM that had started, from the last
+/// records of its evidence file.
+pub(super) fn monitor_failure(layout_root: &Path, id: Uuid) -> Option<io::Error> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[derive(serde::Deserialize)]
+    struct Record {
+        job: Uuid,
+        event: String,
+        detail: serde_json::Value,
+    }
+
+    const TAIL: u64 = 16 * 1024;
+    let evidence = layout_root.join("evidence");
+    let path = evidence.join(format!("{id}.jsonl"));
+    for path in [layout_root, &evidence, &path] {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        refuse_link(path, &metadata).ok()?;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    tail.split(|byte| *byte == b'\n').rev().find_map(|line| {
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        let record = serde_json::from_slice::<Record>(line).ok()?;
+        let detail = record.detail.as_str()?.trim();
+        (record.job == id && record.event == "host-isolation-failed" && !detail.is_empty())
+            .then(|| io::Error::other(format!("the host stopped the Windows job VM: {detail}")))
+    })
+}
+
 #[derive(Default)]
 pub(super) struct GuestEvidence {
     // Partial deletion can update a directory's mtime. Retry it anyway: a job

@@ -93,6 +93,7 @@ OPERATOR_TESTS = {
     "script/windows-runner/test_scripts.ps1": "Windows PowerShell suite uses temporary VHD fixtures",
     "script/windows-runner/test_hosted.ps1": "invoked by the Windows PowerShell suite for lifecycle/config fixtures",
     "script/windows-runner/test_hold.ps1": "requires elevation and Windows account identities",
+    "script/windows-runner/test_isolation_monitor.ps1": "invoked by the Windows PowerShell suite for job monitor fixtures",
     "script/windows-runner/test_slot_cleanup.ps1": "Windows PowerShell fixture uses local Windows job disk paths",
     "script/windows-vm/test_provisioning.ps1": "PowerShell baseline provisioning fixtures run separately from Python",
     "script/windows-vm/test_pipestatus.ps1": "runs the actual Git Bash installed on Windows",

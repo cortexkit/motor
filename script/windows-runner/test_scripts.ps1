@@ -107,6 +107,7 @@ Write-Host 'PASS installed-processors-default-add-replace-remove-and-release-sup
 $count++
 if ($MemoryOnly) { Write-Host "PASS $count PowerShell parser/VM size checks"; return }
 & "$PSScriptRoot\test_hosted.ps1"
+& "$PSScriptRoot\test_isolation_monitor.ps1"
 $count += 3
 
 function New-PeerHelloFixture([string]$Nonce, [int]$Version = 10) {

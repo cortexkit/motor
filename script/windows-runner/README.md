@@ -86,7 +86,10 @@ the host.
    That service-stopped maintenance window is accepted, not prevented by metadata.
 - No job NIC, COM mapping, optional integration service or Enhanced Session.
   Host isolation is checked before boot, every 250 ms while running, and at
-  shutdown. The creation-time VM configuration checks and later samples are
+  shutdown. A failed check ends the job at once. If Hyper-V doesn't answer, for
+  example while its management service restarts, the job ends only after 5
+  seconds without an answer. If Enhanced Session Mode was turned on, the refusal
+  says so. The creation-time VM configuration checks and later samples are
   evidence, not a claim that a privileged operator cannot attach a device between samples. Additional
   host hvsock registrations fail preflight for review; none are silently removed.
 - Shipping capacity is **one job that books 4 vCPUs**, in a VM with 4 processors
