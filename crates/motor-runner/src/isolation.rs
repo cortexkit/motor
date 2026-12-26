@@ -1175,9 +1175,10 @@ fn javascript_cache_key(
         hash.update(bytes);
     }
     let mut hash = sha2::Sha256::new();
-    // v3 install entries can contain stale local tarball bytes fetched from a
-    // shared manager cache. The new key domain prevents restoring those entries.
-    field(&mut hash, b"motor-javascript-install-v4");
+    // Entries up to v4 were installed from a package store that all commits of a
+    // repository shared, so one commit could leave changed packages for another.
+    // The new key domain prevents restoring those entries.
+    field(&mut hash, b"motor-javascript-install-v5");
     field(&mut hash, repository.as_bytes());
     field(&mut hash, javascript_manager(install.lockfile).as_bytes());
     field(&mut hash, manager_version);
@@ -1185,8 +1186,7 @@ fn javascript_cache_key(
     field(&mut hash, std::env::consts::OS.as_bytes());
     field(&mut hash, std::env::consts::ARCH.as_bytes());
     field(&mut hash, install.lockfile.as_bytes());
-    let (inputs, _) = javascript_cache_inputs(workspace, tracked, install)?;
-    for path in inputs {
+    for path in javascript_cache_inputs(workspace, tracked, install)? {
         let object = &tracked.objects[&path];
         field(&mut hash, path.as_os_str().as_bytes());
         field(&mut hash, object.mode.as_bytes());
@@ -1370,8 +1370,7 @@ fn javascript_cache_inputs(
     workspace: &Path,
     tracked: &JavascriptTree,
     install: &JavascriptInstall,
-) -> io::Result<(std::collections::BTreeSet<PathBuf>, bool)> {
-    let mut has_local = false;
+) -> io::Result<BTreeSet<PathBuf>> {
     let mut inputs = javascript_inputs::steering_files(workspace, tracked, install);
     let mut pending = javascript_participants(workspace, tracked, install)?;
     inputs.extend(pending.iter().cloned());
@@ -1410,7 +1409,6 @@ fn javascript_cache_inputs(
             }
         }
         for spec in specs {
-            has_local = true;
             for dependency in javascript_local_dependency(workspace, tracked, &path, spec)? {
                 if tracked.objects[&dependency].kind == "tree" {
                     let manifest = dependency.join("package.json");
@@ -1425,7 +1423,7 @@ fn javascript_cache_inputs(
             }
         }
     }
-    Ok((inputs, has_local))
+    Ok(inputs)
 }
 
 fn javascript_cache_variable(name: &str) -> bool {
@@ -1446,19 +1444,19 @@ fn javascript_cache_variable(name: &str) -> bool {
     )
 }
 
-fn javascript_manager_cache_key(
-    repository: &str,
-    manager: &str,
-    local_key: Option<&str>,
-) -> String {
+/// The name of the package store for the install with the key `install`. Bun and
+/// pnpm don't notice a changed file in their store, so a commit that got a
+/// program to run in its install could change what later ones install. A store
+/// is therefore used again only for exactly the same inputs.
+fn javascript_manager_cache_key(repository: &str, manager: &str, install: &str) -> String {
     workspace::name(
         &serde_json::to_string(&(
-            // v1 folders belong to the runner's account, which can't hand them
-            // over safely. The disk clean-up removes them.
-            "motor-javascript-manager-v2",
+            // Older stores belong to the runner's account or were shared by all
+            // commits. The disk clean-up removes them.
+            "motor-javascript-manager-v3",
             repository,
             manager,
-            local_key,
+            install,
         ))
         .expect("cache identity serialization"),
     )
@@ -1590,11 +1588,7 @@ fn cache_javascript_install_via(
         return Ok(());
     }
     let manager = javascript_manager(install.lockfile);
-    let (_, has_local) = javascript_cache_inputs(workspace, tracked, install)?;
-    // Bun keys local tarballs by path, not bytes. A content-scoped manager cache
-    // prevents a changed local input from meeting an older path-keyed entry.
-    let manager_key =
-        javascript_manager_cache_key(repository, manager, has_local.then_some(key.as_str()));
+    let manager_key = javascript_manager_cache_key(repository, manager, &key);
     let manager_lock = platform::javascript_cache_lock(state, &manager_key)?;
     manager_lock.lock_for_setup()?;
     let manager_cache = state.join("js-manager-caches").join(&manager_key);
@@ -1615,7 +1609,7 @@ fn cache_javascript_install_via(
     // (bun's isolated linker, pnpm, npm version conflicts), but a cache entry
     // stores only <dir>/node_modules. Caching such an install would give later
     // jobs members without their dependencies, so it is not cached and runs
-    // fresh in every job.
+    // fresh in every job. Its package store stays for them.
     if root_has_tracked_modules
         || javascript_install_wrote_member_modules(workspace, tracked, install)
     {
@@ -1635,6 +1629,10 @@ fn cache_javascript_install_via(
     record_javascript_cache_owner(&temporary.0, repository)?;
     platform::clone_target(&modules, &temporary.0.join("node_modules"))?;
     fs::rename(&temporary.0, &entry)?;
+    // From now on the entry answers for these inputs, so nothing needs the store.
+    if let Err(error) = javascript_install::remove_store(&manager_cache) {
+        tracing::warn!(path = %manager_cache.display(), %error, "cannot remove a package store that isn't needed any more");
+    }
     Ok(())
 }
 

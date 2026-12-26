@@ -12,14 +12,15 @@
 //!   job;
 //! - with the checkout read-only. It can write only to the `node_modules`
 //!   folders of the project and its workspace members, which the runner makes and
-//!   hands over beforehand, and to the package cache of this repository;
+//!   hands over beforehand, and to a package store that only installs with the
+//!   same inputs use;
 //! - without the runner's state, other caches, `/run` and home folders in view.
 //!
 //! What the manager leaves behind is as untrusted as what a job leaves behind,
 //! and the runner that goes on to use it is root. The runner therefore opens
 //! everything relative to a folder it already holds, never follows a link, and
 //! takes the files back only when each has a single name and is a plain file,
-//! a folder or a link. It never opens anything inside the package cache.
+//! a folder or a link. It never opens anything inside the package store.
 //!
 //! The names of the handed-over folders can't change meanwhile: they are in
 //! folders that only the runner may write to, and no job runs in a checkout that
@@ -43,7 +44,7 @@ const SETUP_USER: &str = "motor-setup";
 
 const MODULES: &CStr = c"node_modules";
 
-/// The part of a repository's package cache that its manager may write to. The
+/// The part of a package cache that its manager may write to. The
 /// folder above it stays the runner's: the runner reads and renames things
 /// there, so nothing a manager made may lie there.
 const STORE: &str = "store";
@@ -736,6 +737,14 @@ fn let_others_read(root: &File, tracked: &JavascriptTree) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes a package cache with its store and the runner's notes.
+pub(crate) fn remove_store(cache: &Path) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (cache.parent(), cache.file_name()) else {
+        return Err(io::Error::other("a package store needs a parent folder"));
+    };
+    remove_tree(&owner::directory(parent)?, &c_name(name)?)
 }
 
 /// Removes the folder `name` of `parent` with everything in it, or a link or

@@ -2212,11 +2212,9 @@ fn javascript_distinct_repositories_never_share_install_caches() {
         "different repositories must both install"
     );
     assert_eq!(
-        fs::read_dir(f.state.join("js-manager-caches"))
-            .unwrap()
-            .count(),
+        fs::read_dir(f.state.join("js-installs")).unwrap().count(),
         2,
-        "different repositories must use different manager caches"
+        "different repositories must use different cache entries"
     );
 }
 
@@ -2372,54 +2370,65 @@ fn javascript_bun_same_path_changed_tarball_installs_changed_bytes() {
     }
 }
 
+/// The names of the package stores.
+fn stores(f: &Fixture) -> BTreeSet<PathBuf> {
+    fs::read_dir(f.state.join("js-manager-caches"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+/// Bun and pnpm trust their store, so an install that changed it must not reach
+/// one with other inputs. The store of the same inputs helps installs whose
+/// result can't be cached, here because a member gets packages of its own.
 #[test]
-fn javascript_manager_cache_reuses_registry_inputs_but_scopes_local_content() {
-    for local in [false, true] {
-        let f = Fixture::new();
-        write_js_pair(&f.workspace, "", "package-lock.json");
-        if local {
-            write_local_package_fixture(&f.workspace);
-            fs::write(
-                f.workspace.join("package.json"),
-                r#"{"dependencies":{"fixture-dep":"file:vendor/fixture-dep"}}"#,
-            )
-            .unwrap();
-        }
-        let manager = FakeJavascriptManager::new(&f);
+fn javascript_package_store_serves_only_the_same_inputs_and_goes_once_cached() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "", "package-lock.json");
+    let manager = FakeJavascriptManager::new(&f);
+    let tree = tracked_tree(&f.workspace);
+    manager.prepare(&f, &tree).unwrap();
+    assert_eq!(
+        fs::read_dir(f.state.join("js-installs")).unwrap().count(),
+        1
+    );
+    assert!(stores(&f).is_empty(), "the cache entry answers from now on");
+
+    fs::create_dir(f.workspace.join("member")).unwrap();
+    fs::write(f.workspace.join("member/package.json"), "{}").unwrap();
+    fs::write(&manager.members, "member").unwrap();
+    let mut seen = BTreeSet::new();
+    for lockfile in ["one", "two"] {
+        fs::write(f.workspace.join("package-lock.json"), lockfile).unwrap();
+        let _ = fs::remove_dir_all(f.workspace.join("node_modules"));
+        let _ = fs::remove_dir_all(f.workspace.join("member/node_modules"));
         let tree = tracked_tree(&f.workspace);
         manager.prepare(&f, &tree).unwrap();
-        if local {
-            fs::write(
-                f.workspace.join("vendor/fixture-dep/index.js"),
-                "changed producer bytes",
-            )
-            .unwrap();
-        } else {
-            fs::write(
-                f.workspace.join("package-lock.json"),
-                "changed registry lockfile",
-            )
-            .unwrap();
-        }
-        let changed = tracked_tree(&f.workspace);
-        manager.prepare(&f, &changed).unwrap();
-        assert_eq!(manager.count(), 2);
+        let after = stores(&f);
         assert_eq!(
-            fs::read_dir(f.state.join("js-manager-caches"))
-                .unwrap()
-                .count(),
-            if local { 2 } else { 1 }
+            after.len(),
+            seen.len() + 1,
+            "another lockfile, another store"
         );
+        manager.prepare(&f, &tree).unwrap();
+        assert_eq!(stores(&f), after, "the same inputs use the same store");
+        seen = after;
     }
+    assert_eq!(manager.count(), 5);
 }
 
 #[test]
 fn javascript_cache_entries_name_the_repository_that_owns_them() {
     let f = Fixture::new();
     write_js_pair(&f.workspace, "", "package-lock.json");
-    let tree = tracked_tree(&f.workspace);
     let manager = FakeJavascriptManager::new(&f);
-    manager.prepare(&f, &tree).unwrap();
+    manager.prepare(&f, &tracked_tree(&f.workspace)).unwrap();
+    // An install that can't be cached, so its package store stays.
+    fs::create_dir(f.workspace.join("member")).unwrap();
+    fs::write(f.workspace.join("member/package.json"), "{}").unwrap();
+    fs::write(&manager.members, "member").unwrap();
+    fs::remove_dir_all(f.workspace.join("node_modules")).unwrap();
+    manager.prepare(&f, &tracked_tree(&f.workspace)).unwrap();
     let owner = workspace::name(&f.workspace.to_string_lossy());
     for root in ["js-installs", "js-manager-caches"] {
         let entries: Vec<_> = fs::read_dir(f.state.join(root))
@@ -2469,8 +2478,7 @@ fn javascript_snapshot_local_dependencies_resolve_inside_the_snapshot() {
         .to_string();
     assert!(error.contains("outside the repository"), "{error}");
     tracked.logical_root = Some(sibling.clone());
-    let (inputs, has_local) = javascript_cache_inputs(&f.workspace, &tracked, install).unwrap();
-    assert!(has_local);
+    let inputs = javascript_cache_inputs(&f.workspace, &tracked, install).unwrap();
     for path in [
         "vendor/fixture-dep",
         "vendor/fixture-dep/package.json",

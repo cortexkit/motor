@@ -249,8 +249,10 @@ of its own, as `motor-setup`:
 
 - It sees the checkout read-only, at the caller's path. It can write only to the
   `node_modules` folders of the project, of its workspace members and of an
-  enclosing workspace that lists the project, and to this repository's own
-  package cache.
+  enclosing workspace that lists the project, and to a package store.
+- The store is used again only for an install with the same inputs. It is removed
+  once the result itself can be reused. So an install can't change what another
+  commit gets, and a changed lockfile downloads its packages again.
 - It doesn't see the runner's state, other checkouts, other package caches, the
   Cargo home, `/run` or home folders. A lockfile that names a folder outside the
   checkout finds nothing there, so the install fails and the job runs with the
@@ -276,7 +278,9 @@ no executable file.
 A Linux runner that isn't root installs as its own account, without this unit.
 
 Tests: `crates/motor-runner/src/isolation/javascript_confined_tests.rs`,
-`crates/motor-runner/src/isolation/javascript_install_tests.rs`, and
+`crates/motor-runner/src/isolation/javascript_install_tests.rs`,
+`javascript_package_store_serves_only_the_same_inputs_and_goes_once_cached`
+(`crates/motor-runner/src/isolation/javascript_tests.rs`), and
 `confined_helper_gets_its_account_its_walls_and_only_named_variables`,
 `confined_units_of_concurrent_preparations_run_one_after_the_other`,
 `a_confined_unit_that_may_still_run_holds_back_the_next` and
