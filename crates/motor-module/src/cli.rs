@@ -1992,6 +1992,10 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
             "job_id={id} was cancelled{}",
             cancel_any::who_cancelled(terminal)
         )),
+        (_, Outcome::WindowsExit { code }) if u8::try_from(*code).is_err() => Some(format!(
+            "job_id={id} ended with the Windows exit code 0x{code:08X}, which this command can only show as exit status {}",
+            exit_code(terminal)
+        )),
         (_, Outcome::Exit { .. } | Outcome::WindowsExit { .. } | Outcome::Signal { .. }) => None,
         (_, Outcome::OutcomeUnknown) if terminal.execution_ended() => Some(format!(
             "outcome unknown for job_id={id}: the server lost its result. Nothing of the job \

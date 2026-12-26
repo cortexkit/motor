@@ -389,3 +389,22 @@ async fn a_second_interrupt_ends_an_attach_that_gets_no_answer() {
         .await;
     assert!(reached.is_none());
 }
+
+#[test]
+fn a_windows_exit_code_that_does_not_fit_is_named_in_hex() {
+    let ended = |code| {
+        let outcome = Outcome::WindowsExit { code };
+        let terminal = TerminalRecord::new(Uuid::nil(), outcome, 0, 0, 0);
+        let mut err = Vec::new();
+        let status = settle(&terminal, &mut err);
+        (status, String::from_utf8(err).unwrap())
+    };
+    let (status, err) = ended(0xC000_0005);
+    assert_eq!(status, 1);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("Windows exit code 0xC0000005"), "{err}");
+    assert!(ended(256).1.contains("0x00000100"));
+    for code in [0, 3, 255] {
+        assert_eq!(ended(code), (code as u8, String::new()));
+    }
+}

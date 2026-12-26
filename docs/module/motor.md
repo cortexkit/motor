@@ -204,7 +204,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **No `.git` folder.** The checkout is a plain copy of the files, so `git` commands inside the job fail. The `CK_REMOTE_SOURCE_COMMIT` environment variable names the commit. Run steps that need Git history on Linux or on your computer.
 - **Build cache.** Each checkout keeps its own build-cache disk on the runner, so `target/` survives between jobs from the same checkout.
 - **Memory.** The VM size is set when the runner is installed. A memory request (`--memory`) asks the broker for a host whose VM meets that size; it does not resize the VM.
-- **Exit codes.** A Windows command reports its full 32-bit exit code; a crash shows its Windows status code, such as `0xC0000005`.
+- **Exit codes.** A Windows command reports its full 32-bit exit code; a crash shows its Windows status code, such as `0xC0000005`. An exit status on your computer has room only for codes up to 255, so `ck motor run` ends with status 1 for a larger one and prints the full code.
 - **One VM at a time.** A Windows runner runs one job VM at a time.
 - **Restarts.** If the runner restarts while a job is running, that job ends with an unknown outcome.
 
