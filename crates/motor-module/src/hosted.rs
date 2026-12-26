@@ -1550,7 +1550,7 @@ impl Client {
     fn cancel_pending(&self) -> bool {
         self.cancellation
             .as_ref()
-            .is_some_and(|(id, storage, _)| storage.job(*id).is_some_and(|job| job.pending_cancel))
+            .is_some_and(|(id, storage, _)| storage.pending_cancel(*id))
     }
 
     async fn cancelled(&self) {

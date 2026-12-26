@@ -1133,6 +1133,17 @@ impl Storage {
             .get(&id)
             .map(|job| job.as_ref().clone())
     }
+    /// Whether a cancel for this job is recorded and not yet acknowledged. An
+    /// upload asks before every piece, so this reads the flag without copying the
+    /// job.
+    pub(crate) fn pending_cancel(&self, id: Uuid) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&id)
+            .is_some_and(|job| job.pending_cancel)
+    }
     pub(crate) fn jobs_starting_with(&self, prefix: &str) -> Vec<(Uuid, Job)> {
         self.state
             .lock()
@@ -2403,6 +2414,28 @@ mod retention_renewal_tests {
         let job = reopened.job(id).unwrap();
         assert_eq!(job.workspace_key.as_deref(), Some("changed"));
         assert_eq!(job.retain_until_ms, Some(until));
+    }
+
+    #[test]
+    fn the_cancel_flag_is_read_without_copying_the_job() {
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-pending-cancel");
+        let storage = Storage::open(&scratch).unwrap();
+        let id = Uuid::now_v7();
+        storage.create(id, 30, None, None, false).unwrap();
+        let change = |change: &dyn Fn(&mut Job)| {
+            storage
+                .update(|state| change(Arc::make_mut(state.jobs.get_mut(&id).unwrap())))
+                .unwrap();
+        };
+        change(&|job| job.return_requested = Some(vec!["path".repeat(1000); 64]));
+        for pending in [false, true, false] {
+            change(&|job| job.pending_cancel = pending);
+            assert_eq!(
+                crate::allocation_tests::peak(|| storage.pending_cancel(id)),
+                (pending, 0)
+            );
+        }
+        assert!(!storage.pending_cancel(Uuid::now_v7()));
     }
 
     #[test]

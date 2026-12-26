@@ -2037,7 +2037,7 @@ impl Motor {
     }
     /// Whether a cancel for this job is recorded and not yet acknowledged.
     pub(crate) fn pending(&self, id: Uuid) -> bool {
-        self.storage.job(id).is_some_and(|j| j.pending_cancel)
+        self.storage.pending_cancel(id)
     }
     async fn send_cancel(&self, id: Uuid) -> io::Result<()> {
         if self.hosted_state(id).is_none() {
