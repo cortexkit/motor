@@ -36,7 +36,8 @@ mod javascript_inputs;
 mod javascript_install;
 mod javascript_tools;
 pub(crate) use javascript_install::{
-    let_setup_read_tools, setup_account, Account as JavascriptAccount, JavascriptInstaller,
+    is_package_cache, let_setup_read_tools, remove_store, setup_account,
+    Account as JavascriptAccount, JavascriptInstaller, TRASHED_CACHE,
 };
 #[cfg(test)]
 pub(crate) use javascript_tools::ToolchainRole;
@@ -1591,7 +1592,7 @@ fn cache_javascript_install_via(
     let manager_key = javascript_manager_cache_key(repository, manager, &key);
     let manager_lock = platform::javascript_cache_lock(state, &manager_key)?;
     manager_lock.lock_for_setup()?;
-    let manager_cache = state.join("js-manager-caches").join(&manager_key);
+    let manager_cache = state.join(javascript_install::CACHES).join(&manager_key);
     fs::create_dir_all(&manager_cache)?;
     let store = installer.prepare_store(&manager_cache)?;
     record_javascript_cache_owner(&manager_cache, repository)?;

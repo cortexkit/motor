@@ -739,6 +739,25 @@ fn let_others_read(root: &File, tracked: &JavascriptTree) -> io::Result<()> {
     Ok(())
 }
 
+/// The folder of the runner's state that holds the package caches.
+pub(crate) const CACHES: &str = "js-manager-caches";
+
+/// The start of a package cache's name while it waits in the trash.
+pub(crate) const TRASHED_CACHE: &str = "package-store-";
+
+/// Whether `path` is a package cache of the runner with the state folder `state`,
+/// at its place or in the trash. A package manager filled its store and can have
+/// nested folders in it so deep that no path reaches them. So it must only be
+/// removed with [`remove_store`], and nothing may walk through it by paths.
+pub(crate) fn is_package_cache(state: &Path, path: &Path) -> bool {
+    let trashed = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(TRASHED_CACHE));
+    path.parent() == Some(state.join(CACHES).as_path())
+        || trashed && path.parent() == Some(state.join("trash").as_path())
+}
+
 /// Removes a package cache with its store and the runner's notes.
 pub(crate) fn remove_store(cache: &Path) -> io::Result<()> {
     let (Some(parent), Some(name)) = (cache.parent(), cache.file_name()) else {

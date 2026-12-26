@@ -3308,6 +3308,13 @@ impl Runner {
             return Ok(());
         }
         let name = Uuid::now_v7().to_string();
+        #[cfg(target_os = "linux")]
+        let name = if crate::isolation::is_package_cache(&self.core.trees.state, path) {
+            // It still needs its own way of removal, also after a restart.
+            format!("{}{name}", crate::isolation::TRASHED_CACHE)
+        } else {
+            name
+        };
         fs::create_dir_all(self.trash())?;
         let aside = self.trash().join(&name);
         let aside = match fs::rename(path, &aside) {
@@ -3342,6 +3349,8 @@ impl Runner {
         let hook = self.core.config.long_work.clone();
         #[cfg(target_os = "linux")]
         let restore_access = self.core.config.isolate_jobs;
+        #[cfg(target_os = "linux")]
+        let package_cache = crate::isolation::is_package_cache(&self.core.trees.state, &path);
         let deletion = crate::cleanup::BackgroundDelete::new(self.core.background_deletes.clone());
         std::thread::spawn(move || {
             let _deletion = deletion;
@@ -3350,6 +3359,13 @@ impl Runner {
                 hook("remove");
             }
             let _access = crate::tree_access::lock(paths::host(&path));
+            #[cfg(target_os = "linux")]
+            if package_cache {
+                if let Err(error) = crate::isolation::remove_store(&path) {
+                    tracing::error!(path = %path.display(), %error, "deleting a discarded package cache failed");
+                }
+                return;
+            }
             #[cfg(target_os = "linux")]
             if restore_access {
                 if let Err(error) = crate::isolation::reclaim_runtime(&path) {

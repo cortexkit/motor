@@ -2323,8 +2323,12 @@ impl Runner {
                 self.validate_destinations(crate::caller_path::host(&host), None, &[])
             });
             #[cfg(target_os = "linux")]
+            let package_cache =
+                crate::isolation::is_package_cache(&self.core.trees.state, &candidate.path);
+            #[cfg(target_os = "linux")]
             let access = authorization.and_then(|()| {
-                if self.boat_private_candidate(&candidate)
+                if package_cache
+                    || self.boat_private_candidate(&candidate)
                     || crate::caller_path::trash::mapped_root(
                         &self.core.config,
                         crate::caller_path::host(&candidate.path),
@@ -2348,6 +2352,12 @@ impl Runner {
             #[cfg(not(target_os = "linux"))]
             let access: io::Result<()> = authorization;
             let deleted = access.and_then(|()| {
+                #[cfg(target_os = "linux")]
+                if package_cache {
+                    // Its size stays unknown: measuring needs whole paths, which
+                    // a package manager can have made too long.
+                    return crate::isolation::remove_store(&candidate.path).map(|()| 0);
+                }
                 if candidate.path.parent() == Some(self.core.trees.state.join("git-deps").as_path())
                 {
                     self.report_retired_mirror(&candidate.path)?;

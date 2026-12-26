@@ -1399,6 +1399,46 @@ fn disk_guard_reclaims_interrupted_javascript_publications_after_lock_release() 
     }
 }
 
+/// A package cache whose store holds folders nested beyond the longest path.
+#[cfg(target_os = "linux")]
+fn cache_beyond_the_longest_path(state: &Path) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    let cache = state.join("js-manager-caches").join("e".repeat(64));
+    let store = cache.join("store");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("large"), "x").unwrap();
+    let mut folder = File::open(&store).unwrap();
+    for _ in 0..20 {
+        let next = format!("/proc/self/fd/{}/{}", folder.as_raw_fd(), "d".repeat(250));
+        fs::create_dir(&next).unwrap();
+        folder = File::open(&next).unwrap();
+    }
+    cache
+}
+
+/// Such a store would otherwise fill the disk for ever.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_package_store_beyond_the_longest_path_is_evicted_and_discarded() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.free_space_floor_bytes = 100;
+    let state = config.state_dir();
+    let probed = state.join("js-manager-caches").join("e".repeat(64));
+    config.free_space_probe = Arc::new(move |_| Ok(if probed.exists() { 50 } else { 300 }));
+    let runner = Runner::open(config).unwrap();
+    let cache = cache_beyond_the_longest_path(&state);
+    assert!(runner.ensure_disk_space().unwrap().is_none());
+    assert!(!cache.exists());
+
+    // The way of a retired repository's caches, through the trash.
+    let cache = cache_beyond_the_longest_path(&state);
+    runner.discard(&cache).unwrap();
+    assert!(!cache.exists());
+    runner.wait_for_background_deletes(std::time::Duration::from_secs(30));
+    assert_eq!(fs::read_dir(state.join("trash")).unwrap().count(), 0);
+}
+
 #[test]
 fn disk_soft_pressure_evicts_old_javascript_entries_but_keeps_recent_ones() {
     let f = Fixture::new();
