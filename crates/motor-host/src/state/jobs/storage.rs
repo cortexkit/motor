@@ -284,25 +284,43 @@ impl Host {
             super::images::reserved_bytes(&next.per_job).ok_or(RefusalCause::Storage)?;
         // Removing an idle disk can only increase active disks' exclusive
         // usage. A measurement before eviction can only over-reserve growth.
-        for (id, disk) in next.per_job.disks.iter_mut() {
-            let active = !disk.deleted
-                && (disk.attached_job.is_some()
-                    || !disk.queue.is_empty()
-                    || disk.recovery.is_some());
-            if !active {
-                continue;
-            }
+        // Idle records are left out before anything takes one mutably, because
+        // that copies the record, with its list of up to 4,096 Git commits,
+        // into the snapshot being checked.
+        let active: Vec<String> = next
+            .per_job
+            .disks
+            .open()
+            .filter(|(_, disk)| {
+                !disk.deleted
+                    && (disk.attached_job.is_some()
+                        || !disk.queue.is_empty()
+                        || disk.recovery.is_some())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in active {
+            let disk = &next.per_job.disks[&id];
             let cap = disk.storage.as_ref().map_or(default_cap, |s| s.cap_bytes);
             let exclusive = control
-                .workspace_usage(&disk.sub, id)
+                .workspace_usage(&disk.sub, &id)
                 .ok()
                 .flatten()
                 .unwrap_or(0)
                 .min(cap);
-            let storage = disk.storage.get_or_insert_with(|| Disk::new(cap, now_ms));
-            storage.growth_reservation_bytes = (cap - exclusive).min(growth_bound);
+            let growth = (cap - exclusive).min(growth_bound);
+            if disk
+                .storage
+                .as_ref()
+                .is_none_or(|s| s.growth_reservation_bytes != growth)
+            {
+                let disk = next.per_job.disks.get_mut(&id).unwrap();
+                disk.storage
+                    .get_or_insert_with(|| Disk::new(cap, now_ms))
+                    .growth_reservation_bytes = growth;
+            }
             disk_and_image_bytes = disk_and_image_bytes
-                .checked_add(storage.growth_reservation_bytes)
+                .checked_add(growth)
                 .ok_or(RefusalCause::Storage)?;
         }
         let mut attempted = std::collections::BTreeSet::new();

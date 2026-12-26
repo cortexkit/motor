@@ -421,6 +421,45 @@ fn storage_check_evicts_once_even_when_measuring_used_the_whole_budget() {
 }
 
 #[test]
+fn storage_check_leaves_the_records_of_idle_disks_alone() {
+    let mut h = memory_host(10_000);
+    let idle = [idle(&mut h, JOB, 1, AT), idle(&mut h, JOB2, 2, AT + 1)];
+    h.claim(other(JOB3, 3), AT + 2).unwrap();
+    let active = disk(&h, JOB3);
+    let storage = Storage::new(1 << 60);
+    storage
+        .exclusive
+        .lock()
+        .unwrap()
+        .insert(active.clone(), CAP - 4096);
+    enable(&mut h, &storage);
+    let mut next = h.snapshot.clone();
+    let changed = |next: &motor_host::state::Snapshot| -> Vec<String> {
+        next.per_job.disks.changed_keys().cloned().collect()
+    };
+    assert_eq!(changed(&next), Vec::<String>::new());
+    let check = h
+        .check_storage(&mut next, "", AT + 2, None, Instant::now)
+        .map_err(|e| e.error)
+        .unwrap();
+    assert!(matches!(check, StorageCheck::Available { .. }));
+    assert_eq!(*storage.usage_probes.lock().unwrap(), [active.clone()]);
+    // A changed record is a copy that the next save compares and may write.
+    assert_eq!(changed(&next), [active.clone()]);
+    let growth = |next: &motor_host::state::Snapshot, id: &str| {
+        next.per_job.disks[id]
+            .storage
+            .as_ref()
+            .unwrap()
+            .growth_reservation_bytes
+    };
+    assert_eq!(growth(&next, &active), 4096);
+    for id in &idle {
+        assert_eq!(growth(&next, id), growth(&h.snapshot, id));
+    }
+}
+
+#[test]
 fn storage_check_probes_each_active_disk_once_across_eviction_rounds() {
     const FOURTH: &str = "00000000-0000-7000-8000-000000000004";
     let mut h = memory_host(10_000);
