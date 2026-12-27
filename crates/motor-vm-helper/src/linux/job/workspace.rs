@@ -190,12 +190,16 @@ pub(super) fn finish_deletions(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn delete(root: &Path, account: &str, disk_id: &str) -> Result<()> {
+/// A successful deletion may also return a handle to the removed image. Do
+/// not take one when finishing an interrupted deletion: only a fresh rename
+/// has just checked the registry against this account and disk id.
+pub(super) fn delete(root: &Path, account: &str, disk_id: &str) -> Result<Option<File>> {
     job::validate_account(account)?;
     job::validate_id(disk_id)?;
     trusted_directory(root)?;
     let path = root.join(disk_id);
     let trash = root.join(format!(".trash-{disk_id}"));
+    let mut disk = None;
     if path.try_exists()? {
         trusted_directory(&path)?;
         let registry: Workspace = serde_json::from_reader(BufReader::new(fs::trusted_file(
@@ -210,13 +214,40 @@ pub(super) fn delete(root: &Path, account: &str, disk_id: &str) -> Result<()> {
         }
         std::fs::rename(&path, &trash)?;
         File::open(root)?.sync_all()?;
+        disk = pin_image(&trash);
     }
     if trash.try_exists()? {
         trusted_directory(&trash)?;
         std::fs::remove_dir_all(trash)?;
         File::open(root)?.sync_all()?;
     }
-    Ok(())
+    Ok(disk)
+}
+
+fn pin_image(trash: &Path) -> Option<File> {
+    let dir = File::open(trash).ok()?;
+    let disk = fs::beneath(dir.as_raw_fd(), "workspace.img", libc::O_PATH, 0).ok()?;
+    let meta = disk.metadata().ok()?;
+    (meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.nlink() == 1)
+        .then_some(disk)
+}
+
+/// XFS can free the blocks well after unlink returns. Release them before the
+/// host measures free space to decide whether to evict another idle checkout.
+/// Use only the pinned inode, never a path that a new checkout could reuse.
+pub(super) fn reclaim_space(disk: File) {
+    if !disk.metadata().is_ok_and(|meta| meta.nlink() == 0) {
+        return;
+    }
+    if let Err(error) = OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/self/fd/{}", disk.as_raw_fd()))
+        .and_then(|image| image.set_len(0))
+    {
+        // The deletion is already durable. Closing the final handle leaves
+        // reclamation to the filesystem, and admission still counts free bytes.
+        eprintln!("could not release deleted workspace blocks immediately: {error}");
+    }
 }
 
 #[cfg(all(test, feature = "linux-root-tests"))]
@@ -463,6 +494,90 @@ mod tests {
         create(&root, request(), job::WorkspaceRole::Job).unwrap();
         delete(&root, &account, &disk_id).unwrap();
         delete(&root, &account, &disk_id).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn isolated_workspace_deletion_releases_only_the_unlinked_idle_image() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let base = super::super::tests::scratch();
+        let jobs = super::super::tests::machine(&base);
+        let mut other = super::super::tests::record();
+        let account = other.start.account.clone();
+        let disk_id = "disk-1";
+        let image = jobs.workspaces.join(disk_id).join("workspace.img");
+        let make = || {
+            let request = job::CreateWorkspace {
+                cache_write_job_id: None,
+                account: account.clone(),
+                workspace_disk_id: disk_id.into(),
+                size_bytes: 4096,
+            };
+            create(&jobs.workspaces, request, job::WorkspaceRole::Job).unwrap();
+            std::fs::write(&image, [7; 4096]).unwrap();
+            File::open(&image).unwrap()
+        };
+        let remove = || {
+            jobs.handle(
+                Operation::DeleteWorkspace {
+                    account: account.clone(),
+                    disk_id: disk_id.into(),
+                },
+                Peer { uid: 0, gid: 0 },
+            )
+            .unwrap();
+            assert!(!image.exists());
+        };
+
+        // A reader keeps the inode alive, so this distinguishes releasing its
+        // blocks from just dropping its name, without racing the filesystem.
+        let disk = make();
+        disk.sync_all().unwrap();
+        assert!(disk.metadata().unwrap().blocks() > 0);
+        remove();
+        assert_eq!(disk.metadata().unwrap().nlink(), 0);
+        assert_eq!(disk.metadata().unwrap().len(), 0);
+        assert_eq!(disk.metadata().unwrap().blocks(), 0);
+
+        let old = make();
+        let removed = delete(&jobs.workspaces, &account, disk_id)
+            .unwrap()
+            .unwrap();
+        let new = make();
+        reclaim_space(removed);
+        assert_eq!(old.metadata().unwrap().len(), 0);
+        assert_eq!(new.metadata().unwrap().len(), 4096);
+        remove();
+
+        let interrupted = make();
+        std::fs::rename(
+            jobs.workspaces.join(disk_id),
+            jobs.workspaces.join(format!(".trash-{disk_id}")),
+        )
+        .unwrap();
+        remove();
+        assert_eq!(interrupted.metadata().unwrap().len(), 4096);
+
+        let outside = base.join("other-image");
+        let linked = make();
+        std::fs::hard_link(&image, &outside).unwrap();
+        remove();
+        assert_eq!(linked.metadata().unwrap().len(), 4096);
+        drop(make());
+        std::fs::remove_file(&image).unwrap();
+        std::os::unix::fs::symlink(&outside, &image).unwrap();
+        remove();
+        assert_eq!(std::fs::read(outside).unwrap(), [7; 4096]);
+
+        // A different disk id must not hide a VM's claim on the same inode.
+        let held = make();
+        let meta = held.metadata().unwrap();
+        other.start.workspace_disk_id = "disk-2".into();
+        other.disk_device = meta.dev();
+        other.disk_inode = meta.ino();
+        jobs.insert_record(other);
+        remove();
+        assert_eq!(held.metadata().unwrap().len(), 4096);
         std::fs::remove_dir_all(base).unwrap();
     }
 
