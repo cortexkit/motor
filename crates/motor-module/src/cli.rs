@@ -46,6 +46,7 @@ mod job_id;
 mod last_pipe;
 pub mod list;
 mod operator;
+mod output_incomplete;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
 use commands::{has_help, unknown_option, OptionKey};
 use queue_display::{linux_lease_wait, QueueDisplay};
@@ -82,6 +83,8 @@ pub const EXIT_CANCELLED: u8 = 203;
 /// problem such as the checkout or git); nothing was submitted. Retrying without
 /// a change will not help.
 pub const EXIT_USAGE: u8 = 204;
+/// A Unix command exited with 0, but some job output is confirmed missing.
+pub const EXIT_OUTPUT_INCOMPLETE: u8 = 205;
 
 /// The timeout sent when `--timeout` is omitted. Every job from this command
 /// has one, so a disconnected caller cannot leave an unbounded job behind.
@@ -127,7 +130,8 @@ Exit status: the command's own exit code; 128+N when a signal N killed it;
 200 refused before start (nothing ran); 201 outcome unknown or connection lost
 (the job ID is printed); 202 timeout; 203 cancelled; 204 request could not be
 built locally (bad arguments or a local problem such as the checkout or git),
-nothing submitted; retrying without a change will not help.
+nothing submitted; retrying without a change will not help;
+205 the command exited with 0 but some output is missing. Do not run it again without checking its effects.
 
 Ctrl-C or SIGTERM cancels the job and waits for its outcome; a second one stops
 waiting. If the route closes, run tries to reattach for up to 10 minutes without
@@ -533,7 +537,8 @@ Replays output from the start, then streams until the job ends. --status prints
 the current state and outcome as JSON on stdout without streaming (exit 0 while
 running), and checkout: PATH on stderr (checkout: unknown if not saved).
 Both wait up to 60 seconds for ck-motor if its capability is temporarily absent.
-The terminal exit statuses and interrupt behavior are the same as `ck motor run`.";
+For streamed output, the terminal exit statuses and interrupt behavior are the same as `ck motor run`.
+205 the command exited with 0 but some output is missing. Do not run it again without checking its effects.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AttachArgs {
@@ -1219,7 +1224,7 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
                         let _ = retain_terminal_secret(path);
                     }
                 }
-                status.terminal.as_ref().map_or(0, exit_code)
+                status.terminal.as_ref().map_or(0, outcome_exit_code)
             }
             Err(failure) => attach_failure(failure, "attach", err),
         };
@@ -1952,21 +1957,23 @@ fn job_hint(job_id: Option<Uuid>) -> String {
     }
 }
 
-/// The exit status for a terminal record, after reporting any outcome that is
-/// not the command's own exit to `err`.
+/// The exit status for a terminal record, after reporting job problems to `err`.
 pub fn settle(terminal: &TerminalRecord, err: &mut dyn Write) -> u8 {
     settle_named(terminal, "run", err)
 }
 
 fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u8 {
     let id = terminal.job_id;
+    let output_notice = output_incomplete::Notice::from_terminal(terminal);
+    // Output evidence gets a fixed warning, not the general detail display.
+    let detail = terminal
+        .refusal_detail
+        .as_deref()
+        .filter(|_| output_notice.is_none());
     let message = match (&terminal.killed, &terminal.outcome) {
         // The first thing a new user meets: what to do comes before the codes.
         (_, Outcome::RefusedBeforeStart { .. })
-            if terminal
-                .refusal_detail
-                .as_deref()
-                .is_some_and(|detail| detail.starts_with("hosted_account_auth_required")) =>
+            if detail.is_some_and(|detail| detail.starts_with("hosted_account_auth_required")) =>
         {
             Some(format!(
                 "refused before start: builds need a CortexKit account. Sign in with `ck account \
@@ -1975,11 +1982,7 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
         }
         (_, Outcome::RefusedBeforeStart { reason }) => {
             let reason: String = reason.clone().into();
-            let detail = terminal
-                .refusal_detail
-                .as_deref()
-                .map(|detail| format!(": {detail}"))
-                .unwrap_or_default();
+            let detail = detail.map(|detail| format!(": {detail}")).unwrap_or_default();
             let retry = terminal
                 .retry_after_ms
                 .map(|ms| format!(" (retry after {ms} ms)"))
@@ -2011,10 +2014,9 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
              is still running, but its command may have run in part or to the end; start it \
              again if repeating it does no harm"
         )),
-        (_, Outcome::HistoryExpired) if terminal.refusal_detail.is_some() => Some(format!(
-            "{} (job_id={id})",
-            terminal.refusal_detail.as_deref().unwrap_or_default()
-        )),
+        (_, Outcome::HistoryExpired) if detail.is_some() => {
+            Some(format!("{} (job_id={id})", detail.unwrap_or_default()))
+        }
         (_, outcome) => Some(format!(
             "outcome unknown ({outcome:?}) for job_id={id}{}",
             cancel_any::who_cancelled(terminal)
@@ -2028,6 +2030,9 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
     }
     if let Some(message) = last_pipe::failed_part(terminal) {
         let _ = writeln!(err, "ck motor {name}: {message}");
+    }
+    if let Some(notice) = output_notice {
+        notice.report(terminal, name, err);
     }
     exit_code(terminal)
 }
@@ -2078,8 +2083,21 @@ fn memory_kill_message(terminal: &TerminalRecord) -> Option<String> {
     })
 }
 
-/// The documented exit status for a terminal record.
+/// The documented exit status for a streamed terminal record.
 pub fn exit_code(terminal: &TerminalRecord) -> u8 {
+    if matches!(
+        (&terminal.killed, &terminal.outcome),
+        (None, Outcome::Exit { code: 0 })
+    ) && output_incomplete::Notice::from_terminal(terminal)
+        .is_some_and(output_incomplete::Notice::confirmed)
+    {
+        return EXIT_OUTPUT_INCOMPLETE;
+    }
+    outcome_exit_code(terminal)
+}
+
+/// The status of the remote outcome alone, without any CLI output warning.
+fn outcome_exit_code(terminal: &TerminalRecord) -> u8 {
     // A runner kill is reported with whatever status the killed process left,
     // so the kill reason decides before the outcome does.
     match terminal.killed {
@@ -3773,6 +3791,7 @@ mod tests {
             EXIT_TIMEOUT,
             EXIT_CANCELLED,
             EXIT_USAGE,
+            EXIT_OUTPUT_INCOMPLETE,
         ];
         // Distinct, nonzero, and above every 128+signal status.
         assert!(codes.iter().all(|code| *code > 128 + 64));
