@@ -1091,6 +1091,16 @@ impl Storage {
             .get(&id)
             .map(|job| job.as_ref().clone())
     }
+    /// Health probes only need the delivery marker, not a copy of the saved request.
+    pub(crate) fn awaiting_hosted_run(&self, id: Uuid) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&id)
+            .and_then(|job| job.hosted_route_ref())
+            .is_some_and(|route| route.run_proven_unsent() && route.terminal.is_none())
+    }
     /// Whether a cancel for this job is recorded and not yet acknowledged. An
     /// upload asks before every piece, so this reads the flag without copying the
     /// job.
