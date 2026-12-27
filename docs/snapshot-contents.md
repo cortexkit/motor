@@ -422,7 +422,9 @@ refusal names the dependency. If the
 fetch fails or the URL is unsupported, the job is refused before upload. The
 refusal names the dependency and suggests running `cargo fetch` in the checkout
 or running the job with network access. For jobs with network access, missing
-commits are left to the job's Cargo to fetch. A `git+file://` source in a
+commits are left to the job's Cargo to fetch. Linux jobs have network access
+[by default](module.md#linux-network-access), even when the caller doesn't
+request it. A `git+file://` source in a
 captured `Cargo.lock` refuses the job before a lease is requested or anything is
 uploaded, even when the job has network access. The refusal names the package
 and source; use an HTTPS or SSH Git URL, or a path dependency. Tests:

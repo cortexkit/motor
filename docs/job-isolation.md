@@ -1001,9 +1001,9 @@ job acceptance lists the names that ck-motor dropped, never their values. Tests:
 
 ## 6. Network
 
-6.1. By default a job has its own network namespace with only a loopback
-interface (`PrivateNetwork=yes`). It can bind any port, including low ports, on
-its own loopback, and reach nothing else. Tests:
+6.1. An offline job, one whose `run` frame has no `network`, has its own network
+namespace with only a loopback interface (`PrivateNetwork=yes`). It can bind any
+port, including low ports, on its own loopback, and reach nothing else. Tests:
 `isolated_job_binds_low_ports_on_its_own_loopback_only`,
 `isolated_net_offline_job_control`.
 Linux job toolchain qualification also binds and connects `::1` in the job's
@@ -1014,14 +1014,23 @@ IPv6 proc-file presence and namespace IPv6-disable settings. Tests:
 `test_every_linux_job_requires_ipv6_loopback`
 (`script/runner/test_toolchain_parity.py`).
 
-6.2. Outbound access is opt-in on both sides. The caller requests
-`network: "outbound"`; `ck-motor` forwards the request only when its
-`network_routing` setting is on; the runner grants it only when started with
-`--job-network veth` and, at startup, finds its `motor_net` firewall table,
-IPv4 forwarding and the `sudo` rules it needs
+6.2. The runner gives a job outbound access only if the `run` frame carries
+`network: "outbound"`. `ck-motor` decides what it sends. With its
+`network_routing` setting on, it sends the request for each Linux job whose
+caller asked for outbound access, and with `linux_jobs_online_by_default` also
+on, for Linux jobs whose caller made no request. Both settings are on by
+default, so a job without an explicit request is usually not an offline job.
+With `network_routing` off, `ck-motor` refuses explicit requests and sends every
+other job without `network`. See
+[Linux network access](module.md#linux-network-access).
+
+The runner grants a request only when started with `--job-network veth` and, at
+startup, finds its `motor_net` firewall table, IPv4 forwarding and the `sudo`
+rules it needs
 (see [runner-install.md](runner-install.md#6-optional-job-networking)). Any missing piece refuses the job
 before upload with
-`network_unsupported`; access is never silently downgraded or upgraded. Tests:
+`network_unsupported`, whether the caller or the default made the request. The
+runner never silently downgrades or upgrades what the frame asks for. Tests:
 `network_admission_refuses_before_upload_with_missing_prerequisite`,
 `network_hook_grants_only_opted_in_runs_and_reaches_terminal`
 (`crates/motor-runner/src/tests/network.rs`),
@@ -1053,7 +1062,8 @@ range): `isolated_net_public_https_dns_read_only_resolver`,
 `isolated_net_private_namespace_low_ports_and_cargo_defaults`,
 `isolated_net_forward_drops_inbound_and_unrelated`.
 
-6.4. Windows jobs never get outbound access; see [windows-jobs.md](windows-jobs.md).
+6.4. Windows and macOS jobs never get outbound access, whatever the settings say.
+For Windows, see [windows-jobs.md](windows-jobs.md).
 
 ## 7. Limits
 
@@ -1122,5 +1132,6 @@ hard limit unchanged. Windows jobs have no POSIX open-file limit. Tests:
 - Jobs from the same caller share the `motor-job` account. Separate sandboxes,
   a private PID namespace and per-job directories keep them apart, but they are
   not separate users.
-- A job granted outbound access can send anything it can read to the internet,
-  including its workspace.
+- A job granted outbound access can send any file it can read to the internet,
+  including its workspace. `ck-motor`'s default settings request this access for
+  every Linux job.

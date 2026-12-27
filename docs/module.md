@@ -77,8 +77,8 @@ channels to `motor-runner`, which starts one VM per job. Attach and cancel
 return to the same job; reconnecting or restarting the module does not run
 the command again.
 
-macOS and Windows jobs run offline. They require a timeout of 10–21,600 seconds
-and paths that pass the [hosted checkout path checks](#checkouts-and-wsl).
+macOS and Windows jobs run offline whatever the network settings say. They
+require a timeout of 10–21,600 seconds and paths that pass the [hosted checkout path checks](#checkouts-and-wsl).
 They do not spill to Boat. If the broker refuses the platform or cannot fit the
 requested size, `ck-motor` reports `hosted_platform_unsupported` or
 `hosted_no_host_fits`, with the broker's reason and size details when provided.
@@ -308,8 +308,8 @@ the daemon refuses leaves a restarted ck-motor waiting for settings. Test:
 | --- | --- | --- | --- |
 | `admit_direct_exec` | `false` | Live | Admit direct local callers (`ck motor run`) for their own jobs. |
 | `direct_exec_max_timeout_secs` | `7200` | Live | Longest timeout a direct run may ask for. |
-| `network_routing` | `false` | Live | Allow outbound internet access for Linux jobs. |
-| `linux_jobs_online_by_default` | `false` | Live | Give Linux jobs that don't say otherwise outbound internet access. Needs `network_routing` to be on. A job with network access can send anything it can read to the internet. |
+| `network_routing` | `true` | Live | Allow outbound internet access for Linux jobs. When off, explicit requests are refused and other jobs run offline. |
+| `linux_jobs_online_by_default` | `true` | Live | Give outbound internet access to Linux jobs that don't request it. Has no effect while `network_routing` is off. See [Linux network access](#linux-network-access). |
 | `cancel_other_checkout_requires_force` | `true` | Live | Ask for `--force` before cancelling a job that another checkout started. |
 | `memory_sizes` | `true` | Live | Accept `memory_mib` requests for Linux, macOS and Windows. |
 | `allow_named_ignored_files` | `false` | Live | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). |
@@ -346,6 +346,35 @@ from the broker. For a Linux operator canary, see [placement hints](#placement-h
 
 Source: `crates/motor-module/src/config.rs`.
 
+### Linux network access
+
+A caller can request outbound access (`--net`, or `network: "outbound"` in
+`exec.run`) or make no request. No request does not mean offline: the settings
+decide. No value or flag requests an offline job.
+
+| `network_routing` | `linux_jobs_online_by_default` | No explicit request | Explicit request |
+| --- | --- | --- | --- |
+| `true` | `true` | Outbound | Outbound |
+| `true` | `false` | Offline | Outbound |
+| `false` | `true` or `false` | Offline | Refused with `network_unsupported` |
+
+The first row is the default and matches the safety levels Open and Balanced.
+Careful and Locked use the second.
+
+`ck-motor` resolves this once, before placement, and saves the result with the
+job. The lease and the `run` frame of an online job both carry the network
+request, whether the caller or the setting made it. For an offline job, the lease
+has `net: false` and the frame has no `network`. The runner sees only the result;
+see [job-isolation.md](job-isolation.md#6-network) for what it enforces.
+
+Jobs with outbound access reach public IPv4 addresses only, can send any file
+they can read to the internet, and never spill to a Boat overflow sandbox.
+Offline jobs have loopback and get `CARGO_NET_OFFLINE=true`. macOS and Windows jobs are always
+offline, and an explicit request from one is refused. Tests:
+`linux_online_default_reaches_the_lease_and_run_on_both_routes`,
+`fleet_network_keeps_the_opt_in_before_capture_or_contact`
+(`crates/motor-module/src/motor/fleet_routing_tests.rs`).
+
 ### Requests a setting refuses
 
 Three settings can stop a request. The refusal says what is off, names the
@@ -354,7 +383,8 @@ For the first two, `exec.run` returns the text as the terminal record's
 `refusal_detail`, after the diagnostic code `hosted_request_rejected: `. For
 `admit_direct_exec` it is the message of the refused bind, because no request is
 read. `ck motor run` prints the text on stderr and exits 200. Callers may match on
-the beginning of a text, so keep it when you change the rest:
+the beginning of a text, so keep it when you change the rest. `network_routing`
+refuses only explicit requests; other Linux jobs run offline while it is off:
 
 | Setting that is off | Reason or code | The text begins with |
 | --- | --- | --- |
@@ -1090,7 +1120,9 @@ suggest a shorter time limit, fewer vCPUs, less memory, or no outbound network.
 These changes can help a job start sooner, but do not guarantee it. The broker
 decides the time limit for overflow; a repeated lease keeps the spill setting it
 first sent. A gate job can opt in with `ck motor run --allow-spill` without giving
-up gate priority. Tests: `fleet_overflow_limits_reach_status_progress_and_queue_expiry`,
+up gate priority. Leaving out `--net` gives a job no outbound network only if
+`linux_jobs_online_by_default` or `network_routing` is off. Tests:
+`fleet_overflow_limits_reach_status_progress_and_queue_expiry`,
 `stored_allow_spill_presence_and_value_survive_lease_re_requests`,
 `queued_gate_hint_preserves_broker_advice`.
 
@@ -1137,8 +1169,9 @@ ignoring the override. Set such a variable inside the command instead.
 `--env` refuses names controlled by the Linux runner: `HOME`, `CARGO_HOME`,
 `RUSTUP_HOME`, `CARGO_NET_OFFLINE`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
 `TMP`, `TEMP`, and `PATH`. Linux jobs without network access get
-`CARGO_NET_OFFLINE=true`. With `--net`, the runner removes `CARGO_NET_OFFLINE`
-so the project's Cargo configuration applies (Cargo defaults to online).
+`CARGO_NET_OFFLINE=true`. For jobs with network access, by `--net` or by default,
+the runner removes `CARGO_NET_OFFLINE` so the project's Cargo configuration
+applies (Cargo defaults to online).
 To override Cargo's offline setting, set it inside the command.
 
 The words after `--` follow two rules:
@@ -1197,7 +1230,9 @@ overflow sandbox without considering registered hosts. It is an operator CLI
 flag; the broker accepts it only for accounts allowed Boat-only leases. The job
 must have a timeout within the broker's Boat limit and cannot be networked,
 marked for [gate priority](scheduling.md#queue-order), or pinned to a host and
-VM. Each run counts against the account's Boat start limits.
+VM. With the default settings a Linux job is networked even without `--net`, so
+`--boat-only` needs `linux_jobs_online_by_default` or `network_routing` turned
+off. Each run counts against the account's Boat start limits.
 
 ### Checkouts and WSL
 
@@ -1508,7 +1543,7 @@ The hint is saved with the job before leasing. Capacity and provisioning replies
 retry the same booking within the queue-wait budget. Other jobs in the same
 checkout do not inherit the hint. A `no_host_fits` reply refuses the run before
 it starts. The request's network flag must still match the signed lease, and
-outbound network requests require `network_routing`.
+outbound access, requested or by default, requires `network_routing`.
 
 Tests: `pinned_run_flag_sends_hint_and_disables_overflow_and_fallback`,
 `pinned_no_capacity_retries_the_identical_body_then_runs_without_fallback`, and

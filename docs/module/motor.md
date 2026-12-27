@@ -8,7 +8,7 @@ Remote Builds is the CortexKit module `ck-motor`, with the module id `motor`. It
 
 - **Runs commands remotely.** It accepts a command, a working folder and a few options (CPUs, memory, timeout, network, platform), and runs the command remotely. Output streams back as it is produced.
 - **Sends a snapshot of your checkout.** The job sees your committed files, your uncommitted changes, and your untracked files that Git doesn't ignore. Only the Git history the remote side doesn't already have is uploaded, so repeat jobs from the same repository upload little.
-- **Places Linux jobs.** Linux jobs run on CortexKit's hosted Linux servers. Remote Builds asks CortexKit's broker for a place to run the job. On CortexKit's servers each job gets its own virtual machine. When the servers are full, a job can instead run in an overflow sandbox at a cloud provider.
+- **Places Linux jobs.** Linux jobs run on CortexKit's hosted Linux servers. Remote Builds asks CortexKit's broker for a place to run the job. On CortexKit's servers each job gets its own virtual machine. When the servers are full, a job without internet access can instead run in an overflow sandbox at a cloud provider.
 - **Places Windows and macOS jobs.** Remote Builds asks CortexKit's broker for a registered host that admits your account and fits the job. It connects over pinned TLS to `motor-host` on that host; the host relays to its local runner, and each job runs in a fresh virtual machine.
 - **Keeps jobs alive across disconnects.** A job keeps running if the connection drops. You or your agent can reattach, check its status, or cancel it.
 - **Brings results back.** A finished job reports its output, its exit status, the list of files the command changed, and the files you asked for by name (`return_paths`).
@@ -80,11 +80,18 @@ Without `--vcpus`, the runner's default applies. Without `--timeout`, a direct r
 
 ### Let a job use the internet
 
-Jobs are offline unless they ask for network. To allow a Linux job to fetch packages or tools, turn on [`/network_routing`](#/network_routing) and pass `--net`:
+Linux jobs have internet access by default, so they can fetch packages and tools without asking. Two settings control this:
+
+- [`/network_routing`](#/network_routing) decides whether Linux jobs may use the internet at all.
+- [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) decides whether a job that doesn't ask gets it too.
+
+If you turn off only `/linux_jobs_online_by_default`, a job is offline unless it asks. Ask with `--net`, or an agent asks with the network option of its request:
 
 ```sh
 ck motor run --net -- cargo fetch
 ```
+
+If you turn off `/network_routing`, no job gets internet access: a job that asks is refused, and a job that doesn't ask runs offline. Leaving out `--net` is not a request to run offline, and no option takes a single job offline. Windows and macOS jobs are always offline.
 
 ### Tools that a build finds
 
@@ -253,13 +260,13 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 ### Linux
 
 - **Where it runs.** On CortexKit's hosted Linux servers. Each job gets its own virtual machine. Inside it, the command runs in a job sandbox as an unprivileged account.
-- **Overflow machines.** When the servers are full, a job without network access can instead run in an overflow sandbox at a cloud provider, using the same job sandbox. Your agents' builds do that on their own, `ck motor run` only with `--allow-spill`. Two things are different there:
+- **Overflow machines.** When the servers are full, a job without internet access can instead run in an overflow sandbox at a cloud provider, using the same job sandbox. With the default settings, Linux jobs have internet access and never overflow. If you turn off [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default), jobs that don't ask for internet access can: your agents' builds do it on their own, `ck motor run` only with `--allow-spill`. Two things are different there:
   - **No Java and no Android.** An Android build that worked before can fail with a missing `ANDROID_HOME`. Start it again when the servers have room, or give it network access: builds with network never overflow.
   - **Collect the result soon.** Only your computer can fetch it. If your computer sleeps or is offline until the job's time limit plus ten minutes have passed since its start, the result, the output and the returned files are gone, and the whole time limit counts instead of the time the job needed. For a long build on a laptop, keep the laptop awake.
 - **Your sign-in.** Linux jobs need your computer to be signed in with `ck account login`.
 - **Paths.** The checkout is available at the same absolute path it has on your computer. Checkouts, working folders and siblings must be under `/Users` or `/home`, including where their symlinks point.
 - **Read-only source.** Your source files are sealed against edits, and `.git` is read-only. Build output, temporary files and new files are writable. A tracked file you name in `return_paths` is writable, so a job can update it and send it back.
-- **Network.** Offline by default: the job can use loopback only. With network allowed (`--net`, and [`/network_routing`](#/network_routing) turned on), the job can open connections to public IPv4 addresses on the internet. Private and local network ranges and the server itself stay unreachable, inbound connections are dropped, and DNS uses a fixed resolver. Offline jobs get `CARGO_NET_OFFLINE=true`.
+- **Network.** With internet access, which is the default, a job can open connections to public IPv4 addresses only. Private and local network ranges and the server itself stay unreachable, inbound connections are dropped, and DNS uses a fixed resolver. An offline job can use loopback only and gets `CARGO_NET_OFFLINE=true`. See [Let a job use the internet](#let-a-job-use-the-internet) for when a job is offline.
 - **CPUs.** `--vcpus` reserves CPUs; the command can't use more than it reserved.
 - **Memory.** A job can ask for memory in whole GiB, unless you turn off [`/memory_sizes`](#/memory_sizes). A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed. `ck motor run` ends with a line that names the most the job used, for example "used at most 4.2 of 16 GiB of memory". Asking for much more than that makes a job wait longer for a server.
 - **Timeout.** The timeout counts from the moment the command starts. When it runs out, the whole job is stopped.
@@ -304,7 +311,7 @@ From your computer, Remote Builds connects to:
 A job can reach:
 
 - **Its own snapshot.** It can't read your computer, other jobs, or other checkouts. Siblings you send are read-only.
-- **No network by default.** Only loopback. On Linux, a job that asks for network (and is allowed to by [`/network_routing`](#/network_routing)) can reach public IPv4 addresses on the internet and nothing on private networks. Windows and macOS jobs never get network.
+- **The internet, on Linux.** By default, Linux jobs can reach public IPv4 addresses on the internet and nothing on private networks. With [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) off, only jobs that ask can. With [`/network_routing`](#/network_routing) off, none can. Offline jobs reach only loopback. Windows and macOS jobs are always offline.
 - **No secrets from your environment.** Only build variables are forwarded, and any name containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `CREDENTIAL` is refused.
 
 ### Who can start jobs
@@ -339,16 +346,22 @@ On the remote side:
 
 ### What needs your approval
 
-Remote Builds doesn't ask for approval per job. Instead, these widen what a job or a caller can do, so they are off until you turn them on in the settings file:
+Remote Builds doesn't ask for approval per job. Instead, settings decide what a job or a caller can do. These widen it and are off until you turn them on:
 
 - running jobs from your terminal and scripts ([`/admit_direct_exec`](#/admit_direct_exec)),
-- giving jobs internet access ([`/network_routing`](#/network_routing)),
 - sending files Git ignores ([`/allow_named_ignored_files`](#/allow_named_ignored_files)).
+
+Internet access for Linux jobs widens what they can do too, but it is on by default. To narrow it, turn off one of these:
+
+- [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default): only jobs that ask get internet access,
+- [`/network_routing`](#/network_routing): no job gets it.
+
+With Settings protection on, turning either of them back on needs your approval.
 
 ### Known limits
 
 - **The job sandbox shares a kernel.** Inside a job's virtual machine, the sandbox is a filesystem, credential and network boundary, not a separate machine; the virtual machine is the boundary between jobs. Overflow sandboxes can be kept briefly and reused for your later jobs, so there the job sandbox is what separates one of your jobs from the next.
-- **Network means exfiltration is possible.** A job allowed to use the internet can send anything it can read, including your checkout, anywhere on the internet. Only allow network for code you trust.
+- **Internet access means exfiltration is possible.** A job with internet access can send any file it can read, including your checkout, anywhere on the internet. Linux jobs have this access by default. If you run code you don't trust, turn off [`/network_routing`](#/network_routing).
 - **A Linux job can fill its disk while it runs.** The disk belongs to that checkout, so other checkouts aren't affected.
 - **Direct callers are one caller.** Every `ck motor` command run by your user on one computer counts as the same caller and can read the same saved secrets. `ck motor cancel`'s check that you are in the job's checkout prevents accidents; it is not a security boundary.
 - **Any direct caller can end any job of this computer.** `ck motor cancel --any` needs no secret, so every program that runs as your user can end a job that an agent or another program started. In the shell of an agent's worker the command refuses to run, which prevents mistakes and not misuse. The caller of the job is told that `ck motor cancel --any` ended it, but not who used it.
@@ -358,14 +371,14 @@ Remote Builds doesn't ask for approval per job. Instead, these widen what a job 
 
 The CortexKit service manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit settings folder: `~/.config/cortexkit` on macOS and Linux, `%APPDATA%\cortexkit` on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart. An invalid change is refused and the previous settings stay in effect.
 
-An example that turns on direct runs and network jobs:
+An example that turns on direct runs and gives Linux jobs internet access only when they ask:
 
 ```jsonc
 {
   // Allow `ck motor run` from terminals and scripts.
   "admit_direct_exec": true,
-  // Allow jobs that ask for internet access.
-  "network_routing": true
+  // Keep Linux jobs offline unless they ask for internet access.
+  "linux_jobs_online_by_default": false
 }
 ```
 
@@ -387,11 +400,23 @@ Lower it to keep direct jobs short. `ck motor run` never asks for more than 7200
 
 ### `/network_routing`
 
-Lets jobs that ask for outbound network access (`--net`, or the network option in an agent request) have it. When it is off, such jobs are refused before start as `network_unsupported`, and the refusal names this setting.
+Allows Linux jobs to use the internet. While it is on, a job that asks for internet access (`--net`, or the network option in an agent request) gets it, and [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) decides about jobs that don't ask.
 
-Default: `false`.
+When it is off, no job gets internet access, even if `/linux_jobs_online_by_default` is on. A job that asks is refused before start as `network_unsupported`, and the refusal names this setting. A job that doesn't ask runs offline.
 
-Turn it on if your builds need to download packages or tools while they run. Network is available to Linux jobs only, and only to jobs that ask for it. A job with network can send anything it can read to the internet.
+Default: `true`. All four safety levels (Open, Balanced, Careful and Locked) have it on.
+
+Turning it off narrows what jobs can reach; turning it on widens it. With Settings protection on, turning it on needs your approval. A job with internet access can send any file it can read to the internet. Windows and macOS jobs are offline whatever this setting says.
+
+### `/linux_jobs_online_by_default`
+
+Gives internet access to Linux jobs that don't ask for it. It has an effect only while [`/network_routing`](#/network_routing) is on.
+
+When it is off and `/network_routing` is on, a job gets internet access only if it asks, with `--net` or the network option in an agent request. Every other Linux job is offline: it can use loopback only and gets `CARGO_NET_OFFLINE=true`.
+
+Default: `true`, as at the safety levels Open and Balanced. At Careful and Locked it is `false`.
+
+Turning it off narrows what jobs can reach; turning it on widens it. With Settings protection on, turning it on needs your approval. While it is on, no option takes a single job offline. Jobs with internet access can't use [overflow machines](#linux), so turn it off if builds that don't need the internet should be able to.
 
 ### `/memory_sizes`
 
@@ -435,7 +460,7 @@ Main options:
 - `--vcpus N`: vCPUs to reserve. Default: the runner's default.
 - `--memory N`: memory in GiB. On Linux, the job's memory limit; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Refused if you turned off [`/memory_sizes`](#/memory_sizes).
 - `--timeout SECONDS`: stop the command after this long. Default 3600, at most 7200, or lower if [`/direct_exec_max_timeout_secs`](#/direct_exec_max_timeout_secs) says so.
-- `--net`: allow outbound internet access (Linux only). Needs [`/network_routing`](#/network_routing).
+- `--net`: ask for outbound internet access (Linux only). Needed only if [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) is off. Refused if [`/network_routing`](#/network_routing) is off. Leaving it out doesn't make a job offline.
 - `--cwd PATH`: the folder to run in. Its Git checkout is the one sent. Default: the current folder.
 - `--sibling PATH`: also send this neighbouring repository, read-only. Repeatable.
 - `--env NAME=VALUE`: set a build variable for the job. Repeatable. Nothing is inherited from your shell.
@@ -619,7 +644,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **A build can't use your project's Rust version.** The output says that a toolchain can't be downloaded or isn't installed. The servers have a fixed list of versions, and a build can't add others. Write one of them into `rust-toolchain.toml`: see [Tools that a build finds](#tools-that-a-build-finds).
 
-**"command not found", or `ANDROID_HOME` is missing.** The server doesn't have that tool. See [Tools that a build finds](#tools-that-a-build-finds). If the same build worked an hour ago, it probably ran on an [overflow machine](#linux) this time.
+**"command not found", or `ANDROID_HOME` is missing.** The server doesn't have that tool. See [Tools that a build finds](#tools-that-a-build-finds). If the same build worked an hour ago, it probably ran on an [overflow machine](#linux) this time. That happens only to jobs without internet access.
 
 **`hosted_connect_failed`, with "No connection gets through to the build server".** Nothing ran. Your computer reaches CortexKit, but not the server at the address that the sentence names. Many offices and hotels let only web pages through. Ask the network's administrator to allow connections to that server and port; there is more than one build server, so port 8443 for all of them is the simplest rule. Another network, such as your phone's, shows whether that's the reason.
 
@@ -645,7 +670,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **A linked worktree is refused.** Remote Builds needs to find the worktree's main checkout through Git. Run from the main checkout instead.
 
-**`network_unsupported`.** The job asked for network, but [`/network_routing`](#/network_routing) is off, or the job is on Windows or macOS, where jobs never get network. If the setting is the reason, the refusal names it.
+**`network_unsupported`.** Usually the job asked for internet access, but [`/network_routing`](#/network_routing) is off, or the job is on Windows or macOS, where jobs never get it. If the setting is the reason, the refusal names it. Turn it on, or run the job without `--net`. A Linux job that is online by default is refused with this reason too if its server can't give it internet access; it doesn't run offline instead.
 
 **"memory_sizes is disabled".** The job asked for a memory size, but [`/memory_sizes`](#/memory_sizes) is off. Set it to `true`, or run the job without a memory size.
 
@@ -674,7 +699,7 @@ A job refused before start never ran. The most common reasons:
 | `unreachable` | Remote Builds couldn't reach the server or runner. |
 | `snapshot_failed` | The snapshot couldn't be captured, or untracked files are over 2 GiB. |
 | `workspace_key_rejected` | The checkout, working folder or a sibling path isn't allowed. |
-| `network_unsupported` | The job asked for network that isn't available. |
+| `network_unsupported` | The job needs internet access, by request or by default, and can't get it. |
 | `platform_unsupported` | The broker cannot place the requested platform for your account, or the selected runner does not serve it. |
 | `request_rejected` | The request isn't allowed, for example a memory size no server can hold or a direct run without an allowed timeout. |
 | `runner_authentication_failed` | Your sign-in or the permission for the server wasn't accepted, or the vault that keeps your sign-in is locked. |

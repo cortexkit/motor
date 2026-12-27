@@ -205,8 +205,8 @@ Linux jobs default to Rust 1.100.0. Rust 1.99.0 and 1.96.0 remain installed for
 repositories that pin them through `rust-toolchain.toml`. macOS jobs remain on
 Rust 1.99.0 until the next image rebuild.
 
-Jobs run offline and see the shared Cargo home's `bin` read-only, so every
-tool a repository needs must be installed beforehand:
+Jobs see the shared Cargo home's `bin` read-only, and offline jobs can't
+download anything, so install the tools repositories need beforehand:
 
 ```sh
 bash script/runner/install-tools.sh
@@ -337,7 +337,7 @@ stay up (`loginctl enable-linger <operator>`).
 | `--caller-root PREFIX=HOST` | absent | Maps caller paths beneath `PREFIX` onto runner-owned `HOST`. Repeatable, for isolated Linux jobs. See [section 9](#9-optional-caller-roots-for-home-checkouts). |
 | `--backend NAME` | `host` | Job backend: `host`, `windows-vm` (Windows only, needs Hyper-V) or `macos-vm` (macOS only). |
 | `--vm-config FILE` | absent | Windows instance configuration. |
-| `--job-network veth` | absent | Allow outbound networking for jobs that request it. |
+| `--job-network veth` | absent | Allow outbound networking for jobs whose `run` frame requests it. `ck-motor` does so for Linux jobs [by default](module.md#linux-network-access). |
 | `--reserve-daemon-core false` | true | Let a dedicated Linux sandbox use all available CPUs. |
 | `--boat-profile` | absent | Explicit single-tenant Boat compatibility for systemd 255: omit unsupported PrivatePIDs, retain other isolation and add CPU/PID ceilings. Do not enable it to bypass missing PID isolation on an ordinary build server; the default profile refuses unsupported systemd. See `script/boat-image/README.md`. |
 | `--drain-timeout-s N` | 1800 | Deadline for a SIGUSR1-initiated drain. |
@@ -460,7 +460,8 @@ account's non-root `sudo` grants.
 
 Then add `--job-network veth` to the instance's `serve` line. At startup the
 runner checks the table and prerequisites; when they fail it keeps running but
-refuses network requests with `network_unsupported`. Prove the isolation with
+refuses network requests with `network_unsupported`, including those `ck-motor`
+adds [by default](module.md#linux-network-access). Prove the isolation with
 the operator tests named in [job-isolation.md](job-isolation.md#6-network).
 
 To remove networking, drop `--job-network veth` from the unit and redeploy;
