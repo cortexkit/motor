@@ -666,6 +666,37 @@ fn restart_releases_final_record_hold_when_terminal_already_committed() {
 }
 
 #[test]
+fn replay_quarantine_log_keeps_error_class_not_index_contents() {
+    let (runtime, _, storage) = fixture();
+    claim(&runtime, &claims(JOB));
+    crate::replay::Store::open(storage.root.path(), JOB).unwrap();
+    let index = storage
+        .root
+        .path()
+        .join("replay")
+        .join(JOB)
+        .join("index.json");
+    std::fs::write(&index, br#"{"version":"/work/private-source.rs"}"#).unwrap();
+
+    let logs = crate::test_logs::capture(|| {
+        assert!(runtime
+            .job_stream(JOB)
+            .unwrap()
+            .with_store(|_| Ok(()))
+            .is_err());
+    });
+    assert!(
+        !logs.iter().any(|line| line.contains("private-source.rs")),
+        "{logs:?}"
+    );
+    assert!(logs
+        .iter()
+        .any(|line| line.contains("message=job_replay_quarantined")
+            && line.contains(JOB)
+            && line.contains("invalid frame (Data)")));
+}
+
+#[test]
 fn replay_quarantine_releases_final_hold_and_survives_restart() {
     use crate::state::jobs::storage::{ReplayCompletion, REPLAY_RECORD_BYTES};
     let (runtime, fake, storage) = fixture();

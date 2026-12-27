@@ -156,8 +156,8 @@ fn closed(side: Side, step: &'static str, message: &'static str) -> anyhow::Erro
 
 /// What the connection log says about a connection [`serve`] ended with an
 /// error: which side failed, at which step, the job if known and an error
-/// class. Peer-supplied text (frame contents, JSON parse detail, tokens) never
-/// reaches `cause`; only I/O errors, timeouts and this crate's own messages do.
+/// class. `cause` uses error classifications or the host's own static messages,
+/// not peer text or I/O error messages.
 pub struct CloseReport {
     pub side: &'static str,
     pub step: &'static str,
@@ -166,30 +166,7 @@ pub struct CloseReport {
 }
 pub fn describe_close(error: &anyhow::Error) -> CloseReport {
     let closed = error.downcast_ref::<Closed>();
-    let cause = error
-        .chain()
-        .find_map(|layer| {
-            if let Some(io) = layer.downcast_ref::<std::io::Error>() {
-                return Some(if io.kind() == std::io::ErrorKind::UnexpectedEof {
-                    "eof".to_owned()
-                } else {
-                    format!("{:?}: {io}", io.kind())
-                });
-            }
-            if layer.is::<tokio::time::error::Elapsed>() {
-                return Some("timed out".to_owned());
-            }
-            if let Some(json) = layer.downcast_ref::<serde_json::Error>() {
-                return Some(format!("invalid frame ({:?})", json.classify()));
-            }
-            if let Some(Error::Refused(reason)) = layer.downcast_ref::<Error>() {
-                return Some(format!("refused {}", reason.wire()));
-            }
-            if let Some(Error::Journal(io)) = layer.downcast_ref::<Error>() {
-                return Some(format!("journal {:?}: {io}", io.kind()));
-            }
-            None
-        })
+    let cause = typed_error_cause(error)
         .or_else(|| {
             error
                 .downcast_ref::<&'static str>()
@@ -202,6 +179,32 @@ pub fn describe_close(error: &anyhow::Error) -> CloseReport {
         jti: error.downcast_ref::<ConnectionJob>().map(|j| j.0.clone()),
         cause,
     }
+}
+
+/// Classify nested failures without rendering any layer's message or context.
+fn typed_error_cause(error: &anyhow::Error) -> Option<String> {
+    error.chain().find_map(|layer| {
+        if let Some(io) = layer.downcast_ref::<std::io::Error>() {
+            return Some(if io.kind() == std::io::ErrorKind::UnexpectedEof {
+                "eof".to_owned()
+            } else {
+                format!("{:?}", io.kind())
+            });
+        }
+        if layer.is::<tokio::time::error::Elapsed>() {
+            return Some("timed out".to_owned());
+        }
+        if let Some(json) = layer.downcast_ref::<serde_json::Error>() {
+            return Some(format!("invalid frame ({:?})", json.classify()));
+        }
+        if let Some(Error::Refused(reason)) = layer.downcast_ref::<Error>() {
+            return Some(format!("refused {}", reason.wire()));
+        }
+        if let Some(Error::Journal(io)) = layer.downcast_ref::<Error>() {
+            return Some(format!("journal {:?}", io.kind()));
+        }
+        None
+    })
 }
 
 /// Why [`Runtime::authenticate`] refused a lease hello. It holds no token or
@@ -1686,6 +1689,11 @@ impl ConnectionGuard {
                 return;
             }
             if let Err(error) = runtime.close_connection(id, &tenant, purpose) {
+                #[cfg(unix)]
+                if runtime.per_job() {
+                    tracing::error!(%jti, cause = %job::error_cause(&error), "connection_cleanup_failed");
+                    return;
+                }
                 tracing::error!(%jti, %tenant, %error, "connection_cleanup_failed");
             }
         }
@@ -1928,7 +1936,7 @@ where
         #[cfg(unix)]
         if let Some(execution) = _execution {
             if let Err(error) = runtime.job_resources.acquire(&execution) {
-                tracing::error!(jti = claims.jti, %error, "job_resources_refused");
+                tracing::error!(jti = claims.jti, cause = %job::error_cause(&error), "job_resources_refused");
                 let mut host = runtime.host.lock().expect("host lock");
                 host.job_boot_failed(&claims.jti, unix_ms())
                     .map_err(|error| (error, "admission"))?;
@@ -2593,6 +2601,55 @@ pub async fn admin_socket(runtime: Arc<Runtime>, path: &std::path::Path) -> Resu
                     write_frame(&mut stream, &json!({"ok":false,"error":"admin_refused"})).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod close_report_tests {
+    use super::*;
+    use std::io::{Error as IoError, ErrorKind};
+
+    #[test]
+    fn close_report_omits_private_io_and_journal_details() {
+        for (error, expected) in [
+            (
+                IoError::new(ErrorKind::PermissionDenied, "/work/private-config.toml").into(),
+                "PermissionDenied",
+            ),
+            (
+                IoError::new(ErrorKind::UnexpectedEof, "/work/private-config.toml").into(),
+                "eof",
+            ),
+            (
+                Error::Journal(IoError::new(
+                    ErrorKind::StorageFull,
+                    "/work/private-config.toml",
+                ))
+                .into(),
+                "journal StorageFull",
+            ),
+        ] {
+            let error: anyhow::Error = error;
+            let error = error
+                .context(String::from(
+                    "failed while reading /work/private-config.toml",
+                ))
+                .context(Closed {
+                    side: Side::Client,
+                    step: "relay",
+                })
+                .context(ConnectionJob("job".into()));
+            let report = describe_close(&error);
+            assert_eq!(
+                (
+                    report.side,
+                    report.step,
+                    report.jti.as_deref(),
+                    report.cause.as_str()
+                ),
+                ("client", "relay", Some("job"), expected),
+            );
+        }
     }
 }
 

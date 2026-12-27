@@ -1,5 +1,6 @@
 //! Best-effort runner journal tails before a failed job channel is torn down.
 use crate::helper::Control;
+use motor_protocol::runner_diagnostics::console_message;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -66,7 +67,9 @@ fn log_reply(job: &str, reply: &Value) {
     // Keep the last lines, not the first: the close reason is near the end.
     for entry in entries.iter().skip(entries.len().saturating_sub(20)) {
         if let Some(message) = entry["message"].as_str() {
-            let line: String = message
+            // The guest's redaction flag describes the reply format, not a
+            // guarantee that any particular line is safe to keep on the host.
+            let line: String = console_message(message)
                 .chars()
                 .take(300)
                 .map(|c| if c.is_control() { ' ' } else { c })
@@ -89,7 +92,15 @@ mod tests {
     #[test]
     fn runner_tail_keeps_last_redacted_lines_with_unicode_and_output_bounds() {
         let entries: Vec<_> = (0..25)
-            .map(|index| json!({"message":format!("line{index} {}SHOULD_NOT_APPEAR", "é\n".repeat(300))}))
+            .map(|index| {
+                let suffix = if index == 24 {
+                    // Bound the line even when every wait_ms field is allowed.
+                    "wait_ms=999 ".repeat(30)
+                } else {
+                    format!("{}SHOULD_NOT_APPEAR", "é\n".repeat(300))
+                };
+                json!({"message":format!("runner terminal memory wait wait_ms={index} timed_out=false {suffix}")})
+            })
             .collect();
         let logs = crate::test_logs::capture(|| {
             log_reply(
@@ -104,12 +115,44 @@ mod tests {
             .filter(|s| s.contains("message=job_runner_log "))
             .collect();
         assert_eq!(lines.len(), 20, "{logs:?}");
-        assert!(lines[0].contains("line5 "));
-        assert!(lines[19].contains("line24 "));
-        assert!(lines
-            .iter()
-            .all(|line| !line.contains("SHOULD_NOT_APPEAR") && !line.contains("\\n")));
+        assert!(lines[0].contains("runner terminal memory wait wait_ms=5 "));
+        assert!(lines[19].contains("runner terminal memory wait wait_ms=24 "));
+        assert!(lines.iter().all(|line| !line.contains("SHOULD_NOT_APPEAR")
+            && !line.contains("\\n")
+            && !line.chars().any(char::is_control)));
+        let (_, last_message) = lines[19].split_once(" line=").unwrap();
+        assert_eq!(last_message.strip_suffix(' ').unwrap().chars().count(), 300);
         assert!(logs.iter().any(|line| line.contains("truncated=true")));
+    }
+
+    #[test]
+    fn runner_tail_redacts_messages_even_when_guest_claims_they_are_redacted() {
+        let reply = json!({"ok":true,"journal":{
+            "unrecognized_messages_redacted":true,
+            "entries":[
+                {"message":"cat /work/private-notes.txt"},
+                {"message":"runner_channel_closed reason=eof command=/work/private-notes.txt", "unix_us":123},
+                {"message":"runner panic location=/work/private-notes.txt:12:3"},
+                {"message":"runner panic cause=result_unwrap"}
+            ]
+        }});
+        let logs = crate::test_logs::capture(|| log_reply("job", &reply));
+        assert!(
+            !logs.iter().any(|line| line.contains("private-notes.txt")),
+            "{logs:?}"
+        );
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("line=[message omitted]")));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("unix_us=123 line=runner_channel_closed reason=eof")));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("line=runner panic location=[location omitted]")));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("line=runner panic cause=result_unwrap")));
     }
 
     #[test]
