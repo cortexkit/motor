@@ -107,7 +107,7 @@ fn check(
     .map(|kept| {
         finding(
             "store.records_kept",
-            causes::JOB_RECORDS_KEPT.cause(),
+            kept_records_cause(&kept),
             Severity::Warning,
             "Remote Builds lost its job store's main file and began a new store, so it no longer knows this computer's earlier jobs. What was left is in the named folder, which you can delete.",
             [("folder", store_path(&kept))],
@@ -158,6 +158,38 @@ fn unreadable(store: &Path, reason: &str) -> Result<Finding, DecodeError> {
         "Remote Builds can't open its job store, so it won't start; send a doctor report so it can be recovered without losing running jobs.",
         [("store", store_path(store)), ("reason", EvidenceValue::Code(reason.into()))],
     )
+}
+
+/// A phone needs the folder name, not the computer's private path. The local
+/// check also recognizes renamed folders by prefix, so send only the names
+/// that the store itself writes (a time and an optional collision number).
+fn kept_records_cause(kept: &Path) -> Cause {
+    let cause = causes::JOB_RECORDS_KEPT.cause();
+    let Some(name) = kept.file_name().and_then(OsStr::to_str) else {
+        return cause;
+    };
+    let Some(suffix) = name.strip_prefix("store.db.ck-motor.kept-") else {
+        return cause;
+    };
+    let Some((stamp, rest)) = suffix.split_once('Z') else {
+        return cause;
+    };
+    let numbered = rest.strip_prefix('-').is_some_and(|n| {
+        n.len() <= 10
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && n.parse::<u32>().is_ok_and(|v| v >= 2)
+    });
+    let pattern = b"0000-00-00T00-00-00.000";
+    if (rest.is_empty() || numbered)
+        && stamp.len() == pattern.len()
+        && stamp
+            .bytes()
+            .zip(pattern)
+            .all(|(b, &p)| b == p || p == b'0' && b.is_ascii_digit())
+    {
+        return cause.with_value("folder", Value::name(name));
+    }
+    cause
 }
 
 fn store_path(store: &Path) -> EvidenceValue {
@@ -335,7 +367,30 @@ mod tests {
             "Remote Builds lost its job store's main file and began a new store, so it no longer knows this computer's earlier jobs. \
              What was left is in the named folder, which you can delete.",
         );
+        let facts = serde_json::to_value(&kept).unwrap();
         let kept = path(&kept);
+        let folder = kept.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            facts["causes"][0]["values"],
+            serde_json::json!({"folder": folder})
+        );
+        let numbered = format!("{folder}-2");
+        let cause = kept_records_cause(&kept.with_file_name(&numbered));
+        assert_eq!(
+            serde_json::to_value(cause).unwrap()["values"]["folder"],
+            numbered
+        );
+        for name in [
+            "store.db.ck-motor.kept-personal",
+            folder.trim_end_matches('Z'),
+            &format!("{folder}-personal"),
+        ] {
+            let renamed = kept_records_cause(&kept.with_file_name(name));
+            assert!(serde_json::to_value(renamed)
+                .unwrap()
+                .get("values")
+                .is_none());
+        }
         assert_eq!(
             fs::read(kept.join(segment.file_name().unwrap())).unwrap(),
             b"records"

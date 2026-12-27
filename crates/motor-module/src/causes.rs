@@ -45,7 +45,7 @@ pub(crate) const CLOCK_BEHIND: Reason = Reason::new(
 );
 pub(crate) const JOB_RECORDS_KEPT: Reason = Reason::new(
     "job_records_kept", Group::DISK,
-    "After losing the main file, Remote Builds saved the remaining records in a separate folder and started a new build history.",
+    "Remote Builds started a new history and saved remaining records separately. The folder name is relative to the module's data folder.",
 );
 pub(crate) const JOB_STORE_MISSING: Reason = Reason::new(
     "job_store_missing", Group::DISK,
@@ -63,7 +63,7 @@ pub(crate) const JOB_STORE_NOT_CREATED: Reason = Reason::new(
 );
 pub(crate) const JOB_STORE_UNREADABLE: Reason = Reason::new(
     "job_store_unreadable", Group::DISK,
-    "Remote Builds cannot read its build records. Keep the files and send a diagnostic report to support.",
+    "Remote Builds cannot read its build records. Keep the files and review a sanitized diagnostic report before sharing it.",
 );
 pub(crate) const LOW_DISK_SPACE: Reason = Reason::new(
     "low_disk_space", Group::DISK,
@@ -92,7 +92,7 @@ pub(crate) const UPDATE_REQUIRED: Reason = Reason::new(
 pub(crate) const VAULT_LOCKED: Reason = Reason::new(
     "vault_locked",
     Group::VAULT_LOCKED,
-    "The computer cannot use the saved sign-in until the credential vault is unlocked.",
+    "The vault cannot open the account key. Check its status; a password may not be the remedy.",
 );
 
 /// The release file and `ck-motor --causes` identify the installed module, even
@@ -118,7 +118,9 @@ pub fn list() -> CauseList {
         VAULT_LOCKED,
     ] {
         let mut entry = CauseDefinition::new(reason.code, reason.group, reason.about);
-        if reason.code == LOW_DISK_SPACE.code {
+        if reason.code == JOB_RECORDS_KEPT.code {
+            entry = entry.with_value(ValueSpec::new("folder", ValueType::Name).optional());
+        } else if reason.code == LOW_DISK_SPACE.code {
             entry = entry
                 .with_value(ValueSpec::new("free", ValueType::Size))
                 .with_value(ValueSpec::new("minimum", ValueType::Size));
