@@ -175,6 +175,51 @@ fn reopen(dir: &Path) -> Snapshot {
 }
 
 #[test]
+fn discarded_heartbeats_expire_by_creation_time_even_across_a_restart() {
+    use motor_host::billing::{RECORD_RETENTION_MS, RETENTION_INTERVAL_MS};
+    use motor_host::state::Host;
+
+    let dir = scratch();
+    let open = || {
+        let (journal, snapshot) = SqliteJournal::open(dir.path()).unwrap();
+        let [_, per_job] = super::host_settings();
+        Host::new(per_job, snapshot, Box::new(journal))
+    };
+    let mut host = open();
+    let created = super::NOW * 1000;
+    let heartbeat = Request {
+        path: "/v1/hosts/host/heartbeat".into(),
+        body: br#"{"warm":[{"workspace_key_hash":"test-folder"}]}"#.to_vec(),
+        created_ms: created,
+        job: None,
+    };
+    host.snapshot.expired_outbox.push(heartbeat.clone());
+    host.reject_request(&heartbeat).unwrap();
+    let cutoff = created + RECORD_RETENTION_MS;
+    host.retention_tick(cutoff).unwrap();
+    assert_eq!(
+        host.snapshot.rejected_outbox,
+        std::slice::from_ref(&heartbeat)
+    );
+    drop(host);
+
+    // The next sweep after startup uses wall time, not the age of this process.
+    let mut restarted = open();
+    assert_eq!(
+        restarted.snapshot.rejected_outbox,
+        restarted.snapshot.expired_outbox
+    );
+    assert_eq!(restarted.snapshot.rejected_outbox, [heartbeat]);
+    let now = cutoff + RETENTION_INTERVAL_MS;
+    restarted.start_billing(now).unwrap();
+    restarted.retention_tick(now).unwrap();
+    drop(restarted);
+    let persisted = reopen(dir.path());
+    assert!(persisted.rejected_outbox.is_empty());
+    assert!(persisted.expired_outbox.is_empty());
+}
+
+#[test]
 fn sqlite_journal_round_trips_every_field_through_each_change() {
     let dir = scratch();
     let (mut journal, start) = SqliteJournal::open(dir.path()).unwrap();

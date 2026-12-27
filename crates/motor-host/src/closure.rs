@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+#[cfg(target_os = "linux")]
+mod accounting;
+
 /// A per-job account's removal still pending this long after closure is
 /// logged once as an overdue error, and every failed attempt after it as an
 /// error too. Removal otherwise starts as soon as jobs, leases and client
@@ -216,29 +219,49 @@ impl Host {
             .map(String::as_str)
             .filter(|sub| self.is_closed(sub))
             .collect();
+        #[cfg(target_os = "linux")]
+        candidates.retain(|sub| self.is_removed(sub));
         // Per-job warm entries all come from checkout disks. Use the full
         // ledger rather than the capped warm list sent to the broker.
-        for disk in self
-            .snapshot
-            .per_job
-            .disks
-            .values()
-            .filter(|d| d.workspace_deletion_pending())
-        {
-            candidates.remove(disk.sub.as_str());
-        }
-        for lease in self
-            .snapshot
-            .leases
-            .values()
-            .filter(|l| l.state != LeaseState::Ended)
-        {
-            candidates.remove(lease.claims.sub.as_str());
-        }
-        for e in self.snapshot.per_job.executions.values() {
-            if !e.ended || !self.is_removed(&e.claims.sub) {
-                candidates.remove(e.claims.sub.as_str());
+        for disk in self.snapshot.per_job.disks.values() {
+            if disk.workspace_deletion_pending() {
+                candidates.remove(disk.sub.as_str());
             }
+            #[cfg(target_os = "linux")]
+            if accounting::retains_disk_identity(disk) {
+                candidates.remove(disk.sub.as_str());
+            }
+        }
+        for (job, lease) in &self.snapshot.leases {
+            let sub = lease.claims.sub.as_str();
+            if lease.state != LeaseState::Ended {
+                candidates.remove(sub);
+            }
+            #[cfg(target_os = "linux")]
+            if candidates.contains(sub)
+                && (lease.claims.workspace_key_hash.is_some()
+                    || accounting::retains_job_output(&self.snapshot, job))
+            {
+                candidates.remove(sub);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = job;
+        }
+        for (job, e) in &self.snapshot.per_job.executions {
+            let sub = e.claims.sub.as_str();
+            if !e.ended || !self.is_removed(sub) {
+                candidates.remove(sub);
+            }
+            #[cfg(target_os = "linux")]
+            if candidates.contains(sub)
+                && (e.claims.workspace_key_hash.is_some()
+                    || (!self.snapshot.leases.contains_key(job)
+                        && accounting::retains_job_output(&self.snapshot, job)))
+            {
+                candidates.remove(sub);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = job;
         }
         // The host cannot tell whether a removed shared VM's data is gone.
         for (key, tenant) in &self.snapshot.closed {

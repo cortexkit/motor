@@ -38,6 +38,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     guest::run()
 }
 
+#[cfg(any(windows, test))]
+mod cleanup_log;
 #[cfg(all(windows, not(feature = "hyperv-spike")))]
 mod hvsock;
 #[cfg(windows)]
@@ -47,6 +49,7 @@ mod storage;
 
 #[cfg(windows)]
 mod guest {
+    use crate::cleanup_log::Step;
     macro_rules! diagnostic {
         ($($arg:tt)*) => {{ crate::hyperv_diag::event(&format!($($arg)*)); }};
     }
@@ -950,7 +953,7 @@ mod guest {
                 ))
             }
         }
-        fn dismount(&mut self) -> io::Result<()> {
+        fn dismount(&mut self, step: &mut Step) -> io::Result<()> {
             if PROBE {
                 self.clean = true;
                 return Ok(());
@@ -958,6 +961,7 @@ mod guest {
             let handle = self.open_volume()?;
             let mut returned = 0;
             unsafe {
+                *step = Step::LockVolume;
                 win32(DeviceIoControl(
                     handle.0,
                     FSCTL_LOCK_VOLUME,
@@ -968,6 +972,7 @@ mod guest {
                     &mut returned,
                     null_mut(),
                 ))?;
+                *step = Step::DismountVolume;
                 win32(DeviceIoControl(
                     handle.0,
                     FSCTL_DISMOUNT_VOLUME,
@@ -2073,7 +2078,8 @@ mod guest {
                         }
                         send(&mut protocol, &mut port, &frame)
                     },
-                )?;
+                )
+                .inspect_err(|e| crate::hyperv_diag::cleanup_failure(Step::ReturnFiles, e))?;
             }
             milestone!(
                 "collection complete mode=returns returned_files={returned_files} failed_files={} returned_bytes={returned_bytes}",
@@ -2120,7 +2126,8 @@ mod guest {
                         port: &mut port,
                         archive_bytes: &mut archive_bytes,
                     },
-                )?
+                )
+                .inspect_err(|e| crate::hyperv_diag::cleanup_failure(Step::CollectChanges, e))?
             };
             let deleted_entries = deleted.len();
             send(&mut protocol, &mut port, &Frame::CollectEnd { deleted })?;
@@ -2131,7 +2138,10 @@ mod guest {
         if receive(&mut protocol, &rx, &port.stop)? != (Frame::Dismount {}) {
             return Err(invalid("expected dismount"));
         }
-        let dismount = cache.dismount();
+        let mut step = Step::OpenVolume;
+        let dismount = cache
+            .dismount(&mut step)
+            .inspect_err(|e| crate::hyperv_diag::cleanup_failure(step, e));
         milestone!("dismount result: {dismount:?} clean={}", cache.clean);
         dismount?;
         send(

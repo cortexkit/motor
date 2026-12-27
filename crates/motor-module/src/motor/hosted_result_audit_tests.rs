@@ -480,6 +480,52 @@ async fn audit_03_ready_replay_batch_cannot_evict_before_subscriber_is_scheduled
 }
 
 #[tokio::test]
+async fn a_status_probe_cannot_claim_an_unsent_submission_before_its_owner() {
+    let h = Harness::new(Behavior::Normal).await;
+    let root = cortexkit_test_support::ScratchDir::new("status-before-run");
+    let motor = test_motor(h.config(), &root, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
+    let id = Uuid::now_v7();
+    let submission = motor.submission(id);
+    motor.storage.create(id, 60, None, None, false).unwrap();
+    motor.storage.hosted_route(id, h.route.clone()).unwrap();
+    assert!(motor.hosted_state(id).unwrap().run_proven_unsent());
+
+    // A health probe picked this job before the submitter reserved its stream.
+    // The runner treats an attach before Run as a permanent no-start decision.
+    let reply = motor
+        .hosted_result_status(id, crate::storage::now_ms())
+        .await;
+    assert!(
+        h.requests.lock().unwrap().is_empty(),
+        "probed the broker before Run"
+    );
+    assert!(!motor.hosted_results.lock().unwrap().contains_key(&id));
+    assert!(reply.terminal.is_none());
+    assert_eq!(reply.state, "unknown");
+
+    let owner = motor.reserve_hosted_result(id, 0);
+    owner.heartbeat(
+        id,
+        Some(12),
+        Some(motor_protocol::QueueStatus {
+            state: "queued".into(),
+            waiting_on: Some("workspace owner".into()),
+            blocker: None,
+            jobs_ahead: None,
+        }),
+    );
+    let reply = motor
+        .hosted_result_status(id, crate::storage::now_ms())
+        .await;
+    assert_eq!(reply.state, "queued");
+    assert_eq!(reply.queue_wait_ms, Some(12));
+    assert!(h.requests.lock().unwrap().is_empty());
+    motor.hosted_results.lock().unwrap().remove(&id);
+    drop(submission);
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn audit_14b_probe_terminals_clear_retry_and_pending_cancel() {
     let h = Harness::new(Behavior::StatusTerminalRetry).await;
     let root = cortexkit_test_support::ScratchDir::new("audit-probe-normalize");

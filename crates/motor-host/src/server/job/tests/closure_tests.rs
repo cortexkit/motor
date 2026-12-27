@@ -4,6 +4,9 @@ use crate::state::{Admission, Refusal};
 use crate::store::SqliteJournal;
 use std::collections::BTreeSet;
 
+#[cfg(target_os = "linux")]
+mod accounting_tests;
+
 const SUBJECT: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const OTHER: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const JOB3: &str = "00000000-0000-7000-8000-000000000003";

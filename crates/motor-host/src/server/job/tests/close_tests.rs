@@ -4,6 +4,40 @@ use motor_lease::{Jwks, JwksKey, RequesterJwk};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+#[test]
+fn tick_step_logs_only_the_step_and_typed_failure() {
+    let mut failure = None;
+    let error = anyhow::Error::from(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "/work/private-bundle.tar",
+    ))
+    .context(String::from("could not read /work/private-bundle.tar"));
+    let logs = crate::test_logs::capture(|| {
+        tick_step(&mut failure, "expire_job_replay", Err::<(), _>(error));
+    });
+    assert!(
+        !logs.iter().any(|line| line.contains("private-bundle.tar")),
+        "{logs:?}"
+    );
+    assert!(logs
+        .iter()
+        .any(|line| line.contains("message=job_tick_step_failed")
+            && line.contains("step=\"expire_job_replay\"")
+            && line.contains("PermissionDenied")));
+    assert!(format!("{:#}", failure.unwrap()).contains("private-bundle.tar"));
+}
+
+#[test]
+fn job_error_cause_reports_session_refusal_without_context() {
+    let path = "/work/private-bundle.tar";
+    let error = anyhow::anyhow!("could not read {path}");
+    assert_eq!(error_cause(&error), "host error");
+    assert_eq!(
+        error_cause(&error.context(SessionRefusal::SpoolExceeded)),
+        "queued upload exceeds reserved spool"
+    );
+}
+
 #[tokio::test]
 async fn finished_job_drains_a_late_heartbeat_and_closes_tls_cleanly() {
     let (runtime, fake, _storage) = fixture();

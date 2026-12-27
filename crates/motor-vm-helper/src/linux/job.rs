@@ -1259,8 +1259,8 @@ impl LinuxJobs {
                 .open(group.join("cgroup.procs"))?;
             // The guest's serial console (kernel and systemd messages) is the
             // only record of why a VM halted or died. Keep it in the root-only
-            // boundary, outside the jail, until the VM ends; its tail then goes
-            // to the helper journal before the boundary is removed.
+            // boundary, outside the jail, until the VM ends. Only recognized
+            // events from its tail may outlive that boundary in the journal.
             let console = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1458,8 +1458,38 @@ fn log_console_tail(id: &str, boundary: &Path) {
     let _ = write_console_tail(id, boundary, &mut std::io::stderr().lock());
 }
 
-/// Preserve bounded exit evidence, re-redacting tagged runner messages even
-/// when a compromised guest bypasses the agent's console redactor.
+/// Even kernel messages can name a user program, a file or a command. Keep
+/// only the event, never the description that follows it. Console lines
+/// are for diagnosis only and never determine the job's outcome.
+fn kernel_event(line: &str) -> Option<String> {
+    let (time, message) = line.strip_prefix('[')?.split_once("] ")?;
+    let time = time.trim_start();
+    let (seconds, fraction) = time.split_once('.')?;
+    let seconds = seconds.parse::<u64>().ok()?;
+    if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    for (prefix, event) in [
+        ("Out of memory:", "out of memory"),
+        ("Memory cgroup out of memory:", "out of memory"),
+        ("Kernel panic - not syncing:", "kernel panic"),
+        ("reboot:", "reboot"),
+    ] {
+        if message.starts_with(prefix) {
+            return Some(event.into());
+        }
+    }
+    let (pid, left) = message
+        .strip_prefix("motor-runner (")?
+        .split_once(") used greatest stack depth: ")?;
+    let pid = pid.parse::<u32>().ok()?;
+    let left = left.strip_suffix(" bytes left")?.parse::<u32>().ok()?;
+    Some(format!(
+        "[{seconds}.{fraction}] motor-runner ({pid}) used greatest stack depth: {left} bytes left"
+    ))
+}
+
+/// Recheck the guest's own redaction before writing to the host journal.
 fn write_console_tail(
     id: &str,
     boundary: &Path,
@@ -1514,13 +1544,8 @@ fn write_console_tail(
             }
             continue;
         }
-        let line: String = line
-            .chars()
-            .take(300)
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect();
-        if !line.trim().is_empty() {
-            writeln!(output, "job {id} console: {line}")?;
+        if let Some(event) = kernel_event(line) {
+            writeln!(output, "job {id} console: {event}")?;
         }
     }
     Ok(())

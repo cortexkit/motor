@@ -390,6 +390,8 @@ impl Host {
     /// cost of a save follows the number of changed records, not the number
     /// of records the host holds.
     pub(crate) fn save(&mut self, mut next: Snapshot) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        self.scrub_accounting_at_save(&mut next);
         if next.accept_until_ms.is_some() && (next.draining || next.leases.open().next().is_none())
         {
             // Publish the last lease's end and the full drain in one durable write.

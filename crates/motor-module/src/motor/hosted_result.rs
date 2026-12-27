@@ -1081,6 +1081,14 @@ impl Motor {
     }
 
     pub(super) async fn hosted_result_status(&self, id: Uuid, now: u64) -> JobStatusReply {
+        // A probe can be scheduled before the submitter reserves its result
+        // stream. Starting a follower here would let Attach reach the runner
+        // before Run and permanently fence out the command it is asking about.
+        if self.storage.awaiting_hosted_run(id) {
+            return self
+                .last_hosted_reply(id)
+                .unwrap_or_else(|| empty_status(id));
+        }
         let (owner, elected) = self.ensure_hosted_result_entry(id, Some(now), None);
         let already_owned = !elected;
         {

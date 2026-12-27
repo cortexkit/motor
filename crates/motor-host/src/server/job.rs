@@ -106,14 +106,35 @@ impl Drop for LaunchSession {
     }
 }
 
+pub(super) fn error_cause(error: &anyhow::Error) -> String {
+    typed_error_cause(error)
+        .or_else(|| {
+            error
+                .downcast_ref::<SessionRefusal>()
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            let join = error.downcast_ref::<tokio::task::JoinError>()?;
+            Some(
+                if join.is_panic() {
+                    "task panicked"
+                } else {
+                    "task cancelled"
+                }
+                .to_owned(),
+            )
+        })
+        .unwrap_or_else(|| "host error".to_owned())
+}
+
 fn tick_step<T, E: Into<anyhow::Error>>(
     failure: &mut Option<anyhow::Error>,
-    step: &str,
+    step: &'static str,
     result: std::result::Result<T, E>,
 ) {
     if let Err(error) = result {
         let error = error.into();
-        tracing::warn!(step, %error, "job_tick_step_failed");
+        tracing::warn!(step, cause = %error_cause(&error), "job_tick_step_failed");
         failure.get_or_insert(error);
     }
 }
@@ -374,11 +395,11 @@ impl Runtime {
             if execution.ended {
                 if let Ok(stream) = self.job_stream(job) {
                     if let Err(error) = stream::publish_settlement(self, job, &stream) {
-                        tracing::warn!(jti = job, %error, "job_final_replay_unavailable");
+                        tracing::warn!(jti = job, cause = %error_cause(&error), "job_final_replay_unavailable");
                     } else if let Err(error) = self.expire_stream(job, &stream, unix_ms()) {
                         // The replay is open now; expiring its returned files
                         // later would mean opening it again.
-                        tracing::warn!(jti = job, %error, "job_replay_expiry_failed");
+                        tracing::warn!(jti = job, cause = %error_cause(&error), "job_replay_expiry_failed");
                     }
                 }
                 self.job_resources.release(job)?;
@@ -472,7 +493,7 @@ impl Runtime {
                         && self.host.lock().expect("host lock").snapshot.leases[job].delivered
                     {
                         if let Err(error) = self.resume_job_stream(&execution) {
-                            tracing::error!(jti = job, %error, "job_replay_resume_failed");
+                            tracing::error!(jti = job, cause = %error_cause(&error), "job_replay_resume_failed");
                         }
                     }
                 }
@@ -572,7 +593,7 @@ impl Runtime {
                     }
                 })();
                 if let Err(error) = result {
-                    tracing::debug!(jti = job, %error, "job_lifecycle_detached");
+                    tracing::debug!(jti = job, cause = %error_cause(&error), "job_lifecycle_detached");
                     std::thread::sleep(if ending && refused {
                         Duration::from_secs(1)
                     } else {
@@ -1923,7 +1944,7 @@ async fn failed<S: AsyncWrite + Unpin>(
         if !recorded {
             return Err(error);
         }
-        tracing::warn!(jti = claims.jti, %error, "job_stop_retry_pending");
+        tracing::warn!(jti = claims.jti, cause = %error_cause(&error), "job_stop_retry_pending");
     }
     // A channel failure after delivery is not proof the command did not run.
     // Wait for the helper receipt (or the first-gone evidence deadline).
@@ -2069,12 +2090,13 @@ fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str, step: &'
                     // which donor's cached commits the new disk inherited: the
                     // helper's durable forked flag still makes the runner remove
                     // the donor's job history on first boot.
-                    tracing::info!(jti = %job, step, donor_id = reply.donor_id,
+                    tracing::info!(jti = %job, step,
+                        donor_id = selected_position.map(|i| plan.request.donor_ids[i].as_str()),
                         candidate_count = plan.request.donor_ids.len(), ?selected_position,
                         size_rule = "size rule applied by the helper",
                         clone_elapsed_ms = elapsed_ms, committed = committed.is_ok(),
                         forked = true,
-                        error = ?committed.err(), "workspace_forked");
+                        cause = ?committed.as_ref().err().map(error_cause), "workspace_forked");
                 }
                 Err(error) => {
                     runtime
@@ -2085,7 +2107,7 @@ fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str, step: &'
                     tracing::info!(jti = %job, step, donor_ids = ?plan.request.donor_ids,
                         candidate_count = plan.request.donor_ids.len(),
                         size_rule = "size rule applied by the helper", clone_elapsed_ms = elapsed_ms,
-                         committed = false, %error, "workspace_fork_failed; using empty workspace");
+                         committed = false, cause = %error_cause(&error), "workspace_fork_failed; using empty workspace");
                 }
             }
         }
@@ -2096,7 +2118,7 @@ fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str, step: &'
             tracing::info!(jti = %job, step, "workspace_fork_unavailable; using empty workspace")
         }
         Err(error) => {
-            tracing::info!(jti = %job, step, %error, "workspace_fork_plan_failed; using empty workspace");
+            tracing::info!(jti = %job, step, cause = %error_cause(&error), "workspace_fork_plan_failed; using empty workspace");
         }
     }
 }
@@ -2139,11 +2161,11 @@ async fn copy_before_have(
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return,
             Ok(Err(error)) => {
-                tracing::info!(jti = %job, %error, "workspace_fork_before_have_stopped");
+                tracing::info!(jti = %job, cause = %error_cause(&error), "workspace_fork_before_have_stopped");
                 return;
             }
             Err(error) => {
-                tracing::error!(jti = %job, %error, "workspace_fork_before_have_panicked");
+                tracing::error!(jti = %job, cause = %error_cause(&error.into()), "workspace_fork_before_have_panicked");
                 return;
             }
         }
@@ -2400,10 +2422,10 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     if let Err(error) = result {
         if runtime.host.lock().expect("host lock").snapshot.leases[&claims.jti].delivered {
-            tracing::debug!(jti = claims.jti, %error, "job_caller_detached");
+            tracing::debug!(jti = claims.jti, cause = %error_cause(&error), "job_caller_detached");
             return Ok(ConnectionEnd::Disconnected);
         }
-        tracing::warn!(jti = claims.jti, %error, "job_boot_or_delivery_failed");
+        tracing::warn!(jti = claims.jti, cause = %error_cause(&error), "job_boot_or_delivery_failed");
         if let Some(refused) = error.downcast_ref::<SessionRefusal>() {
             let reason = refused.reason();
             let frame = refusal(&claims.jti, reason, &format!("{error:#}"));
