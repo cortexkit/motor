@@ -7888,7 +7888,8 @@ impl Runner {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "output job expired"))?;
             // A cancellation or deadline can claim finalization while the monitor
             // is reading the file. Only the finalizer may copy the suffix then.
-            if offset.is_some()
+            if job.durable_output
+                && offset.is_some()
                 && (job.terminal.is_some()
                     || (inner.finalizing.contains(&id) && !pass.recovering()))
             {

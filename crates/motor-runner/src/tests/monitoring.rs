@@ -326,6 +326,37 @@ fn stopped_unit_persists_missing_output_even_on_exit_zero() {
 }
 
 #[test]
+fn stopped_unit_does_not_append_late_monitor_bytes_after_recovery() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config.clone()).unwrap();
+    let id = running_record(&f, &runner);
+    let directory = config
+        .state_dir()
+        .join("sandboxes")
+        .join(id.to_string())
+        .join("output");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("stdout"), b"last\n").unwrap();
+    fs::write(directory.join("stderr"), b"").unwrap();
+    fs::write(directory.join("exit"), b"0\n").unwrap();
+    // The scheduler observed exit while the monitor was reading stdout.
+    // The finalizer now owns the tail of both logs.
+    runner
+        .finish_unobserved_unit(id, "unit already exited", true)
+        .unwrap();
+    let expected = (b"last\n".to_vec(), Vec::new());
+    assert_eq!(rewritten_replay(&runner, id), expected);
+    runner
+        .output_at(id, OutputStream::Stdout, b"last\n", Some(5))
+        .unwrap();
+    assert_eq!(rewritten_replay(&runner, id), expected);
+    drop(runner);
+    assert_eq!(rewritten_replay(&reopen(config), id), expected);
+}
+
+#[test]
 fn stopped_unit_recovers_stderr_when_stdout_will_not_fit() {
     let f = Fixture::new();
     let mut config = f.config();
