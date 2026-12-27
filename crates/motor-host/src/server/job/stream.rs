@@ -475,7 +475,7 @@ impl Runtime {
             Ok(store)
         })
         .map_err(|error| {
-            tracing::error!(jti = job, error = %format_args!("{error:#}"), "job_replay_quarantined");
+            tracing::error!(jti = job, cause = %error_cause(&error), "job_replay_quarantined");
             error.to_string()
         });
         let completion = match &store {
@@ -561,7 +561,7 @@ impl Runtime {
                     ))
             })();
             if let Err(error) = result {
-                tracing::warn!(jti = claims.jti, error = %format_args!("{error:#}"), "job_runner_channel_failed");
+                tracing::warn!(jti = claims.jti, cause = %error_cause(&error), "job_runner_channel_failed");
                 let timeout = match &runtime.host.lock().expect("host lock").settings {
                     crate::config::HostSettings::PerJob(s) => s.teardown_timeout_ms,
                     _ => unreachable!(),
@@ -571,10 +571,10 @@ impl Runtime {
                 super::runner_diagnostics::collect(runtime.control.clone(), &claims.jti, grace);
                 std::thread::sleep(grace.saturating_sub(began.elapsed()));
                 if let Err(error) = runtime.stop_job(&claims.jti, true, true) {
-                    tracing::error!(jti = claims.jti, %error, "job_teardown_failed");
+                    tracing::error!(jti = claims.jti, cause = %error_cause(&error), "job_teardown_failed");
                 }
                 if let Err(error) = publish_settlement(&runtime, &claims.jti, &stream) {
-                    tracing::error!(jti = claims.jti, %error, "job_settlement_replay_failed");
+                    tracing::error!(jti = claims.jti, cause = %error_cause(&error), "job_settlement_replay_failed");
                 }
             }
             stream.running.store(false, Ordering::Release);
@@ -858,7 +858,7 @@ async fn collect(
                     write_frame(&mut *write.lock().await, &json!({"type":"heartbeat"})).await;
                 guest_write_pending.set(false);
                 if let Err(error) = beat {
-                    tracing::info!(jti = claims.jti, %error, "guest_heartbeat_stopped");
+                    tracing::info!(jti = claims.jti, cause = %error_cause(&error), "guest_heartbeat_stopped");
                     heartbeats = false;
                 }
                 last_write = tokio::time::Instant::now();
@@ -1730,7 +1730,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                             tracing::info!(
                                 jti = claims.jti,
                                 clean = error.downcast_ref::<CleanClientEof>().is_some(),
-                                %error,
+                                cause = %error_cause(&error),
                                 "job_caller_input_closed"
                             );
                         }
