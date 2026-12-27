@@ -167,102 +167,107 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
         .cloned()
         .collect();
     for job in &jobs {
-        let lease = &next.leases[job];
-        let b = next.billing.entry(job.clone()).or_default();
-        if b.usage.is_some() {
-            continue;
-        }
-        if next
-            .per_job
-            .executions
-            .get(job)
-            .and_then(|e| e.evidence.as_ref())
-            .is_some_and(|e| e.usage_inputs.is_some())
+        finalize_ready_job(next, job, now_ms);
+    }
+}
+
+/// Computes usage for one ended lease from the observations still on record.
+pub(crate) fn finalize_ready_job(next: &mut Snapshot, job: &str, now_ms: u64) {
+    let lease = &next.leases[job];
+    let b = next.billing.entry(job.to_owned()).or_default();
+    if b.usage.is_some() {
+        return;
+    }
+    if next
+        .per_job
+        .executions
+        .get(job)
+        .and_then(|e| e.evidence.as_ref())
+        .is_some_and(|e| e.usage_inputs.is_some())
+    {
+        return;
+    }
+    let zero = next.zero_usage.get(job);
+    if b.terminal.is_none() && zero.is_none() {
+        return;
+    }
+    let observed_end = *b.ended_observed_ms.get_or_insert(now_ms);
+    let start = lease.started_at_ms.unwrap_or(observed_end);
+    let mut end = lease
+        .ended_at_ms
+        .unwrap_or(observed_end)
+        .min(start.saturating_add(lease.claims.max_s.saturating_mul(1000)));
+    if end < start || (!b.started_live && !b.terminal_live) {
+        end = start;
+    }
+    let outcome = if b.host_settled {
+        UsageOutcome::Lost
+    } else if lease.started_at_ms.is_none() {
+        UsageOutcome::Cancelled
+    } else if b.cancelled_at_cap
+        || b.terminal
+            .as_ref()
+            .is_some_and(|t| t["killed"] == "deadline")
+    {
+        UsageOutcome::Timeout
+    } else if b.terminal.as_ref().is_some_and(|t| t["killed"] == "cancel") {
+        UsageOutcome::Cancelled
+    } else {
+        match b
+            .terminal
+            .as_ref()
+            .and_then(|t| t["outcome"]["type"].as_str())
         {
-            continue;
+            // Windows preserves its unsigned exit status in a distinct wire variant.
+            Some("exit" | "windows_exit") => UsageOutcome::Exit,
+            Some("signal") => UsageOutcome::Signal,
+            _ => UsageOutcome::Cancelled,
         }
-        let zero = next.zero_usage.get(job);
-        if b.terminal.is_none() && zero.is_none() {
-            continue;
-        }
-        let observed_end = *b.ended_observed_ms.get_or_insert(now_ms);
-        let start = lease.started_at_ms.unwrap_or(observed_end);
-        let mut end = lease
-            .ended_at_ms
-            .unwrap_or(observed_end)
-            .min(start.saturating_add(lease.claims.max_s.saturating_mul(1000)));
-        if end < start || (!b.started_live && !b.terminal_live) {
-            end = start;
-        }
-        let outcome = if b.host_settled {
-            UsageOutcome::Lost
-        } else if lease.started_at_ms.is_none() {
-            UsageOutcome::Cancelled
-        } else if b.cancelled_at_cap
-            || b.terminal
-                .as_ref()
-                .is_some_and(|t| t["killed"] == "deadline")
-        {
-            UsageOutcome::Timeout
-        } else if b.terminal.as_ref().is_some_and(|t| t["killed"] == "cancel") {
-            UsageOutcome::Cancelled
+    };
+    let usage = Usage {
+        job_id: job.to_owned(),
+        vcpus: lease.claims.vcpus,
+        started_at_ms: start,
+        ended_at_ms: end,
+        mem_peak_mib: lease.started_at_ms.and(b.mem_peak_mib),
+        egress_bytes: None,
+        outcome,
+        mem_working_peak_mib: if next.per_job.executions.contains_key(job) {
+            Some(b.mem_working_peak_mib)
         } else {
-            match b
-                .terminal
-                .as_ref()
-                .and_then(|t| t["outcome"]["type"].as_str())
-            {
-                // Windows preserves its unsigned exit status in a distinct wire variant.
-                Some("exit" | "windows_exit") => UsageOutcome::Exit,
-                Some("signal") => UsageOutcome::Signal,
-                _ => UsageOutcome::Cancelled,
+            lease.started_at_ms.and(b.mem_working_peak_mib).map(Some)
+        },
+        mem_over_mib_ms: if next.per_job.executions.contains_key(job)
+            && lease.claims.mem_burst_mib.is_some()
+        {
+            Some(
+                b.terminal
+                    .as_ref()
+                    .and_then(|t| t["mem_over_mib_ms"].as_u64()),
+            )
+        } else {
+            None
+        },
+        oom_kill: b.terminal.as_ref().and_then(|terminal| {
+            match terminal["oom_kill"]["cause"].as_str() {
+                Some("job_limit") => Some(OomKill::JobLimit),
+                Some("host_pressure") => Some(OomKill::HostPressure),
+                Some("host_oom") => Some(OomKill::HostOom),
+                _ => None,
             }
-        };
-        let usage = Usage {
-            job_id: job.clone(),
-            vcpus: lease.claims.vcpus,
-            started_at_ms: start,
-            ended_at_ms: end,
-            mem_peak_mib: lease.started_at_ms.and(b.mem_peak_mib),
-            egress_bytes: None,
-            outcome,
-            mem_working_peak_mib: if next.per_job.executions.contains_key(job) {
-                Some(b.mem_working_peak_mib)
-            } else {
-                lease.started_at_ms.and(b.mem_working_peak_mib).map(Some)
-            },
-            mem_over_mib_ms: if next.per_job.executions.contains_key(job)
-                && lease.claims.mem_burst_mib.is_some()
-            {
-                Some(
-                    b.terminal
-                        .as_ref()
-                        .and_then(|t| t["mem_over_mib_ms"].as_u64()),
-                )
-            } else {
-                None
-            },
-            oom_kill: b.terminal.as_ref().and_then(|terminal| {
-                match terminal["oom_kill"]["cause"].as_str() {
-                    Some("job_limit") => Some(OomKill::JobLimit),
-                    Some("host_pressure") => Some(OomKill::HostPressure),
-                    Some("host_oom") => Some(OomKill::HostOom),
-                    _ => None,
-                }
-            }),
-        };
-        let billed = u64::from(usage.vcpus)
-            .saturating_mul(end.saturating_sub(start))
-            .min(
-                u64::from(usage.vcpus)
-                    .saturating_mul(lease.claims.max_s.max(10))
-                    .saturating_mul(1000),
-            );
-        b.hosted_terminal = Some(json!({"type":"hosted_terminal", "job_id":job,
+        }),
+    };
+    let billed = u64::from(usage.vcpus)
+        .saturating_mul(end.saturating_sub(start))
+        .min(
+            u64::from(usage.vcpus)
+                .saturating_mul(lease.claims.max_s.max(10))
+                .saturating_mul(1000),
+        );
+    b.hosted_terminal = Some(json!({"type":"hosted_terminal", "job_id":job,
             "placement":format!("first_party/{}", lease.claims.placement.host),
             "billed_vcpu_ms":billed, "max_runtime_s":lease.claims.max_s}));
-        b.usage = Some(usage);
-    }
+    b.usage = Some(usage);
 }
 
 impl Host {
@@ -283,6 +288,8 @@ impl Host {
             .max(now_ms.saturating_mul(1000));
         crate::state::settlement::bound_unobserved_jobs(&mut next, self.prior_alive_ms, now_ms);
         let unrecorded = end_unrecorded_usage(&mut next, now_ms);
+        #[cfg(target_os = "linux")]
+        self.scrub_accounting_at_start(&mut next);
         self.save(next)?;
         if unrecorded > 0 {
             tracing::warn!(jobs = unrecorded, "usage_report_end_assumed_at_start");
