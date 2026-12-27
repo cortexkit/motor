@@ -30,6 +30,7 @@ fn busy_platform_is_healthy_without_host_telemetry() {
     cache.jobs = Some(json!({"linux": {"waiting_for_capacity": 1}}));
     let report = cache.report(now);
     assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.summary, None);
     assert!(report.detail.as_ref().unwrap().contains("linux: busy"));
     let metrics = report.metrics.unwrap();
     assert_eq!(metrics["platforms"]["linux"]["status"], "busy (queueing)");
@@ -462,103 +463,104 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
         HealthStatus::Degraded,
         HealthStatus::Failing,
     );
-    for (state, report, status, says) in [
+    let not_started = "Remote Builds isn't ready, so no build can start. \
+                       If this stays so, run `ck module restart motor`";
+    let no_check = "Remote Builds can't check your sign-in. Check your network. \
+                    If this stays so, run `ck module restart motor`";
+    let signed_out = "Builds need a CortexKit account. Sign in with `ck account login`";
+    let no_broker = "The build servers can't be reached, so no new build can start. \
+                     Check your network; Remote Builds keeps trying";
+    for (state, report, status, expected_summary) in [
         (
             "waits for settings",
             refused("waiting for settings from the daemon"),
             not_ready,
-            "isn't ready",
+            not_started,
         ),
         (
             "storage held",
             refused("storage_lease_busy"),
             not_ready,
-            "ck module restart motor",
+            not_started,
         ),
         (
             "first check",
             fresh.report(start),
             ok,
-            "checking your sign-in",
+            "Remote Builds is checking your sign-in. That takes less than a minute",
         ),
-        (
-            "checks fail",
-            failing.report(start),
-            degraded,
-            "can't check your sign-in",
-        ),
+        ("checks fail", failing.report(start), degraded, no_check),
         (
             "checks stopped",
             stalled.report(start + STALE_AFTER),
             degraded,
-            "can't check your sign-in",
+            no_check,
         ),
         (
             "signed out",
             checked("auth_required", None, None),
             ok,
-            "ck account login",
+            signed_out,
         ),
         (
             "no sign-in yet",
             checked("not_found", None, None),
             ok,
-            "ck account login",
+            signed_out,
         ),
         (
             "sign-in refused",
             checked("ok", Some(403), None),
             ok,
-            "ck account login",
+            signed_out,
         ),
         (
             "vault locked",
             checked("vault_locked", None, None),
             ok,
-            "ck auth unlock",
+            "No build can start, because the vault is locked since this computer started. \
+             Run `ck auth unlock`",
         ),
         (
             "no account service",
             checked("transient", None, None),
             ok,
-            "account service can't be reached",
+            "The account service can't be reached, so no new build can start. \
+             Check your network; Remote Builds keeps trying",
         ),
-        (
-            "no broker",
-            checked("ok", None, None),
-            ok,
-            "build servers can't be reached",
-        ),
+        ("no broker", checked("ok", None, None), ok, no_broker),
         (
             "broker fault",
             checked("ok", Some(503), None),
             ok,
-            "build servers can't be reached",
+            no_broker,
         ),
         (
             "not enabled",
             checked("ok", Some(200), Some(false)),
             ok,
-            "isn't enabled",
+            "This account isn't enabled for Remote Builds. \
+             To use another CortexKit account, run `ck account login`",
         ),
         (
             "too old",
             checked("client_too_old", None, None),
             ok,
-            "ck upgrade",
+            "No build can start, because Remote Builds is too old for the build servers. \
+             Run `ck upgrade`",
         ),
         (
             "clock",
             checked("clock_behind", Some(200), Some(true)),
             ok,
-            "clock is behind",
+            "No build can start, because this computer's clock is behind. Set it to the right time",
         ),
     ] {
         assert_eq!(report.status, status, "{state}");
         let summary = report
             .summary
             .unwrap_or_else(|| panic!("no sentence: {state}"));
-        assert!(summary.contains(says), "{state}: {summary}");
+        assert_eq!(summary, expected_summary, "{state}");
         // The service drops a sentence that breaks these rules.
         assert!(summary.chars().count() <= 200, "{state}: {summary}");
         assert!(!summary.contains(['{', '[', '\n']), "{state}: {summary}");

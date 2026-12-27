@@ -182,6 +182,23 @@ mod tests {
     use cortexkit_doctor::CheckOutput;
     use cortexkit_test_support::ScratchDir;
 
+    const EPOCH: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn assert_finding(finding: &Finding, id: &str, severity: Severity, summary: &str) {
+        assert_eq!(finding.id().as_str(), id);
+        assert_eq!(finding.severity(), severity, "{id}");
+        assert_eq!(finding.summary(), summary, "{id}");
+    }
+
+    fn write_checkpoint(store: &Path, version: u8) {
+        let checkpoint = serde_json::json!({
+            "jobs": {},
+            "snapshots": {},
+            "_journal": {"version": version, "epoch": EPOCH, "seq": 0},
+        });
+        fs::write(store.join("state.json"), checkpoint.to_string()).unwrap();
+    }
+
     #[test]
     fn disk_warning_uses_available_bytes_and_the_nearest_existing_directory() {
         let data = ScratchDir::new("motor-doctor-disk");
@@ -192,13 +209,16 @@ mod tests {
             Ok(123)
         })
         .unwrap();
-        assert_eq!(
-            findings
-                .iter()
-                .map(|finding| finding.id().as_str())
-                .collect::<Vec<_>>(),
-            ["store.missing", "disk.low_space"]
+        let [missing, warning] = findings.as_slice() else {
+            panic!("expected a missing store and low disk space: {findings:?}")
+        };
+        assert_finding(
+            missing,
+            "store.missing",
+            Severity::Info,
+            "Remote Builds hasn't started on this computer yet, so there's nothing to check.",
         );
+        assert_eq!(warning.id().as_str(), "disk.low_space");
 
         let store = data.join(STORE);
         fs::create_dir_all(&store).unwrap();
@@ -211,8 +231,13 @@ mod tests {
         let [warning] = findings.as_slice() else {
             panic!("expected one warning: {findings:?}")
         };
-        assert_eq!(warning.id().as_str(), "disk.low_space");
-        assert_eq!(warning.severity(), Severity::Warning);
+        assert_finding(
+            warning,
+            "disk.low_space",
+            Severity::Warning,
+            "Less than 5 GB is free where Remote Builds keeps its files; \
+             uploads of large checkouts can fail until space is freed.",
+        );
         assert_eq!(
             warning.evidence()[0].value(),
             &store_path(&data.join(STORE))
@@ -241,42 +266,97 @@ mod tests {
 
         let data = ScratchDir::new("motor-doctor-missing-checkpoint");
         let store = data.join(STORE);
-        let found = || {
-            check(&data, |_| Ok(MIN_FREE_BYTES))
-                .unwrap()
-                .into_iter()
-                .map(|finding| {
-                    let [evidence] = finding.evidence() else {
-                        panic!("expected one path: {finding:?}")
-                    };
-                    let EvidenceValue::Path { path, .. } = evidence.value() else {
-                        panic!("expected a path: {finding:?}")
-                    };
-                    (finding.id().as_str().to_owned(), PathBuf::from(path))
-                })
-                .collect::<Vec<_>>()
+        let found = || check(&data, |_| Ok(MIN_FREE_BYTES)).unwrap();
+        let path = |finding: &Finding| {
+            let [evidence] = finding.evidence() else {
+                panic!("expected one path: {finding:?}")
+            };
+            let EvidenceValue::Path { path, .. } = evidence.value() else {
+                panic!("expected a path: {finding:?}")
+            };
+            PathBuf::from(path)
         };
         // A first start that failed leaves an empty segment and nothing else.
         fs::create_dir_all(&store).unwrap();
-        let segment =
-            store.join("journal-00000000-0000-4000-8000-000000000001-00000000000000000001.jsonl");
+        let segment = store.join(format!("journal-{EPOCH}-00000000000000000001.jsonl"));
         fs::write(&segment, b"").unwrap();
         assert!(found().is_empty());
 
         fs::write(&segment, b"records").unwrap();
-        assert_eq!(
-            found(),
-            [("store.checkpoint_missing".to_owned(), store.clone())]
+        let [missing]: [Finding; 1] = found().try_into().unwrap();
+        assert_finding(
+            &missing,
+            "store.checkpoint_missing",
+            Severity::Error,
+            "Remote Builds lost the main file of its job store and no longer knows this computer's earlier jobs. \
+             At its next start it keeps what is left in another folder and begins a new store.",
         );
+        assert_eq!(path(&missing), store);
 
         drop(Storage::open(&store).unwrap());
-        let [(id, kept)]: [(String, PathBuf); 1] = found().try_into().unwrap();
-        assert_eq!(id, "store.records_kept");
+        let [kept]: [Finding; 1] = found().try_into().unwrap();
+        assert_finding(
+            &kept,
+            "store.records_kept",
+            Severity::Warning,
+            "Remote Builds lost its job store's main file and began a new store, so it no longer knows this computer's earlier jobs. \
+             What was left is in the named folder, which you can delete.",
+        );
+        let kept = path(&kept);
         assert_eq!(
             fs::read(kept.join(segment.file_name().unwrap())).unwrap(),
             b"records"
         );
         fs::remove_dir_all(kept).unwrap();
         assert!(found().is_empty());
+    }
+
+    #[test]
+    fn a_bad_checkpoint_or_corrupt_journal_makes_the_store_unreadable() {
+        let data = ScratchDir::new("motor-doctor-unreadable");
+        let store = data.join(STORE);
+        fs::create_dir_all(&store).unwrap();
+        let assert_unreadable = |expected_reason: &str| {
+            let findings = check(&data, |_| Ok(MIN_FREE_BYTES)).unwrap();
+            let [finding]: [Finding; 1] = findings.try_into().unwrap();
+            assert_finding(
+                &finding,
+                "store.unreadable",
+                Severity::Error,
+                "Remote Builds can't open its job store, so it won't start; \
+                 send a doctor report so it can be recovered without losing running jobs.",
+            );
+            let [_, reason] = finding.evidence() else {
+                panic!("expected store and reason evidence: {finding:?}")
+            };
+            assert_eq!(reason.name(), "reason");
+            assert_eq!(reason.value(), &EvidenceValue::Code(expected_reason.into()));
+        };
+
+        fs::write(store.join("state.json"), b"not JSON").unwrap();
+        assert_unreadable("checkpoint_not_json");
+
+        write_checkpoint(&store, FORMAT_VERSION);
+        // A bad frame must have bytes after it, or it is treated as an interrupted append.
+        let segment = store.join(format!("journal-{EPOCH}-00000000000000000001.jsonl"));
+        fs::write(segment, b"corrupt frame\nnext frame\n").unwrap();
+        assert_unreadable("journal_corrupt");
+    }
+
+    #[test]
+    fn a_checkpoint_written_by_a_newer_program_requires_an_upgrade() {
+        let data = ScratchDir::new("motor-doctor-newer");
+        let store = data.join(STORE);
+        fs::create_dir_all(&store).unwrap();
+        write_checkpoint(&store, FORMAT_VERSION + 1);
+        let findings = check(&data, |_| Ok(MIN_FREE_BYTES)).unwrap();
+        let [finding]: [Finding; 1] = findings.try_into().unwrap();
+        assert_finding(
+            &finding,
+            "store.newer_than_program",
+            Severity::Error,
+            "Remote Builds' job store was written by a newer build, so this build won't start on it. \
+             Run `ck upgrade` to install the newest release.",
+        );
     }
 }
