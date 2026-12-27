@@ -658,7 +658,10 @@ fn local_enrollment_endpoint(config: &Config, text: &str) -> Result<enroll::Enro
 }
 
 fn log_tick_failure(error: &anyhow::Error) {
-    tracing::error!(detail = %format!("{error:#}"), "host_tick_failed");
+    // The failed step may return an error that quotes the guest, even if
+    // the step's own log entry reported only the error class.
+    let report = motor_host::server::describe_close(error);
+    tracing::error!(detail = %report.cause, "host_tick_failed");
 }
 
 #[cfg(test)]

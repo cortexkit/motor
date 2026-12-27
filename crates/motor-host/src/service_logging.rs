@@ -273,6 +273,24 @@ mod tests {
     }
 
     #[test]
+    fn tick_log_keeps_the_error_class_without_guest_text() {
+        let stderr = Capture::default();
+        let _guard =
+            tracing::subscriber::set_default(LineSubscriber::new("[motor-host]", stderr.clone()));
+        let error = anyhow::Error::new(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "read /private-project/answer.txt",
+        ))
+        .context("copying the private-project result");
+        crate::log_tick_failure(&error);
+        let log = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("host_tick_failed"), "{log}");
+        assert!(!log.contains("private-project"), "{log}");
+        assert!(!log.contains("answer.txt"), "{log}");
+        assert!(log.contains("eof"), "{log}");
+    }
+
+    #[test]
     fn service_log_initialization_adds_timestamp() {
         let scratch = cortexkit_test_support::ScratchDir::new("motor-host-service-log-timestamp");
         let path = scratch.path().join("motor-host.log");
