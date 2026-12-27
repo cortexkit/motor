@@ -668,10 +668,10 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, end_ms: u64, no
     let peak = sample.and_then(|s| s.mem_working_peak_mib);
     let over = sample.and_then(|s| s.mem_over_mib_ms).unwrap_or(None);
     let claims = &next.leases[job].claims;
-    let Some(limit) = memory_limit_mib(claims) else {
+    if memory_limit_mib(claims).is_none() {
         settle_failure(next, job, end_ms, now_ms);
         return;
-    };
+    }
     let burst = claims.mem_burst_mib.is_some();
     let b = next.billing.entry(job.into()).or_default();
     b.terminal = Some(
@@ -681,11 +681,9 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, end_ms: u64, no
     if !burst {
         fields.remove("mem_over_mib_ms");
     }
-    // The mem_* fields above are the runner-to-host names that billing reads.
-    // Callers decode the shared terminal record, whose memory fields have
-    // their own names; set them too, as the runner does on its own terminals,
-    // so a caller killed for host memory still sees its limit and peak.
-    fields.insert("memory_stated_mib".into(), limit.into());
+    // Report the same reservation as the runner. Burst raises the enforced
+    // limit, not the memory reserved for the job. Billing reads mem_* above.
+    fields.insert("memory_stated_mib".into(), claims.mem_mib.into());
     if let Some(peak) = peak {
         fields.insert("memory_peak_working_mib".into(), peak.into());
     }

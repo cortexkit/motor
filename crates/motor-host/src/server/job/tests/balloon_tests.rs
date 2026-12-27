@@ -235,11 +235,13 @@ fn working_set_heavy_vm_stops_after_timeout_with_durable_host_pressure() {
     assert!(matches!(e.winner, Some(Winner::HostStop)));
     let terminal = host.snapshot.billing[JOB].terminal.clone().unwrap();
     assert_eq!(terminal["oom_kill"]["cause"], "host_pressure");
-    // What a caller decodes: the shared record keeps the kill cause and the
-    // memory the job ran with, not only the billing-side field names.
+    // The caller needs the reservation for sizing the next job, not the
+    // higher limit that includes memory available only when the server has room.
     let record: motor_protocol::TerminalRecord = serde_json::from_value(terminal).unwrap();
     assert_eq!(record.oom_kill().map(|k| k.cause()), Some("host_pressure"));
-    assert_eq!(record.memory_stated_mib(), Some(150));
+    let claims = &host.snapshot.leases[JOB].claims;
+    assert_eq!(motor_lease::memory_limit_mib(claims), Some(150));
+    assert_eq!(record.memory_stated_mib(), Some(100));
     assert!(
         host.snapshot.per_job.disks[&host.snapshot.per_job.executions[JOB].disk_id].quarantined
     );

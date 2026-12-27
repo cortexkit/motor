@@ -846,6 +846,11 @@ fn receipt_is_the_only_oom_evidence_and_never_corrects_an_earlier_usage() {
             }
         );
         assert_eq!(usage.oom_kill, (count > 0).then_some(OomKill::HostOom));
+        if count > 0 {
+            let terminal = host.snapshot.billing[JOB].terminal.as_ref().unwrap();
+            assert_eq!(terminal["memory_stated_mib"], 100);
+            assert!(terminal.get("memory_peak_working_mib").is_none());
+        }
         // Lost or killed, a job is billed up to when the host settled it, never
         // for its whole requested runtime.
         assert_eq!(usage.ended_at_ms, 500);
@@ -948,6 +953,11 @@ fn pressure_terminal_uses_latest_sample_and_unobserved_results_are_null() {
         assert_eq!(usage.mem_working_peak_mib, Some(sampled.then_some(120)));
         assert_eq!(usage.mem_over_mib_ms, Some(sampled.then_some(1000)));
         let terminal = b.terminal.as_ref().unwrap();
+        assert_eq!(terminal["memory_stated_mib"], 100);
+        assert_eq!(
+            terminal.get("memory_peak_working_mib"),
+            sampled.then_some(&json!(120))
+        );
         serde_json::from_value::<motor_protocol::Frame>(terminal.clone()).unwrap();
         assert_eq!(terminal["outcome"]["type"], "signal");
         assert!(terminal["workspace_changes"].is_null());

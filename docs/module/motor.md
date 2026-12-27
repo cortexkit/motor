@@ -268,7 +268,9 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **Read-only source.** Your source files are sealed against edits, and `.git` is read-only. Build output, temporary files and new files are writable. A tracked file you name in `return_paths` is writable, so a job can update it and send it back.
 - **Network.** With internet access, which is the default, a job can open connections to public IPv4 addresses only. Private and local network ranges and the server itself stay unreachable, inbound connections are dropped, and DNS uses a fixed resolver. An offline job can use loopback only and gets `CARGO_NET_OFFLINE=true`. See [Let a job use the internet](#let-a-job-use-the-internet) for when a job is offline.
 - **CPUs.** `--vcpus` reserves CPUs; the command can't use more than it reserved.
-- **Memory.** A job can ask for memory in whole GiB, unless you turn off [`/memory_sizes`](#/memory_sizes). A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed. `ck motor run` ends with a line that names the most the job used, for example "used at most 4.2 of 16 GiB of memory". Asking for much more than that makes a job wait longer for a server.
+- **Memory.** `--memory` requests a reservation in whole GiB. A server may let a job use extra memory when available. If the server runs short, it can stop the job before the job reaches its own limit.
+  - `ck motor run` reports the highest working memory it observed and the reservation, for example `peak memory observed: 17.5 GiB; reserved: 16 GiB`. The peak includes extra memory the job used. The reservation does not.
+  - Use the observed peak to size the next job. Asking for much more can make it wait longer. A request that no server can meet is refused before the job starts.
 - **Timeout.** The timeout counts from the moment the command starts. When it runs out, the whole job is stopped.
 - **Disk.** The checkout and everything the job writes share one disk: 96 GiB on the build servers, where it stays for the checkout's next job, and about 68 GiB on an overflow sandbox. If the disk fills up, even the last lines of output can be missing. Check the warning at the end of `ck motor run`. Build fewer targets at once, or leave out Rust's debug data with `CARGO_PROFILE_DEV_DEBUG=0`.
 
@@ -420,7 +422,7 @@ With Settings protection on, enabling this setting needs your approval. Only off
 
 ### `/memory_sizes`
 
-Lets Linux, Windows and macOS jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, and a size no server can hold is refused before start. On Windows it asks for a host whose VM meets the requested size. On macOS, a request may ask for up to 6144 MiB and uses the fixed-size VM. When it is off, a job that names a size is refused before start, and the refusal names this setting.
+Lets Linux, Windows and macOS jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size is a requested reservation, not the job's hard limit. A size no server can hold is refused before start. On Windows it asks for a host whose VM meets the requested size. On macOS, a request may ask for up to 6144 MiB and uses the fixed-size VM. When it is off, a job that names a size is refused before start, and the refusal names this setting.
 
 Default: `true`.
 
@@ -458,7 +460,7 @@ Main options:
 
 - `--platform linux|windows|macos`: where to run. Default `linux`.
 - `--vcpus N`: vCPUs to reserve. Default: the runner's default.
-- `--memory N`: memory in GiB. On Linux, the job's memory limit; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Refused if you turned off [`/memory_sizes`](#/memory_sizes).
+- `--memory N`: memory in GiB. On Linux, the amount to reserve; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Refused if you turned off [`/memory_sizes`](#/memory_sizes).
 - `--timeout SECONDS`: stop the command after this long. Default 3600, at most 7200, or lower if [`/direct_exec_max_timeout_secs`](#/direct_exec_max_timeout_secs) says so.
 - `--net`: ask for outbound internet access (Linux only). Needed only if [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) is off. Refused if [`/network_routing`](#/network_routing) is off. Leaving it out doesn't make a job offline.
 - `--cwd PATH`: the folder to run in. Its Git checkout is the one sent. Default: the current folder.

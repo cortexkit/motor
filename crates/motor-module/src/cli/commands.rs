@@ -155,7 +155,7 @@ const COMMANDS: &[Spec] = &[
         motor: true,
         options: &[
             value(O::Vcpus, "--vcpus", "N", "vCPUs to reserve (the runner's default when omitted)"),
-            value(O::Memory, "--memory", "N", "Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. macOS: up to 6 GiB; always reserves the 6 GiB VM."),
+            value(O::Memory, "--memory", "N", "Linux: memory to reserve in GiB (server default if omitted). The job may use extra memory when available. Windows: minimum job VM size in GiB. macOS: up to 6 GiB; always reserves the 6 GiB VM."),
             value(O::Platform, "--platform", "NAME", "linux (default), windows or macos"),
             flag(O::Net, "--net", "request outbound IPv4 internet for a Linux job; without this flag, use the Remote Builds settings"),
             value(O::Sibling, "--sibling", "PATH", "also send this sibling repository (repeatable)"),

@@ -883,9 +883,10 @@ VM. A suitable host that is busy is a reason to wait. The Run frame's
 The per-job Linux VM caps the job's whole memory cgroup at the broker-signed
 memory plus any signed burst. Reclaimable file cache is reclaimed before a
 process is killed, so size the job by its working set: heap, shared memory and
-kernel memory. Job results
-report this peak as `memory_peak_working_mib` and the enforced figure as
-`memory_stated_mib`, when available. A job killed at its own limit reports
+kernel memory. Job results report the highest sample as `memory_peak_working_mib`
+and the reservation **without** burst as `memory_stated_mib`, when available.
+This applies even when the server stops the job under memory pressure.
+A job killed at its own limit reports
 `oom_kill` with `cause: job_limit`, so the caller knows to state a larger size.
 Memory fields are preserved on delivery, status and attach; unknown values are
 omitted. See [job-isolation.md](job-isolation.md#7-limits) for the limits on other
@@ -1155,8 +1156,9 @@ contents is left alone, unless the job changed its executable bit. Tests: `cli_r
 `cli_return_of_a_file_that_became_executable_sets_the_bit`
 (`crates/motor-module/src/cli/return_tests.rs`).
 
-`--memory N`: Refused if `memory_sizes` is off. On Linux, it requests a job memory limit
-in GiB. On macOS and Windows, it requests a minimum VM size in GiB; the lease
+`--memory N`: Refused if `memory_sizes` is off. On Linux, it requests a memory
+reservation in GiB. The server may allow the job to use extra memory above that
+reservation. On macOS and Windows, it requests a minimum VM size in GiB; the lease
 uses the corresponding size from the table above. Without the flag, the
 platform's default applies.
 

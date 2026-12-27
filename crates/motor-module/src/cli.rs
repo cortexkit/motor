@@ -2037,20 +2037,16 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
     exit_code(terminal)
 }
 
-/// The job's highest memory use, shown after every job: a caller that asks for
-/// far more than it needs waits longer for a server and can't know it otherwise.
+/// A sampled peak can exceed the reservation when the server allows a burst.
 fn memory_use(terminal: &TerminalRecord) -> String {
     let Some(peak) = terminal.memory_peak_working_mib() else {
         return String::new();
     };
-    let peak = peak as f64 / 1024.0;
-    terminal.memory_stated_mib().map_or_else(
-        || format!(", used at most {peak:.1} GiB of memory"),
-        |stated| {
-            let stated = stated as f64 / 1024.0;
-            format!(", used at most {peak:.1} of {stated} GiB of memory")
-        },
-    )
+    let mut line = format!(", peak memory observed: {:.1} GiB", peak as f64 / 1024.0);
+    if let Some(reserved) = terminal.memory_stated_mib() {
+        line.push_str(&format!("; reserved: {} GiB", reserved as f64 / 1024.0));
+    }
+    line
 }
 
 /// Why the server stopped a job for memory when the job itself could not say:
@@ -2067,9 +2063,11 @@ fn memory_kill_message(terminal: &TerminalRecord) -> Option<String> {
         terminal.memory_peak_working_mib(),
         terminal.memory_stated_mib(),
     ) {
-        (Some(peak), Some(stated)) => format!(" (peak {peak} MiB, {stated} MiB stated)"),
-        (Some(peak), None) => format!(" (peak {peak} MiB)"),
-        (None, Some(stated)) => format!(" ({stated} MiB stated)"),
+        (Some(peak), Some(reserved)) => {
+            format!(" (peak memory observed: {peak} MiB; reserved: {reserved} MiB)")
+        }
+        (Some(peak), None) => format!(" (peak memory observed: {peak} MiB)"),
+        (None, Some(reserved)) => format!(" (reserved: {reserved} MiB)"),
         (None, None) => String::new(),
     };
     Some(match cause {
@@ -3656,11 +3654,11 @@ mod tests {
     }
 
     #[test]
-    fn help_describes_the_memory_limit() {
+    fn help_distinguishes_the_linux_memory_reservation_from_the_limit() {
         let help = Command::Run.help();
         assert!(help.contains("\n  --memory N  "));
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--memory N Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. macOS: up to 6 GiB; always reserves the 6 GiB VM."));
+        assert!(help.contains("--memory N Linux: memory to reserve in GiB (server default if omitted). The job may use extra memory when available. Windows: minimum job VM size in GiB. macOS: up to 6 GiB; always reserves the 6 GiB VM."));
     }
 
     #[test]
@@ -3847,11 +3845,11 @@ mod tests {
         for (cause, line) in [
             (
                 "host_pressure",
-                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak 6486 MiB, 6144 MiB stated); rerun it as is\n"),
+                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak memory observed: 6486 MiB; reserved: 6144 MiB); rerun it as is\n"),
             ),
             (
                 "host_oom",
-                format!("ck motor run: job_id={id} was killed by the server's out-of-memory killer, not by its own limit (peak 6486 MiB, 6144 MiB stated); rerun it as is\n"),
+                format!("ck motor run: job_id={id} was killed by the server's out-of-memory killer, not by its own limit (peak memory observed: 6486 MiB; reserved: 6144 MiB); rerun it as is\n"),
             ),
             ("job_limit", String::new()),
         ] {
@@ -4592,10 +4590,10 @@ mod hosted_cli_tests {
         let terminal = || TerminalRecord::new(Uuid::now_v7(), Outcome::Exit { code: 0 }, 0, 0, 0);
         assert_eq!(memory_use(&terminal()), "");
         let used = || terminal().with_memory_peak_working_mib(4300);
-        assert_eq!(memory_use(&used()), ", used at most 4.2 GiB of memory");
+        assert_eq!(memory_use(&used()), ", peak memory observed: 4.2 GiB");
         assert_eq!(
             memory_use(&used().with_memory_stated_mib(16384)),
-            ", used at most 4.2 of 16 GiB of memory"
+            ", peak memory observed: 4.2 GiB; reserved: 16 GiB"
         );
     }
 
@@ -4615,7 +4613,9 @@ mod hosted_cli_tests {
             ),
         ] {
             let id = Uuid::now_v7();
-            let terminal = TerminalRecord::new(id, Outcome::Exit { code: 23 }, 0, 0, 0);
+            let terminal = TerminalRecord::new(id, Outcome::Exit { code: 23 }, 0, 0, 0)
+                .with_memory_peak_working_mib(17962)
+                .with_memory_stated_mib(16384);
             let mut record = serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap();
             record["hosted"] = serde_json::to_value(crate::HostedJobState {
                 billed_vcpu_ms: billed,
@@ -4654,7 +4654,13 @@ mod hosted_cli_tests {
             )
             .await;
             assert_eq!(code, 23);
-            assert!(String::from_utf8(err).unwrap().contains(expected));
+            let err = String::from_utf8(err).unwrap();
+            assert!(
+                err.contains(&format!(
+                    "{expected}, peak memory observed: 17.5 GiB; reserved: 16 GiB"
+                )),
+                "{err}"
+            );
         }
     }
 

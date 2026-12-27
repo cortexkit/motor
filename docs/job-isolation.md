@@ -1071,16 +1071,18 @@ For Windows, see [windows-jobs.md](windows-jobs.md).
 run on more CPUs than it reserved. See [scheduling.md](scheduling.md) for how
 CPUs are chosen. Test: `systemd_job_command_enforces_recorded_cpu_set_and_memory`.
 
-7.2. In a hosted server VM, `MemoryMax=` is the host-verified lease's `mem_mib`,
-not a caller-controlled request field. Without host memory metadata, the runner
+7.2. In a hosted server VM, `MemoryMax=` is the host-verified lease's `mem_mib`
+plus `mem_burst_mib` if present, not a caller-controlled request field.
+Without host memory metadata, the runner
 keeps the 3.5 GiB per vCPU rule with a 16 GiB floor. The ordinary Linux runner
 also keeps that rule; Boat, Windows and macOS limits are unchanged.
 
 The cap covers the job's whole memory cgroup, including its private `/dev/shm`
 tmpfs, whose size cap equals `MemoryMax`. Reclaimable file cache is reclaimed
 before a process is killed, so size jobs by the working set: heap, shared memory
-and kernel memory. Results report its peak as `memory_peak_working_mib` and the
-enforced figure as `memory_stated_mib` when known. A job killed at its own limit
+and kernel memory. Results report the highest sample as `memory_peak_working_mib`
+and the reservation (`mem_mib`, without burst) as `memory_stated_mib` when known.
+The same rule applies when the host stops the VM. A job killed at its own limit
 reports `oom_kill` with `cause: job_limit`, so the caller can state a larger size.
 The aggregate limit of `motor-jobs.slice`, which holds every job on the
 machine, still applies. For jobs whose lease allows
@@ -1091,6 +1093,9 @@ the job is still running makes the figure unknown instead. Tests:
 `systemd_job_command_enforces_recorded_cpu_set_and_memory`,
 `memory_max_scales_per_vcpu_with_a_sixteen_gib_floor`,
 `tenant_unit_uses_host_memory_and_keeps_other_target_limits`,
+`burst_job_record_preserves_attribution_and_job_local_limits_on_reopen`,
+`pressure_terminal_uses_latest_sample_and_unobserved_results_are_null`,
+`receipt_is_the_only_oom_evidence_and_never_corrects_an_earlier_usage`,
 `overage_ends_at_last_observation_when_cgroup_is_gone`,
 `overage_ignores_cgroup_absence_before_first_observation`,
 `overage_distinguishes_unmeasured_zero_gaps_and_saturates_safe_integers`,
