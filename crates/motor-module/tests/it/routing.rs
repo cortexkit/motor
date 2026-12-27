@@ -546,7 +546,7 @@ fn applied_capabilities_advertise_windows_with_hosted_builds() {
 }
 
 #[test]
-fn network_routing_defaults_off_and_omits_the_legacy_config_key() {
+fn network_routing_defaults_on_and_preserves_an_explicit_false() {
     let mut value = serde_json::to_value(Config {
         runner_instance: "network-config-test".into(),
         ..Config::default()
@@ -554,7 +554,7 @@ fn network_routing_defaults_off_and_omits_the_legacy_config_key() {
     .unwrap();
     assert!(value.get("network_routing").is_none());
     assert!(
-        !serde_json::from_value::<Config>(value.clone())
+        serde_json::from_value::<Config>(value.clone())
             .unwrap()
             .network_routing
     );
@@ -565,7 +565,7 @@ fn network_routing_defaults_off_and_omits_the_legacy_config_key() {
         let serialized = serde_json::to_value(config).unwrap();
         assert_eq!(
             serialized.get("network_routing"),
-            enabled.then_some(&json!(true))
+            (!enabled).then_some(&json!(false))
         );
     }
 }

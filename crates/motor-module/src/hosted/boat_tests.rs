@@ -425,7 +425,7 @@ impl Boat {
             runner_instance: "test".into(),
             broker_token_source: BrokerTokenSource::Fake,
             broker_url: Some(http.url.clone()),
-
+            linux_jobs_online_by_default: false,
             ..Config::default()
         };
         Self {
@@ -1222,6 +1222,7 @@ async fn no_capacity_broker() -> Http {
 fn broker_config(http: &Http) -> Config {
     Config {
         runner_instance: "test".into(),
+        linux_jobs_online_by_default: false,
         broker_url: Some(http.url.clone()),
         broker_token_source: BrokerTokenSource::Fake,
         ..Config::default()

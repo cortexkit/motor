@@ -24,6 +24,7 @@ fn motor(path: &Path, peer: ResubmitPeer) -> Motor {
     Motor::with_test_fixture_direct_route(
         Config {
             runner_instance: "test".into(),
+            network_routing: false,
             ..Config::default()
         },
         path,
@@ -496,6 +497,7 @@ async fn durability_before_runner_submission() {
     let motor = Motor::with_test_fixture_direct_route(
         Config {
             runner_instance: "test".into(),
+            network_routing: false,
             ..Config::default()
         },
         &root,

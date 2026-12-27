@@ -330,7 +330,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     );
     daemon.reply(corr, json!({"op":"config.declare"})).await;
 
-    daemon.deliver(json!({"admit_direct_exec":true}), 0).await;
+    daemon.deliver(json!({"admit_direct_exec":true,"network_routing":false,"linux_jobs_online_by_default":false}), 0).await;
     let (corr, update) = daemon.request("catalog.update").await;
     let provides = update["capabilities"]["provides"].as_array().unwrap();
     assert!(provides.contains(&json!(MEMORY_CAPABILITY)));
@@ -367,7 +367,13 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     assert!(retained.admit_direct_exec && retained.memory_sizes && !retained.network_routing);
 
     daemon.changed(2).await;
-    daemon.deliver(json!({"network_routing":true,"linux_jobs_online_by_default":true,"cancel_other_checkout_requires_force":false,"memory_sizes":false}), 2).await;
+    // Removing the two overrides must bring Linux jobs back online without a restart.
+    daemon
+        .deliver(
+            json!({"cancel_other_checkout_requires_force":false,"memory_sizes":false}),
+            2,
+        )
+        .await;
     let (corr, update) = daemon.request("catalog.update").await;
     let provides = update["capabilities"]["provides"].as_array().unwrap();
     assert!(provides.contains(&json!(NETWORK_CAPABILITY)));

@@ -45,7 +45,11 @@ async fn main() -> io::Result<()> {
         return Err(io::Error::other("probe requires a loopback SSH forward"));
     }
     let motor = Motor::with_operator_direct_probe(
-        Config::default(),
+        Config {
+            // The probe must use the same offline policy as overflow jobs.
+            network_routing: false,
+            ..Config::default()
+        },
         Path::new(&args[2]),
         Arc::new(Forward(address)),
     )?;

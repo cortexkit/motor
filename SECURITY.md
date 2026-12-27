@@ -37,10 +37,11 @@ private `/tmp` and devices, no new privileges and no capabilities.
 - **Other workspaces.** Only its own workspace and target are writable; sibling
   checkouts it asked for are read-only. Other callers' workspaces are not
   mounted.
-- **The network**, by default. The job has only its own loopback interface.
-  When outbound access is enabled on both client and runner and the job asks for
-  it, it can reach public IPv4 addresses only: not the host, its gateway,
-  private or link-local ranges, or anything else on the server's network.
+- **Private networks.** Linux jobs have outbound internet access by default.
+  They can reach public IPv4 addresses, not the host, its gateway, private or
+  link-local ranges, or other machines on the server's network. To limit jobs
+  to their own loopback interface, turn off
+  [`network_routing`](docs/module.md#linux-network-access).
 - **The shared caches.** The Cargo registry and Git sources are mounted
   read-only. A job reaches its account's remote compile cache through a socket
   and never sees the keys. It can only read, unless the account lets its jobs

@@ -568,19 +568,41 @@ async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
     let base = config(&h);
     let motor = test_motor(base.clone(), &scratch.0.join("state"), peer.clone()).unwrap();
 
-    for routing in [true, false] {
-        let motor = motor.with_request_config(Config {
-            network_routing: routing,
-            linux_jobs_online_by_default: true,
-            ..base.clone()
-        });
+    let settings = crate::managed_settings::Declaration::new(
+        scratch.0.join("motor.jsonc"),
+        &base.worktree_roots,
+    )
+    .unwrap();
+    for (saved, online) in [
+        (serde_json::json!({}), true),
+        (
+            serde_json::json!({"network_routing": true, "linux_jobs_online_by_default": false}),
+            false,
+        ),
+        (
+            serde_json::json!({"network_routing": false, "linux_jobs_online_by_default": false}),
+            false,
+        ),
+        (
+            serde_json::json!({"network_routing": false, "linux_jobs_online_by_default": true}),
+            false,
+        ),
+        (
+            serde_json::json!({"network_routing": true, "linux_jobs_online_by_default": true}),
+            true,
+        ),
+    ] {
+        let motor = motor.with_request_config(settings.candidate("motor", saved, &base).unwrap());
         for direct in [false, true] {
             let mut request = request(&repo);
             if direct {
                 request.platform = Some(Platform::Linux);
             }
             assert_eq!(request.network, None);
-            assert_eq!(motor.boat_only_refusal(&request).is_some(), routing);
+            assert_eq!(
+                motor.boat_only_refusal(&request),
+                online.then_some("--boat-only requires a network-free job; Linux jobs are online by default in your Remote Builds settings")
+            );
             let stream = if direct {
                 motor.run_direct_authorized(
                     request,
@@ -601,8 +623,8 @@ async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
                 .into_iter()
                 .find(|body| body["job_id"] == id.to_string())
                 .unwrap();
-            assert_eq!(body["net"], routing);
-            assert_eq!(body["allow_spill"], !direct && !routing);
+            assert_eq!(body["net"], online);
+            assert_eq!(body["allow_spill"], !direct && !online);
             let frames = h.frames.lock().unwrap();
             let frame = frames
                 .iter()
@@ -611,10 +633,10 @@ async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(frame.network, routing.then_some(Network::Outbound));
+            assert_eq!(frame.network, online.then_some(Network::Outbound));
         }
     }
-    assert_eq!(h.runs.load(Ordering::SeqCst), 4);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 10);
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
 }
 

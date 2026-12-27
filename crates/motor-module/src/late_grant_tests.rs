@@ -381,6 +381,17 @@ struct Harness {
 }
 
 impl Harness {
+    fn offline_config(&self) -> Config {
+        // The test runner accepts offline jobs and never grants network access.
+        Config {
+            runner_instance: "test".into(),
+            broker_token_source: crate::BrokerTokenSource::Fake,
+            broker_url: Some(self.broker.url.clone()),
+            linux_jobs_online_by_default: false,
+            ..Config::default()
+        }
+    }
+
     async fn new(branch: Branch) -> Self {
         Self::with_host(branch, "boat:test").await
     }
@@ -509,15 +520,8 @@ impl Job {
     async fn start(h: &Harness) -> Self {
         let scratch = ScratchDir::new("late-boat-grant");
         let (repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
-        let config = Config {
-            runner_instance: "test".into(),
-            broker_token_source: crate::BrokerTokenSource::Fake,
-            broker_url: Some(h.broker.url.clone()),
-
-            ..Config::default()
-        };
         let mut motor = test_motor(
-            config,
+            h.offline_config(),
             &scratch.join("state"),
             Arc::new(ResubmitPeer::new()),
         )
@@ -1321,12 +1325,7 @@ async fn caller_detached_before_late_grant_retains_real_terminal_without_new_cal
     let h = Harness::with_host(Branch::Completed, "host:test").await;
     let scratch = ScratchDir::new("late-grant-result-owner");
     let (_repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
-    let config = Config {
-        runner_instance: "test".into(),
-        broker_token_source: crate::BrokerTokenSource::Fake,
-        broker_url: Some(h.broker.url.clone()),
-        ..Config::default()
-    };
+    let config = h.offline_config();
     let mut motor = test_motor(config.clone(), &scratch, Arc::new(ResubmitPeer::new())).unwrap();
     motor.hosted_connector = Some(h.runner.clone());
     let path = repo.to_str().unwrap();
@@ -1377,13 +1376,7 @@ async fn caller_detached_before_late_grant_retains_real_terminal_without_new_cal
 async fn owned_audit_job(h: &Harness) -> (ScratchDir, Motor, JobStream) {
     let root = ScratchDir::new("owned-boat-audit");
     let (_repo_root, repo) = crate::hosted::boat_tests::committed_repo();
-    let config = Config {
-        runner_instance: "test".into(),
-        broker_token_source: crate::BrokerTokenSource::Fake,
-        broker_url: Some(h.broker.url.clone()),
-        ..Config::default()
-    };
-    let mut motor = test_motor(config, &root, Arc::new(ResubmitPeer::new())).unwrap();
+    let mut motor = test_motor(h.offline_config(), &root, Arc::new(ResubmitPeer::new())).unwrap();
     motor.hosted_connector = Some(h.runner.clone());
     let path = repo.to_str().unwrap();
     let caller = motor

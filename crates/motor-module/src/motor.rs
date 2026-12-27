@@ -399,8 +399,10 @@ impl Motor {
     pub(crate) fn boat_only_refusal(&self, request: &RunRequest) -> Option<&'static str> {
         if !matches!(request.platform, None | Some(Platform::Linux)) {
             Some("--boat-only requires a Linux job")
-        } else if self.effective_network(request).is_some() {
+        } else if request.network.is_some() {
             Some("--boat-only requires a network-free job; --net is not spill-eligible")
+        } else if self.effective_network(request).is_some() {
+            Some("--boat-only requires a network-free job; Linux jobs are online by default in your Remote Builds settings")
         } else if request.queue_wait_limit_s.is_some() {
             Some("--boat-only can't be combined with --queue-wait")
         } else if request.timeout.is_none() {

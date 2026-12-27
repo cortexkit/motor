@@ -232,21 +232,21 @@ mod tests {
         let defaults = declaration
             .candidate("motor", json!({}), &Config::default())
             .unwrap();
-        assert!(!defaults.linux_jobs_online_by_default);
+        assert!(defaults.network_routing && defaults.linux_jobs_online_by_default);
         assert!(defaults.cancel_other_checkout_requires_force);
         assert!(defaults.memory_sizes);
         let changed = declaration
             .candidate(
                 "motor",
                 json!({
-                    "linux_jobs_online_by_default": true,
+                    "linux_jobs_online_by_default": false,
                     "cancel_other_checkout_requires_force": false,
                     "memory_sizes": false,
                 }),
                 &defaults,
             )
             .unwrap();
-        assert!(changed.linux_jobs_online_by_default);
+        assert!(changed.network_routing && !changed.linux_jobs_online_by_default);
         assert!(!changed.cancel_other_checkout_requires_force);
         assert!(!changed.memory_sizes);
     }
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn declaration_advertises_safety_levels_without_changing_defaults() {
+    fn declared_defaults_match_balanced_for_every_safety_setting() {
         let request = declaration().request();
         let settings = request.schema["properties"].as_object().unwrap();
         let network =
@@ -293,8 +293,11 @@ mod tests {
             .collect();
         assert_eq!(Value::Object(marks), expected);
 
-        assert_eq!(settings["network_routing"]["default"], false);
-        assert_eq!(settings["linux_jobs_online_by_default"]["default"], false);
+        for (name, setting) in settings {
+            if let Some(levels) = setting.get("x-ck-safety") {
+                assert_eq!(setting["default"], levels["balanced"]["value"], "{name}");
+            }
+        }
         assert_eq!(
             settings["cancel_other_checkout_requires_force"]["default"],
             true

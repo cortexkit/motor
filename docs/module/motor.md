@@ -80,18 +80,18 @@ Without `--vcpus`, the runner's default applies. Without `--timeout`, a direct r
 
 ### Let a job use the internet
 
-Linux jobs have internet access by default, so they can fetch packages and tools without asking. Two settings control this:
+Linux jobs can download packages and tools by default. They can also send any file they can read to the internet. Two settings control access:
 
 - [`/network_routing`](#/network_routing) decides whether Linux jobs may use the internet at all.
-- [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) decides whether a job that doesn't ask gets it too.
+- [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) gives Linux jobs access without an explicit request.
 
-If you turn off only `/linux_jobs_online_by_default`, a job is offline unless it asks. Ask with `--net`, or an agent asks with the network option of its request:
+To keep jobs offline unless they request access, turn off only `/linux_jobs_online_by_default`. Agents can still request access. In the terminal, use `--net`:
 
 ```sh
 ck motor run --net -- cargo fetch
 ```
 
-If you turn off `/network_routing`, no job gets internet access: a job that asks is refused, and a job that doesn't ask runs offline. Leaving out `--net` is not a request to run offline, and no option takes a single job offline. Windows and macOS jobs are always offline.
+Turn off `/network_routing` to block all internet access. Remote Builds then refuses jobs that request it. Leaving out `--net` uses your settings. There is no flag to take a single job offline. Windows and macOS jobs are always offline.
 
 ### Tools that a build finds
 
@@ -260,7 +260,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 ### Linux
 
 - **Where it runs.** On CortexKit's hosted Linux servers. Each job gets its own virtual machine. Inside it, the command runs in a job sandbox as an unprivileged account.
-- **Overflow machines.** When the servers are full, a job without internet access can instead run in an overflow sandbox at a cloud provider, using the same job sandbox. With the default settings, Linux jobs have internet access and never overflow. If you turn off [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default), jobs that don't ask for internet access can: your agents' builds do it on their own, `ck motor run` only with `--allow-spill`. Two things are different there:
+- **Overflow machines.** When the servers are full, an offline job can run at a cloud provider in the same kind of sandbox. This requires [offline settings](#let-a-job-use-the-internet). Agents can use overflow automatically. For `ck motor run`, add `--allow-spill`. Two things are different there:
   - **No Java and no Android.** An Android build that worked before can fail with a missing `ANDROID_HOME`. Start it again when the servers have room, or give it network access: builds with network never overflow.
   - **Collect the result soon.** Only your computer can fetch it. If your computer sleeps or is offline until the job's time limit plus ten minutes have passed since its start, the result, the output and the returned files are gone, and the whole time limit counts instead of the time the job needed. For a long build on a laptop, keep the laptop awake.
 - **Your sign-in.** Linux jobs need your computer to be signed in with `ck account login`.
@@ -346,12 +346,12 @@ On the remote side:
 
 ### What needs your approval
 
-Remote Builds doesn't ask for approval per job. Instead, settings decide what a job or a caller can do. These widen it and are off until you turn them on:
+Remote Builds doesn't ask for approval per job. These permissions are off by default:
 
 - running jobs from your terminal and scripts ([`/admit_direct_exec`](#/admit_direct_exec)),
 - sending files Git ignores ([`/allow_named_ignored_files`](#/allow_named_ignored_files)).
 
-Internet access for Linux jobs widens what they can do too, but it is on by default. To narrow it, turn off one of these:
+Internet access for Linux jobs is on by default. To restrict it, turn off one of these settings:
 
 - [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default): only jobs that ask get internet access,
 - [`/network_routing`](#/network_routing): no job gets it.
@@ -361,7 +361,7 @@ With Settings protection on, turning either of them back on needs your approval.
 ### Known limits
 
 - **The job sandbox shares a kernel.** Inside a job's virtual machine, the sandbox is a filesystem, credential and network boundary, not a separate machine; the virtual machine is the boundary between jobs. Overflow sandboxes can be kept briefly and reused for your later jobs, so there the job sandbox is what separates one of your jobs from the next.
-- **Internet access means exfiltration is possible.** A job with internet access can send any file it can read, including your checkout, anywhere on the internet. Linux jobs have this access by default. If you run code you don't trust, turn off [`/network_routing`](#/network_routing).
+- **Online jobs can send your files to the internet.** This includes your checkout. Before running code you don't trust, turn off [`/network_routing`](#/network_routing).
 - **A Linux job can fill its disk while it runs.** The disk belongs to that checkout, so other checkouts aren't affected.
 - **Direct callers are one caller.** Every `ck motor` command run by your user on one computer counts as the same caller and can read the same saved secrets. `ck motor cancel`'s check that you are in the job's checkout prevents accidents; it is not a security boundary.
 - **Any direct caller can end any job of this computer.** `ck motor cancel --any` needs no secret, so every program that runs as your user can end a job that an agent or another program started. In the shell of an agent's worker the command refuses to run, which prevents mistakes and not misuse. The caller of the job is told that `ck motor cancel --any` ended it, but not who used it.
@@ -406,7 +406,7 @@ When it is off, no job gets internet access, even if `/linux_jobs_online_by_defa
 
 Default: `true`. All four safety levels (Open, Balanced, Careful and Locked) have it on.
 
-Turning it off narrows what jobs can reach; turning it on widens it. With Settings protection on, turning it on needs your approval. A job with internet access can send any file it can read to the internet. Windows and macOS jobs are offline whatever this setting says.
+With Settings protection on, enabling this setting needs your approval. Windows and macOS jobs are always offline.
 
 ### `/linux_jobs_online_by_default`
 
@@ -414,9 +414,9 @@ Gives internet access to Linux jobs that don't ask for it. It has an effect only
 
 When it is off and `/network_routing` is on, a job gets internet access only if it asks, with `--net` or the network option in an agent request. Every other Linux job is offline: it can use loopback only and gets `CARGO_NET_OFFLINE=true`.
 
-Default: `true`, as at the safety levels Open and Balanced. At Careful and Locked it is `false`.
+Default: `true` (Open and Balanced). Careful and Locked set it to `false`.
 
-Turning it off narrows what jobs can reach; turning it on widens it. With Settings protection on, turning it on needs your approval. While it is on, no option takes a single job offline. Jobs with internet access can't use [overflow machines](#linux), so turn it off if builds that don't need the internet should be able to.
+With Settings protection on, enabling this setting needs your approval. Only offline jobs can use [overflow machines](#linux).
 
 ### `/memory_sizes`
 

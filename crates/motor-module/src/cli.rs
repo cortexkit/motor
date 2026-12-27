@@ -96,6 +96,10 @@ Runs COMMAND on the remote build server against a snapshot of the git checkout
 that contains --cwd (default: the current directory), and streams its stdout
 and stderr here as they arrive.
 
+At the Balanced safety level, Linux jobs have internet access by default.
+Check network_routing and linux_jobs_online_by_default with `ck config show motor`.
+Windows and macOS jobs are always offline.
+
 Source files in the snapshot are read-only by default. Write generated output
 to a new file, or use --return-path with the file's absolute path to make it
 writable in the job and bring the result back to this computer.
@@ -656,7 +660,7 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     }
     if let Some(name) = args.env.keys().find(|name| is_runner_owned_env(name)) {
         if name == "CARGO_NET_OFFLINE" {
-            return Err("the Linux runner controls CARGO_NET_OFFLINE: jobs without --net get true, and --net jobs leave it unset so the project's Cargo configuration applies; set it inside the command to override Cargo's setting".into());
+            return Err("the Linux runner controls CARGO_NET_OFFLINE: offline jobs get true, and online jobs leave it unset so the project's Cargo configuration applies; set it inside the command to override Cargo's setting".into());
         }
         return Err(format!("{name} is set by the runner"));
     }
@@ -3555,7 +3559,7 @@ mod tests {
         };
         assert_eq!(
             build_request(&args).unwrap_err(),
-            "the Linux runner controls CARGO_NET_OFFLINE: jobs without --net get true, and --net jobs leave it unset so the project's Cargo configuration applies; set it inside the command to override Cargo's setting"
+            "the Linux runner controls CARGO_NET_OFFLINE: offline jobs get true, and online jobs leave it unset so the project's Cargo configuration applies; set it inside the command to override Cargo's setting"
         );
         assert_eq!(
             main_checked(&input, &crate::wsl::Checks::default()).await,

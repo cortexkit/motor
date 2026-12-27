@@ -34,8 +34,8 @@
         "careful": { "value": true, "line": "Linux build jobs may ask for internet access" },
         "locked": { "value": true, "line": "Linux build jobs may ask for internet access" }
       },
-      "description": "Allow Linux jobs that ask for outbound internet access to use it. A job with network access can send anything it can read to the internet.",
-      "default": false
+      "description": "Allow Linux jobs to connect to the internet. Turn this off to block access even when a job requests it. A job with access can send anything it can read to the internet.",
+      "default": true
     },
     "linux_jobs_online_by_default": {
       "title": "Linux jobs online by default",
@@ -49,8 +49,8 @@
         "careful": { "value": false, "line": "Linux build jobs reach the internet only when they ask" },
         "locked": { "value": false, "line": "Linux build jobs reach the internet only when they ask" }
       },
-      "description": "Give Linux jobs that don't say otherwise outbound internet access. Needs internet access for Linux jobs to be on. A job with network access can send anything it can read to the internet.",
-      "default": false
+      "description": "When internet access is allowed, give it to Linux jobs even when they do not request it. Turn this off to require an explicit request.",
+      "default": true
     },
     "cancel_other_checkout_requires_force": {
       "title": "Cancelling another checkout's job needs --force",

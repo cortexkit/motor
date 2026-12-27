@@ -16,12 +16,12 @@ pub struct Config {
     pub worktree_roots: Vec<PathBuf>,
     pub inject_tree_hash_mismatch: bool,
     pub inject_snapshot_failure: bool,
-    /// Relay outbound-network requests only when explicitly enabled. Omit the
-    /// default so older ck-motor versions that reject unknown keys can load it.
-    #[serde(skip_serializing_if = "is_false")]
+    /// Allow outbound internet access for Linux jobs. When off, even an
+    /// explicit request is refused.
+    #[serde(skip_serializing_if = "is_true")]
     pub network_routing: bool,
     /// Give Linux jobs outbound internet by default when network routing is on.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_true")]
     pub linux_jobs_online_by_default: bool,
     /// Require `--force` to cancel a job from another checkout in the CLI.
     #[serde(
@@ -193,8 +193,8 @@ impl Default for Config {
                 .collect(),
             inject_tree_hash_mismatch: false,
             inject_snapshot_failure: false,
-            network_routing: false,
-            linux_jobs_online_by_default: false,
+            network_routing: true,
+            linux_jobs_online_by_default: true,
             cancel_other_checkout_requires_force: default_cancel_other_checkout_requires_force(),
             admit_direct_exec: false,
             memory_sizes: true,
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn safety_settings_omit_defaults_and_round_trip_nondefaults() {
         let defaults: Config = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!defaults.linux_jobs_online_by_default);
+        assert!(defaults.network_routing && defaults.linux_jobs_online_by_default);
         assert!(defaults.cancel_other_checkout_requires_force);
         let serialized = serde_json::to_value(&defaults).unwrap();
         assert!(serialized.get("linux_jobs_online_by_default").is_none());
@@ -329,15 +329,15 @@ mod tests {
             .is_none());
 
         let config = Config {
-            linux_jobs_online_by_default: true,
+            linux_jobs_online_by_default: false,
             cancel_other_checkout_requires_force: false,
             ..defaults
         };
         let serialized = serde_json::to_value(config).unwrap();
-        assert_eq!(serialized["linux_jobs_online_by_default"], true);
+        assert_eq!(serialized["linux_jobs_online_by_default"], false);
         assert_eq!(serialized["cancel_other_checkout_requires_force"], false);
         let config: Config = serde_json::from_value(serialized).unwrap();
-        assert!(config.linux_jobs_online_by_default);
+        assert!(config.network_routing && !config.linux_jobs_online_by_default);
         assert!(!config.cancel_other_checkout_requires_force);
     }
 

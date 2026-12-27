@@ -14,6 +14,7 @@ fn spill_config(broker_url: &str) -> Config {
         runner_instance: "test".into(),
         broker_token_source: crate::BrokerTokenSource::Fake,
         broker_url: Some(broker_url.into()),
+        linux_jobs_online_by_default: false,
         ..Config::default()
     }
 }

@@ -435,6 +435,8 @@ impl Fixture {
         });
         let config = Config {
             runner_instance: "e2e".into(),
+            // The portable runner is offline. Only the proxy can simulate a grant.
+            network_routing: false,
             worktree_roots: vec![local.join("worktrees")],
             ..Config::default()
         };
@@ -612,6 +614,7 @@ pub(super) fn terminal(records: &[StreamRecord]) -> &TerminalRecord {
 async fn network_routing_relays_requested_grant_and_reaches_terminal() {
     let mut f = Fixture::new(Cut::None, 28).await;
     f.config.network_routing = true;
+    f.config.linux_jobs_online_by_default = false;
     let manifest =
         serde_json::to_value(crate::module::manifest_with_config("ck-motor", &f.config)).unwrap();
     assert!(manifest["capabilities"]["provides"]
@@ -707,6 +710,7 @@ async fn network_routing_drops_unsolicited_grant() {
     for network_routing in [false, true] {
         let mut f = Fixture::new(Cut::None, 28).await;
         f.config.network_routing = network_routing;
+        f.config.linux_jobs_online_by_default = false;
         *f.proxy.accepted_network.lock().unwrap() = Some(Some(Network::Outbound));
         let request = f.request("true");
         assert_eq!(request.network, None);

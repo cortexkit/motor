@@ -1916,6 +1916,7 @@ async fn direct_runs_need_a_timeout_within_the_cap_and_aft_runs_do_not() {
 async fn cli_net_run_is_admitted_on_direct_route_and_relays_outbound() {
     let mut f = Fixture::new(Cut::None, 28).await;
     f.config.network_routing = true;
+    f.config.linux_jobs_online_by_default = false;
     // Simulate the grant at the proxy so the portable runner remains offline.
     f.proxy.strip_run_network.store(true, Ordering::SeqCst);
     *f.proxy.accepted_network.lock().unwrap() = Some(Some(motor_protocol::Network::Outbound));
