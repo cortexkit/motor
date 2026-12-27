@@ -1151,9 +1151,16 @@ may stay connected or reconnect while it runs. Once every lease of the account
 has ended, every execution of the account has ended, and no client connection
 or connection setup for one of its jobs is open, the host deletes the account's
 checkout disks, warm copies and retained replay output at once; nothing is kept
-for a later fetch. A client that stays connected holds the deletion back for at
-most an hour after its job ended. (For accounts that are not closed, finished job results stay
-fetchable for 24 hours as before.) The host stops advertising deleted disks as
+for a later fetch. When removal completes, the Linux host also clears the copy
+of the job result kept for billing and any output the host generated. It removes
+the workspace hash from the finished job. From the deleted disk’s record it
+removes the repository key, workspace hash, mirror references and the identity
+of the disk it copied. Usage records, pending reports and the records that
+prevent another run or fetch remain.
+
+A client that stays connected holds the deletion back for at most an hour
+after its job ended. (For accounts that are not closed, finished job results
+stay fetchable for 24 hours as before.) The host stops advertising deleted disks as
 warm. Attached, queued, or recovering disks wait until idle. Quarantined disks
 are also deleted. Deleted disks do not go into quarantine. Failed deletions use
 exponential backoff from one minute to six hours. Ordinary low-disk
