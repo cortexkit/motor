@@ -16,6 +16,7 @@ pub enum Command {
     Doctor,
     Launch,
     Manifest,
+    Causes,
     PrintManifest,
     Version,
     Domain,
@@ -228,6 +229,10 @@ const COMMANDS: &[Spec] = &[
     Spec {
         json: Json::Unchanged,
         ..Spec::new(Command::Manifest, "--manifest", "", "Print the module manifest as JSON.")
+    },
+    Spec {
+        json: Json::Unchanged,
+        ..Spec::new(Command::Causes, "--causes", "", "Print the list of causes that Remote Builds can report as JSON.")
     },
     Spec {
         json: Json::Unchanged,

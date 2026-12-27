@@ -284,6 +284,7 @@ async fn help_walks_every_command_path_without_contacting_the_daemon() {
             &["--root"],
         ),
         (&["--manifest"], "ck-motor --manifest", &["--json"]),
+        (&["--causes"], "ck-motor --causes", &["--json"]),
         (
             &["--print-manifest"],
             "ck-motor --print-manifest",
@@ -435,6 +436,7 @@ async fn bad_arguments_name_the_option_or_command_and_point_to_its_help() {
             "--bogus",
         ),
         (&["--manifest", "--bogus"], "ck-motor --manifest", "--bogus"),
+        (&["--causes", "--bogus"], "ck-motor --causes", "--bogus"),
         (
             &["--version", "extra"],
             "ck-motor --version",
@@ -541,6 +543,18 @@ async fn unsupported_json_is_refused_by_name_in_both_positions() {
 #[tokio::test]
 async fn binary_queries_work_without_the_daemon() {
     let cli = Cli::new().await;
+    let causes = motor_module::causes::list();
+    causes.check().unwrap();
+    for args in [
+        &["--causes"][..],
+        &["--json", "--causes"],
+        &["--causes", "--json"],
+    ] {
+        let output = cli.offline(args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, causes.to_json().as_bytes());
+    }
     for command in ["--manifest", "--print-manifest"] {
         let output = cli.offline(&[command]).await;
         assert!(output.status.success());

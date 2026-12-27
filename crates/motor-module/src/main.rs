@@ -44,7 +44,7 @@ fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::
     match command {
         Command::Top => unreachable!("top-level help exits before dispatch"),
         Command::Doctor => unreachable!("doctor dispatches before the normal CLI"),
-        Command::Domain | Command::Version | Command::Manifest => {
+        Command::Domain | Command::Version | Command::Manifest | Command::Causes => {
             if !args.is_empty() {
                 return Ok(command.usage_error(cli::unexpected_args(args, "unexpected argument")));
             }
@@ -52,6 +52,7 @@ fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::
                 Command::Domain => println!("{HEADLINE}"),
                 Command::Version => println!("{}", binary_version()),
                 Command::Manifest => print_manifest(&mut io::stdout().lock())?,
+                Command::Causes => print!("{}", motor_module::causes::list().to_json()),
                 _ => unreachable!(),
             }
             Ok(0)

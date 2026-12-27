@@ -13,6 +13,7 @@ fn cli_commands_do_not_write_the_module_backup_catalog() {
     let ck_motor = cortexkit_test_support::ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-motor")));
     for args in [
         vec!["--manifest"],
+        vec!["--causes"],
         vec!["run", "--help"],
         vec!["attach", "--help"],
     ] {

@@ -4,6 +4,7 @@ mod agent_route;
 #[cfg(test)]
 mod allocation_tests;
 mod caller_paths;
+pub mod causes;
 mod child_process;
 pub mod cli;
 mod config;

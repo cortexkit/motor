@@ -1007,8 +1007,11 @@ swapped for a symlink), and in
 ## Direct runs
 
 `--json` may go before or after a command name. `hosted-check` and
-`hosted-fence-probe` already print JSON, as do `ck-motor --manifest` and its
-legacy spelling `--print-manifest`; `--json` leaves that output unchanged.
+`hosted-fence-probe` already print JSON, as do `ck-motor --manifest`, its
+legacy spelling `--print-manifest` and `ck-motor --causes`; `--json` leaves
+that output unchanged. `ck-motor --causes` lists the facts that apps can
+translate. It needs no running service, settings or job store. The same bytes
+ship as `causes-motor.json` beside the release archives.
 Other commands refuse `--json` by name. Use `ck motor attach JOB_ID --status`
 for JSON job status. Words after `ck motor run --` go to the job, including
 `--help`, `-h`, or `--json`.

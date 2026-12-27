@@ -100,6 +100,42 @@ fn missing_store_is_informational_and_offers_no_fix() {
 }
 
 #[test]
+fn the_doctor_adds_causes_only_for_readers_that_ask_for_them() {
+    let data = ScratchDir::new("motor-doctor-readers");
+    let missing = |reads: Option<&str>| {
+        let mut command = std::process::Command::new(program());
+        command
+            .args(["doctor", "check", "--json"])
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_CONFIG_HOME", data.path())
+            .env("XDG_STATE_HOME", data.path())
+            .env_remove("CORTEXKIT_DOCTOR_READS");
+        if let Some(reads) = reads {
+            command.env("CORTEXKIT_DOCTOR_READS", reads);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "store.missing")
+            .unwrap()
+            .clone()
+    };
+    let old = missing(None);
+    assert!(old.get("causes").is_none());
+    assert_eq!(missing(Some("finding-extras/v1")), old);
+    let mut current = missing(Some("finding-extras/v1,causes/v1"));
+    assert_eq!(
+        current.as_object_mut().unwrap().remove("causes").unwrap(),
+        serde_json::json!([{"code":"job_store_not_created", "group":"not_found"}])
+    );
+    assert_eq!(current, old);
+}
+
+#[test]
 fn healthy_store_has_no_store_findings() {
     let data = ScratchDir::new("motor-doctor-healthy");
     fixture(&data, 1, &frame(EPOCH, 1)).unwrap();

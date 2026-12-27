@@ -1,4 +1,6 @@
+use crate::causes;
 use crate::storage::{kept_records, verify_store, StoreIssue, FORMAT_VERSION};
+use cortexkit_causes::{Cause, Value};
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal, PreflightError},
     DecodeError, Evidence, EvidenceValue, Finding, FindingId, Fix, PathCategory, Severity,
@@ -65,6 +67,7 @@ fn check(
     let store_finding = if volume_dir != store {
         Some(finding(
             "store.missing",
+            causes::JOB_STORE_NOT_CREATED.cause(),
             Severity::Info,
             "Remote Builds hasn't started on this computer yet, so there's nothing to check.",
             [],
@@ -77,12 +80,14 @@ fn check(
                 StoreIssue::JournalCorrupt => unreadable(&store, "journal_corrupt"),
                 StoreIssue::CheckpointMissing => finding(
                     "store.checkpoint_missing",
+                    causes::JOB_STORE_MISSING.cause(),
                     Severity::Error,
                     "Remote Builds lost the main file of its job store and no longer knows this computer's earlier jobs. At its next start it keeps what is left in another folder and begins a new store.",
                     [("store", store_path(&store))],
                 ),
                 StoreIssue::NewerFormat(version) => finding(
                     "store.newer_than_program",
+                    causes::JOB_STORE_NEWER.cause(),
                     Severity::Error,
                     "Remote Builds' job store was written by a newer build, so this build won't start on it. Run `ck upgrade` to install the newest release.",
                     [
@@ -102,6 +107,7 @@ fn check(
     .map(|kept| {
         finding(
             "store.records_kept",
+            causes::JOB_RECORDS_KEPT.cause(),
             Severity::Warning,
             "Remote Builds lost its job store's main file and began a new store, so it no longer knows this computer's earlier jobs. What was left is in the named folder, which you can delete.",
             [("folder", store_path(&kept))],
@@ -112,6 +118,9 @@ fn check(
     let disk_finding = (free_bytes < MIN_FREE_BYTES).then(|| {
         finding(
             "disk.low_space",
+            causes::LOW_DISK_SPACE.cause()
+                .with_value("free", Value::size(free_bytes))
+                .with_value("minimum", Value::size(MIN_FREE_BYTES)),
             Severity::Warning,
             "Less than 5 GB is free where Remote Builds keeps its files; uploads of large checkouts can fail until space is freed.",
             [
@@ -144,6 +153,7 @@ fn nearest_directory(path: &Path) -> io::Result<&Path> {
 fn unreadable(store: &Path, reason: &str) -> Result<Finding, DecodeError> {
     finding(
         "store.unreadable",
+        causes::JOB_STORE_UNREADABLE.cause(),
         Severity::Error,
         "Remote Builds can't open its job store, so it won't start; send a doctor report so it can be recovered without losing running jobs.",
         [("store", store_path(store)), ("reason", EvidenceValue::Code(reason.into()))],
@@ -159,6 +169,7 @@ fn store_path(store: &Path) -> EvidenceValue {
 
 fn finding(
     id: &str,
+    cause: Cause,
     severity: Severity,
     summary: &str,
     evidence: impl IntoIterator<Item = (&'static str, EvidenceValue)>,
@@ -173,7 +184,8 @@ fn finding(
         summary,
         evidence,
         Fix::none(false),
-    )
+    )?
+    .with_causes(vec![cause])
 }
 
 #[cfg(test)]
@@ -188,6 +200,23 @@ mod tests {
         assert_eq!(finding.id().as_str(), id);
         assert_eq!(finding.severity(), severity, "{id}");
         assert_eq!(finding.summary(), summary, "{id}");
+        let expected = match id {
+            "store.missing" => "job_store_not_created",
+            "store.checkpoint_missing" => "job_store_missing",
+            "store.newer_than_program" => "job_store_newer",
+            "store.records_kept" => "job_records_kept",
+            "store.unreadable" => "job_store_unreadable",
+            "disk.low_space" => "low_disk_space",
+            _ => panic!("unexpected finding {id}"),
+        };
+        let wire = serde_json::to_value(finding).unwrap();
+        let [entry] = wire["causes"].as_array().unwrap().as_slice() else {
+            panic!("expected one cause for {id}: {wire}");
+        };
+        assert_eq!(entry["code"], expected);
+        assert!(entry.get("started").is_none());
+        let cause: Cause = serde_json::from_value(entry.clone()).unwrap();
+        causes::list().allows(&cause).unwrap();
     }
 
     fn write_checkpoint(store: &Path, version: u8) {
@@ -243,6 +272,10 @@ mod tests {
             &store_path(&data.join(STORE))
         );
         assert_eq!(warning.evidence()[1].value(), &EvidenceValue::Bytes(123));
+        assert_eq!(
+            serde_json::to_value(warning).unwrap()["causes"][0]["values"],
+            serde_json::json!({"free": 123, "minimum": 5_368_709_120_u64}),
+        );
         assert_eq!(
             warning.evidence()[2].value(),
             &EvidenceValue::Bytes(5_368_709_120)

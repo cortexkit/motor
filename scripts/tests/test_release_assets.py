@@ -27,7 +27,7 @@ REVISION = "a" * 40
 VERSION = "0.1.0"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 CAUSES = (b' {\r\n  "schema": "cortexkit.causes/v1", "owner": "motor",\r\n'
-          b'  "causes": [{"id": "fixture", "message": "caf\xc3\xa9"}]\r\n}\r\n')
+          b'  "causes": [{"code": "fixture", "group": "other", "about": "caf\xc3\xa9"}]\r\n}\r\n')
 EMPTY_CAUSES = b'{"schema":"cortexkit.causes/v1","owner":"motor","causes":[]}'
 
 
