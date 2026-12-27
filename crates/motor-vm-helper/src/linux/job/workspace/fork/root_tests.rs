@@ -293,6 +293,39 @@ fn isolated_fork_reflinks_size_choice_and_records_verified_binding_and_provenanc
 
 #[test]
 #[ignore = "requires operator root, trusted scratch and loop-mounted XFS"]
+fn isolated_fork_survives_reclaiming_its_donor() {
+    let (base, mut jobs) = fixture(None);
+    let store = ReflinkStore::new(&base);
+    jobs.workspaces = store.0.join("workspaces");
+    donor(&jobs, ACCOUNT, "donor", job::WorkspaceRole::Job);
+    let path = jobs.workspaces.join("donor/workspace.img");
+    let data = vec![42; 65536];
+    std::fs::write(&path, &data).unwrap();
+    let original = File::open(path).unwrap();
+    fork(&jobs, request(&["donor"])).unwrap();
+    let copy = open_disk(&jobs.workspaces, ACCOUNT, "new").unwrap().1;
+    assert_eq!(exclusive_bytes(&copy).unwrap(), 0);
+
+    jobs.handle(
+        Operation::DeleteWorkspace {
+            account: ACCOUNT.into(),
+            disk_id: "donor".into(),
+        },
+        Peer { uid: 0, gid: 0 },
+    )
+    .unwrap();
+    assert_eq!(original.metadata().unwrap().len(), 0);
+    assert_eq!(exclusive_bytes(&copy).unwrap(), data.len() as u64);
+    assert_eq!(
+        std::fs::read(jobs.workspaces.join("new/workspace.img")).unwrap(),
+        data
+    );
+    drop((original, copy, store));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+#[ignore = "requires operator root, trusted scratch and loop-mounted XFS"]
 fn isolated_fork_staging_is_unpublished_until_rename_and_removed_on_restart() {
     let (base, mut jobs) = fixture(None);
     let store = ReflinkStore::new(&base);

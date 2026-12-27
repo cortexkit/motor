@@ -889,9 +889,7 @@ impl LinuxJobs {
                 let forked =
                     workspace::fork_bound(&self.workspaces, &fork, grant.as_ref(), |id, meta| {
                         self.disk_available_identity(id)?;
-                        if self.any_record(|r| {
-                            !r.released && (r.disk_device, r.disk_inode) == (meta.dev(), meta.ino())
-                        }) {
+                        if self.disk_inode_held(meta) {
                             return Err(Error("fork donor is attached or awaiting cleanup".into()));
                         }
                         Ok(())
@@ -935,9 +933,18 @@ impl LinuxJobs {
                 Ok(Response::new(Reply::Ok))
             }
             Operation::DeleteWorkspace { account, disk_id } => {
-                self.with_disk_admission(&disk_id, || {
-                    workspace::delete(&self.workspaces, &account, &disk_id)
+                let removed = self.with_disk_admission(&disk_id, || {
+                    let disk = workspace::delete(&self.workspaces, &account, &disk_id)?;
+                    Ok(disk.filter(|file| {
+                        file.metadata()
+                            .is_ok_and(|meta| !self.disk_inode_held(&meta))
+                    }))
                 })?;
+                // The old inode has no name. A new job can claim a fresh disk
+                // under the same name while we release the old one's blocks.
+                if let Some(file) = removed {
+                    workspace::reclaim_space(file);
+                }
                 Ok(Response::new(Reply::Ok))
             }
             Operation::Start(start) => self.start(start, peer),
@@ -977,6 +984,12 @@ impl LinuxJobs {
             }
             Operation::AckExit(_) => unreachable!(),
         }
+    }
+
+    fn disk_inode_held(&self, meta: &std::fs::Metadata) -> bool {
+        self.any_record(|r| {
+            !r.released && (r.disk_device, r.disk_inode) == (meta.dev(), meta.ino())
+        })
     }
 
     fn disk_available_identity(&self, disk_id: &str) -> Result<()> {
