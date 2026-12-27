@@ -87,6 +87,7 @@ async fn fleet_overflow_limits_reach_status_progress_and_queue_expiry() {
     let motor = test_motor(
         Config {
             network_routing: true,
+            linux_jobs_online_by_default: false,
             memory_sizes: true,
             ..h.config()
         },

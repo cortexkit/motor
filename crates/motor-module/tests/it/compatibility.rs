@@ -207,12 +207,13 @@ async fn refuse_non_neighbour_before_transfer(motor: &crate::Motor, f: &Fixture)
     request.siblings = vec![path.to_str().unwrap().into()];
     let records = super::recovery::collect(motor.run(request).unwrap()).await;
     let terminal = super::recovery::terminal(&records);
-    assert!(matches!(
+    assert_eq!(
         terminal.outcome,
         Outcome::RefusedBeforeStart {
             reason: RefusalReason::WorkspaceKeyRejected
-        }
-    ));
+        },
+        "unexpected result before sibling transfer: {terminal:?}"
+    );
     assert!(terminal
         .refusal_detail
         .as_deref()

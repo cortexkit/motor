@@ -1420,8 +1420,9 @@ impl Harness {
     pub fn config(&self) -> Config {
         Config {
             runner_instance: "test".into(),
-            // Routing tests exercise overflow, which is only available to offline jobs.
-            linux_jobs_online_by_default: false,
+            // The older client built by scripts/mixed-version.py reads this
+            // config too. It knows network_routing but not linux_jobs_online_by_default.
+            network_routing: false,
             broker_url: Some(self.route.broker_url.clone()),
             broker_token_source: BrokerTokenSource::Fake,
             ..Config::default()

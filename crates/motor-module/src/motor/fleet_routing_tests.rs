@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn config(h: &Harness) -> Config {
     Config {
         network_routing: true,
+        linux_jobs_online_by_default: false,
         ..h.config()
     }
 }

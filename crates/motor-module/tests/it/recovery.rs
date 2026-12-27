@@ -1466,15 +1466,9 @@ async fn capped_unavailable_tips_do_not_resend_a_worktrees_previous_run_history(
 async fn fleet_invalid_vcpus_are_refused_naming_the_field_without_direct_admission() {
     // Keep every non-vCPU input hosted-valid so the refusal proves the CPU
     // check runs before admission, rather than rejecting a test scratch path.
-    let (hosted_scratch, _) = crate::hosted::boat_tests::committed_repo();
-    let mut f = Fixture::with_local_root(
-        Cut::None,
-        28,
-        None,
-        Some(&hosted_scratch.0.join("local")),
-        |_| {},
-    )
-    .await;
+    let (_hosted_scratch, repo) = crate::hosted::boat_tests::committed_repo();
+    let local = repo.with_file_name("local");
+    let mut f = Fixture::with_local_root(Cut::None, 28, None, Some(&local), |_| {}).await;
     let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     f.config.broker_url = Some(format!("http://{}", broker.local_addr().unwrap()));
     f.config.broker_token_source = crate::BrokerTokenSource::Fake;
