@@ -4,7 +4,7 @@ use super::*;
 use crate::backend;
 use crate::channel_reader::reader;
 use crate::setup_control;
-use motor_winagent::{Bounds, Frame, Peer, Phase, Protocol, Stream};
+use motor_winagent::{Bounds, Frame, Peer, Phase, Protocol, State, Stream};
 #[cfg(not(windows))]
 use std::os::unix::net::UnixStream;
 use std::{
@@ -514,6 +514,10 @@ struct Transport {
     blocked_write: Option<Arc<AtomicBool>>,
 }
 impl Transport {
+    fn into_protocol_progress(self) -> (State, usize) {
+        (self.protocol.state(), self.protocol.collected_bytes())
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.control.abandoned.load(Ordering::Acquire) {
             return Err(io::Error::other(
@@ -918,6 +922,7 @@ fn materialize_attempt(
     let thread = std::thread::spawn(move || {
         *thread_control.worker.lock().unwrap() = Some(std::thread::current());
         let mut exit_code = None;
+        let mut transport = None;
         let result = (|| {
             let bounds = Bounds::new(unit_started_ms);
             #[cfg(not(windows))]
@@ -968,7 +973,7 @@ fn materialize_attempt(
             stream.set_nonblocking(true).map_err(|error| {
                 super::vm::path_error("set agent stream nonblocking", &agent_path, error)
             })?;
-            let mut io = Transport {
+            let io = transport.insert(Transport {
                 stream,
                 agent_path: agent_path.clone(),
                 input: Vec::new(),
@@ -982,7 +987,7 @@ fn materialize_attempt(
                 phase_hook: thread_config.windows_phase.clone(),
                 #[cfg(test)]
                 blocked_write: None,
-            };
+            });
             let _hello = io.reply(&mut resources)?;
             let unix_ms = u64::try_from(
                 std::time::SystemTime::now()
@@ -1152,6 +1157,8 @@ fn materialize_attempt(
             }
             Ok(ExecutionOutcome::WindowsExit { code })
         })();
+        // Close the socket before VM cleanup, keeping only the warning fields.
+        let protocol_progress = transport.map(Transport::into_protocol_progress);
         let result = result.map_err(|error: io::Error| {
             // The monitor's exit status says nothing; its evidence has the reason.
             let layout_root = &thread_config.windows.as_ref().unwrap().layout_root;
@@ -1178,15 +1185,7 @@ fn materialize_attempt(
                 ))
             }
         };
-        // Once received, the command status is independent of collection and
-        // teardown. Failed teardown still takes the discard-cache path above.
-        let result = match (exit_code, result) {
-            (Some(code), Err(error)) => {
-                tracing::warn!(job_id = %id, %error, code, "Windows post-exit cleanup failed; cache discarded or pending discard");
-                Ok(ExecutionOutcome::WindowsExit { code })
-            }
-            (_, result) => result,
-        };
+        let result = preserve_exit_after_cleanup(id, exit_code, result, protocol_progress);
         if let Err(error) = &result {
             let _ = ready_tx.try_send(Err(io::Error::new(error.kind(), error.to_string())));
         }
@@ -1221,6 +1220,29 @@ fn materialize_attempt(
     }
     handle.source_read_only = source_read_only;
     Ok(handle)
+}
+
+fn preserve_exit_after_cleanup(
+    id: Uuid,
+    exit_code: Option<u32>,
+    result: io::Result<ExecutionOutcome>,
+    protocol_progress: Option<(State, usize)>,
+) -> io::Result<ExecutionOutcome> {
+    // Once received, the command status is independent of collection and teardown.
+    match (exit_code, result) {
+        (Some(code), Err(error)) => {
+            tracing::warn!(
+                job_id = %id,
+                %error,
+                code,
+                protocol_state = protocol_progress.as_ref().map(|(state, _)| tracing::field::debug(state)),
+                collected_bytes = protocol_progress.map(|(_, bytes)| bytes),
+                "Windows post-exit cleanup failed; cache discarded or pending discard"
+            );
+            Ok(ExecutionOutcome::WindowsExit { code })
+        }
+        (_, result) => result,
+    }
 }
 
 pub(super) fn return_request(request: &motor_protocol::Run) -> motor_winagent::returned::Request {
@@ -1551,6 +1573,99 @@ mod tests {
             phase_hook: None,
             blocked_write: None,
         }
+    }
+
+    #[test]
+    fn windows_post_exit_eof_logs_collecting_and_received_bytes() {
+        assert_post_exit_eof_warning(false, "Collecting");
+    }
+
+    #[test]
+    fn windows_post_exit_eof_logs_await_dismounted() {
+        assert_post_exit_eof_warning(true, "AwaitDismounted");
+    }
+
+    fn assert_post_exit_eof_warning(dismount: bool, expected_state: &str) {
+        #[derive(Clone, Default)]
+        struct LogBytes(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogBytes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut transport = running_transport(stream, Arc::new(Control::default()));
+        let code = 0xc000_0005;
+        motor_winagent::write_frame(
+            &mut peer,
+            &Frame::Exit {
+                code,
+                pipestatus: None,
+            },
+        )
+        .unwrap();
+        let Some(Frame::Exit {
+            code: exit_code, ..
+        }) = transport.receive().unwrap()
+        else {
+            panic!("expected command exit");
+        };
+        transport.enter(Phase::Collect).unwrap();
+        transport.send(&Frame::Collect {}).unwrap();
+        for bytes in [vec![1; 3], vec![2; 5]] {
+            let chunk = Frame::Collected { bytes };
+            motor_winagent::write_frame(&mut peer, &chunk).unwrap();
+            assert_eq!(transport.receive().unwrap(), Some(chunk));
+        }
+        if dismount {
+            let end = Frame::CollectEnd { deleted: vec![] };
+            motor_winagent::write_frame(&mut peer, &end).unwrap();
+            assert_eq!(transport.receive().unwrap(), Some(end));
+            transport.enter(Phase::Dismount).unwrap();
+            transport.send(&Frame::Dismount {}).unwrap();
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let error = transport.receive().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let progress = transport.into_protocol_progress();
+
+        let bytes = LogBytes::default();
+        let outcome = tracing::subscriber::with_default(
+            motor_protocol::logging::LineSubscriber::new("[runner]", bytes.clone()),
+            || {
+                preserve_exit_after_cleanup(
+                    Uuid::nil(),
+                    Some(exit_code),
+                    Err(error),
+                    Some(progress),
+                )
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ExecutionOutcome::WindowsExit { code: actual } if actual == code)
+        );
+        let log = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("Windows post-exit cleanup failed"), "{log}");
+        assert!(log.contains("agent closed before dismount"), "{log}");
+        assert!(log.contains(&format!("code={code}")), "{log}");
+        assert!(
+            log.split_whitespace()
+                .any(|field| field.strip_prefix("protocol_state=") == Some(expected_state)),
+            "{log}"
+        );
+        assert!(
+            log.split_whitespace()
+                .any(|field| field == "collected_bytes=8"),
+            "{log}"
+        );
     }
 
     #[test]
