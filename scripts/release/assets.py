@@ -41,6 +41,7 @@ TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 STORES: dict[str, int] = {}
 FLOOR_VARIABLE = "MOTOR_REQUIRES_CORE"
 PAGE = f"module-{MODULE_ID}.md"
+CAUSES = f"causes-{MODULE_ID}.json"
 # The Visual C++ runtime DLLs a Windows binary must not load, directly or
 # delay-loaded: a clean Windows install lacks them, and the binary would stop
 # before `main`. The C runtime is linked in statically instead (see
@@ -53,6 +54,10 @@ WINDOWS_RUNTIME = re.compile(
 
 def archive_path(directory, target):
     return directory / f"{BINARY}-{target}.zip"
+
+
+def target_causes_path(directory, target):
+    return directory / f"causes-{MODULE_ID}-{target}.json"
 
 
 def member_names(target):
@@ -116,16 +121,36 @@ def unpack_program(archive, member, target, scratch):
     return executable
 
 
-def probe(path, flag):
+def probe(path, flag, *, text=True):
     # The daemon gives the module its id; without one, ck-motor uses another id
     # that no installation has.
     environment = {**os.environ, "SUBC_MODULE_ID": MODULE_ID}
-    return subprocess.check_output([str(path), flag], text=True, timeout=15, env=environment).strip()
+    output = subprocess.check_output([str(path), flag], text=text, timeout=15, env=environment)
+    return output.strip() if text else output
+
+
+def validate_causes(payload, source):
+    def reject_constant(token):
+        raise ValueError(f"{token} is not valid JSON")
+
+    try:
+        document = json.loads(payload.decode("utf-8"), parse_constant=reject_constant)
+    except ValueError as error:
+        raise ValueError(f"{source}: invalid --causes UTF-8 JSON: {error}") from error
+    if not isinstance(document, dict):
+        raise ValueError(f"{source}: --causes must be a JSON object")
+    if document.get("schema") != "cortexkit.causes/v1":
+        raise ValueError(f"{source}: --causes schema must be cortexkit.causes/v1")
+    if document.get("owner") != MODULE_ID:
+        raise ValueError(f"{source}: --causes owner must be {MODULE_ID}")
+    causes = document.get("causes")
+    if not isinstance(causes, list) or not causes:
+        raise ValueError(f"{source}: --causes must contain a nonempty causes array")
 
 
 def verify_target(args):
-    """Runs the archived bytes and checks they report this release, then writes
-    the ZIP's checksum. Only a verified ZIP gets a sidecar."""
+    """Checks what the archived program reports before staging its causes list
+    and writing the ZIP's checksum."""
     validate_revision(args.revision)
     path = archive_path(args.directory, args.target)
     with tempfile.TemporaryDirectory() as scratch, ZipFile(path) as archive:
@@ -142,7 +167,10 @@ def verify_target(args):
         for field, expected in (("build_git_sha", args.revision), ("build_lock_digest", lock)):
             if provenance.get(field) != expected:
                 raise ValueError(f"{path}: --manifest reports {field} {provenance.get(field)!r}, expected {expected}")
+        causes = probe(executable, "--causes", text=False)
+        validate_causes(causes, path)
         print(f"{path.name}: {version}")
+    target_causes_path(args.directory, args.target).write_bytes(causes)
     path.with_suffix(".zip.sha256").write_bytes(checksum(path))
 
 
@@ -263,17 +291,27 @@ def core_floor():
 
 
 def assemble(args):
-    """Checks that every target's ZIP and sidecar is present and matches, then
-    copies them beside a release manifest and the documentation page."""
+    """Assembles the verified ZIPs and sidecars, their shared causes list,
+    the release manifest and the documentation page."""
     floor = core_floor()
     page = args.page.read_text(encoding="utf-8")
     if not page.strip():
         raise ValueError(f"{args.page}: the documentation page is empty")
     archives = [archive_path(args.directory, target) for target in TARGETS]
-    expected = {path.name for path in archives} | {f"{path.name}.sha256" for path in archives}
+    causes_paths = [target_causes_path(args.directory, target) for target in TARGETS]
+    expected = ({path.name for path in archives} | {f"{path.name}.sha256" for path in archives}
+                | {path.name for path in causes_paths})
     actual = {path.name for path in args.directory.iterdir()}
     if actual != expected:
         raise ValueError(f"wrong asset inventory: missing {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
+    reference, *others = causes_paths
+    causes = reference.read_bytes()
+    validate_causes(causes, reference)
+    for path in others:
+        candidate = path.read_bytes()
+        validate_causes(candidate, path)
+        if candidate != causes:
+            raise ValueError(f"{path}: --causes output differs from {reference.name}")
     args.output.mkdir(parents=True)
     for target, path in zip(TARGETS, archives):
         sidecar = path.with_suffix(".zip.sha256")
@@ -288,6 +326,9 @@ def assemble(args):
 
     shutil.copyfile(args.page, args.output / PAGE)
     (args.output / f"{PAGE}.sha256").write_bytes(checksum(args.page, PAGE))
+    causes_path = args.output / CAUSES
+    causes_path.write_bytes(causes)
+    (args.output / f"{CAUSES}.sha256").write_bytes(checksum(causes_path))
 
     # The job journal belongs to the original computer. Replaying it on a
     # replacement could send an old cancellation to a build server. Task

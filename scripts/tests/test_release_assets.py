@@ -26,6 +26,9 @@ finally:
 REVISION = "a" * 40
 VERSION = "0.1.0"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+CAUSES = (b' {\r\n  "schema": "cortexkit.causes/v1", "owner": "motor",\r\n'
+          b'  "causes": [{"id": "fixture", "message": "caf\xc3\xa9"}]\r\n}\r\n')
+EMPTY_CAUSES = b'{"schema":"cortexkit.causes/v1","owner":"motor","causes":[]}'
 
 
 def scratch_directory(test):
@@ -48,6 +51,7 @@ class ReleaseAssets(unittest.TestCase):
         self.lockfile = self.root / "Cargo.lock"
         self.lockfile.write_bytes(b"lock fixture\n")
         self.lock_digest = hashlib.sha256(b"lock fixture\n").hexdigest()
+        self.causes_bytes = CAUSES
 
     def pack(self, target):
         if target == "darwin-arm64":
@@ -66,11 +70,10 @@ class ReleaseAssets(unittest.TestCase):
                                                 version=VERSION, lockfile=self.lockfile))
 
     def build(self, target, *, version=VERSION, revision=REVISION, manifest_revision=REVISION, lock_digest=None):
-        """A stand-in ck-motor that answers --version and --manifest as the
-        real one does. Like the real one, its manifest declares the module id
-        `ck-motor` unless SUBC_MODULE_ID names another. Test programs may not
-        run under a `ck-` name, which belongs to installed programs, so it
-        insists on `ckdev-motor`, or on an app of that name around it."""
+        """A stand-in ck-motor for the release probes. Its manifest declares
+        the module id `ck-motor` unless SUBC_MODULE_ID names another. Test
+        programs may not run under a `ck-` name, which belongs to installed
+        programs, so it insists on `ckdev-motor`, or on an app of that name around it."""
         manifest = {"module_id": "ck-motor", "module_version": version,
                     "provenance": {"build_git_sha": manifest_revision,
                                    "build_lock_digest": lock_digest or self.lock_digest}}
@@ -84,6 +87,9 @@ elif sys.argv[1] == "--manifest":
     manifest = {manifest!r}
     manifest["module_id"] = os.environ.get("SUBC_MODULE_ID", manifest["module_id"])
     print(json.dumps(manifest))
+elif sys.argv[1] == "--causes":
+    assert os.environ.get("SUBC_MODULE_ID") == "motor"
+    sys.stdout.buffer.write({self.causes_bytes!r})
 else:
     sys.exit(2)
 ''')
@@ -98,6 +104,7 @@ else:
                 archive = self.built / f"ck-motor-{target}.zip"
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  {archive.name}\n")
+                self.assertEqual((self.built / f"causes-motor-{target}.json").read_bytes(), CAUSES)
 
     def test_a_macos_package_holds_only_the_app(self):
         self.build("darwin-arm64")
@@ -121,6 +128,14 @@ else:
                 with self.assertRaisesRegex(ValueError, "ck-motor-linux-x64.zip"):
                     self.verify("linux-x64")
                 self.assertEqual(list(self.built.glob("*.sha256")), [])
+                self.assertEqual(list(self.built.glob("causes-motor-*.json")), [])
+
+    def test_a_binary_reporting_bad_causes_leaves_only_the_zip(self):
+        self.causes_bytes = EMPTY_CAUSES
+        self.build("linux-x64")
+        with self.assertRaisesRegex(ValueError, r"ck-motor-linux-x64\.zip: .*nonempty causes array"):
+            self.verify("linux-x64")
+        self.assertEqual([path.name for path in self.built.iterdir()], ["ck-motor-linux-x64.zip"])
 
     def make_inventory(self):
         for target in TARGETS:
@@ -135,6 +150,7 @@ else:
                     self.assertEqual(zipped.namelist(), [program, "THIRD-PARTY-NOTICES.md"])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+            (self.built / f"causes-motor-{target}.json").write_bytes(CAUSES)
 
     def assemble(self, output, floor="1.2.3"):
         with patch.dict(os.environ, {"MOTOR_REQUIRES_CORE": floor}):
@@ -144,7 +160,7 @@ else:
         self.make_inventory()
         release = self.root / "release"
         self.assemble(release)
-        names = [f"ck-motor-{target}.zip" for target in TARGETS] + ["module-motor.md"]
+        names = [f"ck-motor-{target}.zip" for target in TARGETS] + ["module-motor.md", "causes-motor.json"]
         self.assertEqual({path.name for path in release.iterdir()},
                          {*names, *(f"{name}.sha256" for name in names), "release-manifest.json"})
         self.assertEqual((release / "release-manifest.json").read_text(),
@@ -155,6 +171,9 @@ else:
         self.assertEqual(page.read_bytes(), self.page.read_bytes())
         digest = hashlib.sha256(page.read_bytes()).hexdigest()
         self.assertEqual((release / "module-motor.md.sha256").read_text(), f"{digest}  module-motor.md\n")
+        self.assertEqual((release / "causes-motor.json").read_bytes(), CAUSES)
+        digest = hashlib.sha256(CAUSES).hexdigest()
+        self.assertEqual((release / "causes-motor.json.sha256").read_bytes(), f"{digest}  causes-motor.json\n".encode())
 
     def test_restore_keeps_the_destination_computers_task_folders(self):
         self.make_inventory()
@@ -196,6 +215,39 @@ else:
         (self.built / "ck-motor-linux-arm64.zip.sha256").unlink()
         with self.assertRaisesRegex(ValueError, "wrong asset inventory: missing .*linux-arm64"):
             self.assemble(self.root / "release-missing")
+
+    def test_assembly_requires_causes_from_every_target(self):
+        self.make_inventory()
+        (self.built / "causes-motor-windows-arm64.json").unlink()
+        with self.assertRaisesRegex(ValueError, r"wrong asset inventory: missing .*causes-motor-windows-arm64\.json"):
+            self.assemble(self.root / "release")
+
+    def test_assembly_rejects_invalid_causes(self):
+        self.make_inventory()
+        staged = self.built / "causes-motor-linux-x64.json"
+        cases = (
+            (b"{", "UTF-8 JSON"),
+            (CAUSES.replace(b"\xc3\xa9", b"\xff"), "UTF-8 JSON"),
+            (CAUSES.decode("utf-8").encode("utf-16"), "UTF-8 JSON"),
+            (b"[]", "JSON object"),
+            (CAUSES.replace(b"causes/v1", b"causes/v2"), "schema must be"),
+            (CAUSES.replace(b'"motor"', b'"other"'), "owner must be"),
+            (CAUSES.replace(b'"causes"', b'"not_causes"'), "nonempty causes array"),
+            (b'{"schema":"cortexkit.causes/v1","owner":"motor","causes":"bad"}', "nonempty causes array"),
+            (EMPTY_CAUSES, "nonempty causes array"),
+            (b'{"schema":"cortexkit.causes/v1","owner":"motor","causes":[NaN]}', "UTF-8 JSON"),
+        )
+        for payload, reason in cases:
+            with self.subTest(payload=payload):
+                staged.write_bytes(payload)
+                with self.assertRaisesRegex(ValueError, rf"causes-motor-linux-x64\.json: .*{reason}"):
+                    self.assemble(self.root / "release")
+
+    def test_assembly_rejects_even_whitespace_differences_in_causes(self):
+        self.make_inventory()
+        (self.built / "causes-motor-windows-arm64.json").write_bytes(CAUSES.replace(b"\r\n", b"\n"))
+        with self.assertRaisesRegex(ValueError, r"causes-motor-windows-arm64\.json: --causes output differs"):
+            self.assemble(self.root / "release")
 
     # `readelf --wide` output for a static program, and what a program that
     # needs the computer's C library adds to it.
