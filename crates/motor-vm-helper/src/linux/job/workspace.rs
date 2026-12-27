@@ -543,6 +543,12 @@ mod tests {
         let removed = delete(&jobs.workspaces, &account, disk_id)
             .unwrap()
             .unwrap();
+        // A retry can confirm the deletion before the first caller has released
+        // the blocks. It has no image of its own to reclaim.
+        assert!(delete(&jobs.workspaces, &account, disk_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(old.metadata().unwrap().len(), 4096);
         let new = make();
         reclaim_space(removed);
         assert_eq!(old.metadata().unwrap().len(), 0);
