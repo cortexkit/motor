@@ -900,11 +900,15 @@ runner retains a terminal evidence detail, `memory[stall_ms=…]` records the
 cgroup's last available memory stall total; `unavailable` means no sample was
 read.
 
-When a Linux job fails after the runner observes fewer than 64 MiB free or fewer
+When a Linux job ends after the runner observes fewer than 64 MiB free or fewer
 than 256 free inodes in its checkout or build volume, it can add a `runner:` note
 to stderr naming the disk space or file count limit. The note suggests cleaning
 `target/` or building fewer targets at once, and is omitted when output storage
 is full or the job was stopped by an out-of-memory kill.
+
+The terminal record can report a full disk even when the runner cannot save
+the stderr note. A full disk can also prevent the command from writing its own
+files. See [output recovery](wire-protocol.md#7-attach-replay-and-reattach).
 
 **Returned files.** `return_paths` names files relative to the request's `cwd`;
 `return_max_bytes` caps their total size, 262,144 bytes when absent. A larger
@@ -1204,6 +1208,13 @@ Tests: `command_line_one_word_is_verbatim`,
 | 202 | The runner stopped the command at its timeout. |
 | 203 | The job was cancelled. |
 | 204 | The request could not be built locally, because of bad arguments or a local problem such as the checkout or git; nothing was submitted. Retrying without a change will not help. |
+| 205 | The command exited with 0 but the runner reports missing output. The command ran. |
+
+`run` and `attach` warn on stderr when the runner reports a full disk or missing
+output. Only confirmed missing output changes a successful exit to 205. A
+nonzero exit, signal, cancellation or timeout keeps its usual status. The
+terminal record, `--record-file` and `attach --status` keep the command's
+actual outcome. Reattaching cannot recover output the runner never saved.
 
 If the status is 0 but the terminal record's `pipestatus` holds another code,
 `run` and `attach` end with `a part of the last pipe failed: 1, 0` on stderr. The

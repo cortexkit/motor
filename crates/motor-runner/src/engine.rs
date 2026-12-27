@@ -62,10 +62,12 @@ mod sibling_eviction;
 mod tenant_admission;
 #[path = "terminal_evidence.rs"]
 pub(crate) mod terminal_evidence;
+mod unit_output;
 #[cfg(any(windows, test))]
 mod windows_maintenance;
 mod withdraw;
 use pending_start::*;
+use unit_output::OutputPass;
 
 /// Disk headroom for concurrent build-target growth and scratch files, not a quota.
 pub const DEFAULT_FREE_SPACE_FLOOR_BYTES: u64 = 128 * 1024 * 1024 * 1024;
@@ -7568,201 +7570,6 @@ impl Runner {
             self.end_output(id, stream, None)
         }
     }
-    fn monitor_unit(&self, id: Uuid) {
-        if let Err(error) = self.follow_unit(id) {
-            tracing::error!(%id, %error, "durable job monitoring failed");
-            // Keep the live unit's workspace reserved even if its output cannot
-            // be saved. Only release it after the unit has actually stopped.
-            let unit_exited = loop {
-                let process = self.core.inner.lock().unwrap().jobs[&id].process;
-                match self.unit_alive(process) {
-                    Ok(Some(true)) | Err(_) => {
-                        std::thread::park_timeout(Duration::from_millis(500))
-                    }
-                    Ok(alive) => break alive == Some(false),
-                }
-            };
-            if disk::storage_full(&error) {
-                let mut inner = self.core.inner.lock().unwrap();
-                inner
-                    .jobs
-                    .get_mut(&id)
-                    .unwrap()
-                    .execution_evidence
-                    .get_or_insert_with(Default::default)
-                    .output_storage_full = true;
-                drop(inner);
-                self.release_disk_reserve();
-            }
-            let job = self.core.inner.lock().unwrap().jobs[&id].clone();
-            // Replay failures do not invalidate independent exit evidence.
-            let result = if job.durable_output {
-                let directory = self
-                    .core
-                    .trees
-                    .state
-                    .join("sandboxes")
-                    .join(id.to_string())
-                    .join("output");
-                self.finish_ended_unit(id, job.process, &directory, Some(&error), unit_exited)
-            } else {
-                self.finish_execution(
-                    id,
-                    Err(io::Error::other(format!("monitor_output: {error}"))),
-                    unit_exited,
-                )
-            };
-            if let Err(error) = result {
-                tracing::error!(%id, %error, "terminal bookkeeping failed");
-            }
-        }
-    }
-    fn recovery_diagnostic(
-        &self,
-        id: Uuid,
-        process: Option<platform::ProcessIdentity>,
-        alive: bool,
-    ) -> io::Result<()> {
-        let unit = process
-            .and_then(|p| p.unit)
-            .map(|id| self.core.backend.unit_name(&self.core.config, id))
-            .unwrap_or_else(|| "unrecorded".into());
-        self.output(id, OutputStream::Stderr,
-            format!("runner recovery: job_id={id} outcome_unknown unit={unit} unit_alive={alive}; runner will not retry the job automatically; query exec.status or exec.attach by job_id\n").as_bytes())
-    }
-    fn follow_unit(&self, id: Uuid) -> io::Result<()> {
-        self.start_working_memory(id);
-        self.reset_output_cursors(id);
-        use std::io::{Seek, SeekFrom};
-        let (process, durable) = {
-            let inner = self.core.inner.lock().unwrap();
-            let job = &inner.jobs[&id];
-            (job.process, job.durable_output)
-        };
-        let directory = self
-            .core
-            .trees
-            .state
-            .join("sandboxes")
-            .join(id.to_string())
-            .join("output");
-        if !durable {
-            self.output(id, OutputStream::Stderr,
-                format!("runner recovery: job_id={id} reattached unit={} unit_alive=true; legacy pipe output lost\n",
-                    process.and_then(|p| p.unit).map(|u| self.core.backend.unit_name(&self.core.config, u)).unwrap_or_default()).as_bytes())?;
-        }
-        let mut alive = true;
-        let mut unit_exited = false;
-        let mut inspect_at = std::time::Instant::now();
-        #[cfg(target_os = "linux")]
-        let mut polling = crate::systemd::PollBackoff::monitoring();
-        loop {
-            // Poll systemctl less often than we tail output to keep quiet jobs cheap.
-            if std::time::Instant::now() >= inspect_at {
-                let job = self.core.inner.lock().unwrap().jobs[&id].clone();
-                let evidence = self.execution_evidence(&job);
-                self.core
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .jobs
-                    .get_mut(&id)
-                    .unwrap()
-                    .execution_evidence = Some(evidence);
-                let was_alive = alive;
-                alive = match self.unit_alive(process) {
-                    Ok(alive) => {
-                        unit_exited = alive == Some(false);
-                        alive == Some(true)
-                    }
-                    Err(error) => {
-                        tracing::warn!(%id, %error, "cannot inspect reattached unit; retrying");
-                        std::thread::park_timeout(Duration::from_millis(500));
-                        continue;
-                    }
-                };
-                #[cfg(target_os = "linux")]
-                let delay = polling.next_delay();
-                #[cfg(not(target_os = "linux"))]
-                let delay = Duration::from_millis(500);
-                inspect_at = std::time::Instant::now() + delay;
-                if was_alive && !alive {
-                    let kill = self.core.inner.lock().unwrap().jobs[&id].kill.clone();
-                    if let Some((killed, at)) = kill {
-                        tracing::info!(job_id = %id, killed = ?killed,
-                            since_kill_ms = self.now().saturating_sub(at), "killed job's unit exit observed");
-                    }
-                }
-            }
-            let mut output_unavailable = false;
-            let mut unread_output = false;
-            if durable {
-                for (name, stream) in [
-                    ("stdout", OutputStream::Stdout),
-                    ("stderr", OutputStream::Stderr),
-                ] {
-                    let offset = self.output_cursor(id, &stream);
-                    let read = || -> io::Result<Vec<u8>> {
-                        let mut file = crate::filesystem::read_nofollow(&directory.join(name))?;
-                        file.seek(SeekFrom::Start(offset))?;
-                        let mut bytes = Vec::new();
-                        file.take(OUTPUT_LOG_READ_BYTES).read_to_end(&mut bytes)?;
-                        Ok(bytes)
-                    };
-                    match read() {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            self.output_at(id, stream, &bytes, Some(offset + bytes.len() as u64))?;
-                            unread_output |= bytes.len() as u64 == OUTPUT_LOG_READ_BYTES;
-                            // Drain all remaining bytes before retaining a terminal.
-                            continue;
-                        }
-                        Err(error) if alive => {
-                            // A log read failure cannot release a live unit's
-                            // workspace. Keep monitoring it until it really ends.
-                            tracing::warn!(%id, %error, "reattached output unavailable");
-                        }
-                        Err(error) => {
-                            output_unavailable = true;
-                            tracing::warn!(%id, %error, "ended unit output unavailable; recovering exit status");
-                        }
-                        Ok(_) if !alive => {
-                            self.end_output(id, stream, Some(offset))?;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !alive {
-                if durable && !output_unavailable {
-                    // Repeat while either durable log still has unread bytes.
-                    let inner = self.core.inner.lock().unwrap();
-                    let job = &inner.jobs[&id];
-                    if fs::metadata(directory.join("stdout"))
-                        .is_ok_and(|m| m.len() > job.stdout_offset)
-                        || fs::metadata(directory.join("stderr"))
-                            .is_ok_and(|m| m.len() > job.stderr_offset)
-                    {
-                        continue;
-                    }
-                }
-                if durable {
-                    return self.finish_ended_unit(id, process, &directory, None, unit_exited);
-                }
-                return self.finish_execution(
-                    id,
-                    Err(io::Error::other(
-                        "legacy_unit_ended: no retained exit status",
-                    )),
-                    unit_exited,
-                );
-            }
-            // Pause only once the logs are read to their end. A waiting cancel
-            // still goes ahead of the next output commit.
-            if !unread_output {
-                std::thread::park_timeout(Duration::from_millis(25));
-            }
-        }
-    }
     fn finish_unobserved_unit(&self, id: Uuid, reason: &str, unit_exited: bool) -> io::Result<()> {
         let job = self.core.inner.lock().unwrap().jobs[&id].clone();
         if job.durable_output {
@@ -7816,7 +7623,12 @@ impl Runner {
             None => error,
         });
         self.report_unit_pipestatus(id, directory);
-        self.finish_execution(id, status.map(backend::ExecutionOutcome::Unix), unit_exited)
+        self.finish_with_output(
+            id,
+            status.map(backend::ExecutionOutcome::Unix),
+            unit_exited,
+            monitor_error.map(|_| directory),
+        )
     }
     #[cfg(target_os = "linux")]
     fn unproven_pid_bootstrap_status(
@@ -8024,7 +7836,7 @@ impl Runner {
     fn end_output(&self, id: Uuid, stream: OutputStream, offset: Option<u64>) -> io::Result<()> {
         let log = self.job_log(id);
         let _write = log.write_for_output();
-        self.output_pages_locked(id, stream, &[], offset, true, &log)
+        self.output_pages_locked(id, stream, &[], offset, OutputPass::End, &log)
     }
     fn output_stream_index(stream: &OutputStream) -> usize {
         usize::from(*stream == OutputStream::Stderr)
@@ -8032,12 +7844,15 @@ impl Runner {
     fn output_cursor(&self, id: Uuid, stream: &OutputStream) -> u64 {
         self.job_log(id).output_streams.lock().unwrap()[Self::output_stream_index(stream)].cursor
     }
-    fn reset_output_cursors(&self, id: Uuid) {
+    fn reset_output_cursors(&self, id: Uuid, finalizer: bool) {
         let log = self.job_log(id);
         let _write = log.write_for_output();
         let mut streams = log.output_streams.lock().unwrap();
         let inner = self.core.inner.lock().unwrap();
         let job = &inner.jobs[&id];
+        if !finalizer && (inner.finalizing.contains(&id) || job.terminal.is_some()) {
+            return;
+        }
         streams[0].reset(job.stdout_offset);
         streams[1].reset(job.stderr_offset);
     }
@@ -8052,7 +7867,7 @@ impl Runner {
         log: &JobLog,
         _write: &std::sync::MutexGuard<'_, ()>,
     ) -> io::Result<()> {
-        self.output_pages_locked(id, stream, bytes, offset, false, log)
+        self.output_pages_locked(id, stream, bytes, offset, OutputPass::Data, log)
     }
     /// The caller holds the job's write lock through rewriting and all page commits.
     fn output_pages_locked(
@@ -8061,20 +7876,26 @@ impl Runner {
         stream: OutputStream,
         bytes: &[u8],
         offset: Option<u64>,
-        eof: bool,
+        mut pass: OutputPass<'_>,
         log: &JobLog,
     ) -> io::Result<()> {
         let directory = self.record_path(id).parent().unwrap().to_owned();
-        let rewrites = self
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .jobs
-            .get(&id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "output job expired"))?
-            .output_rewrites
-            .clone();
+        let rewrites = {
+            let inner = self.core.inner.lock().unwrap();
+            let job = inner
+                .jobs
+                .get(&id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "output job expired"))?;
+            // A cancellation or deadline can claim finalization while the monitor
+            // is reading the file. Only the finalizer may copy the suffix then.
+            if offset.is_some()
+                && (job.terminal.is_some()
+                    || (inner.finalizing.contains(&id) && !pass.recovering()))
+            {
+                return Ok(());
+            }
+            job.output_rewrites.clone()
+        };
         let mut streams = log.output_streams.lock().unwrap();
         let matcher = &mut streams[Self::output_stream_index(&stream)];
         let mut source_offset =
@@ -8087,9 +7908,12 @@ impl Runner {
         } else {
             REPLAY_PAGE_BYTES as usize
         };
-        let pages = matcher.push(&rewrites, bytes, eof, page_bytes);
+        let pages = matcher.push(&rewrites, bytes, pass.eof(), page_bytes);
         let result = (|| {
             for page in pages {
+                if let OutputPass::Recover { remaining, .. } = &mut pass {
+                    self.check_recovery_space(id, page.bytes.len(), remaining)?;
+                }
                 let mut job = self
                     .core
                     .inner
@@ -8472,6 +8296,15 @@ impl Runner {
         status: io::Result<backend::ExecutionOutcome>,
         execution_ended: bool,
     ) -> io::Result<()> {
+        self.finish_with_output(id, status, execution_ended, None)
+    }
+    fn finish_with_output(
+        &self,
+        id: Uuid,
+        status: io::Result<backend::ExecutionOutcome>,
+        execution_ended: bool,
+        unread_logs: Option<&Path>,
+    ) -> io::Result<()> {
         // git status over a large workspace takes a while, so it runs before
         // terminal persistence without the state lock. Claim finalization under
         // that lock so neither cancel nor the scheduler can signal the exited
@@ -8507,7 +8340,10 @@ impl Runner {
         self.unseal_stopped_source(id);
         let ended_ms = self.now();
         job.mem_working_peak_mib.stop();
-        let evidence = self.execution_evidence(&job);
+        let mut evidence = self.execution_evidence(&job);
+        if let Some(directory) = unread_logs {
+            self.recover_unit_output(id, directory, &mut evidence);
+        }
         let oom_stopped = evidence.oom_killed()
             || self
                 .core
@@ -8796,7 +8632,7 @@ impl Runner {
             }
             let explanation = if let Some(error) = &monitoring_error {
                 Some(self.explained_terminal(&job, "exit_evidence_unavailable", error, &evidence))
-            } else if oom_stopped {
+            } else if oom_stopped && !evidence.output_incomplete {
                 Some(self.explained_terminal(
                     &job,
                     "out_of_memory",
@@ -8811,6 +8647,13 @@ impl Runner {
                     &job,
                     "disk_full",
                     "disk full: the job ran; retained exit status is authoritative",
+                    &evidence,
+                ))
+            } else if evidence.output_incomplete {
+                Some(self.explained_terminal(
+                    &job,
+                    "output_incomplete",
+                    "some output could not be saved; retained exit status is authoritative",
                     &evidence,
                 ))
             } else if self.core.config.boat_profile {

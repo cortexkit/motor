@@ -208,6 +208,168 @@ async fn cancel_after_monitor_lost_an_exited_process_finalizes_record() {
     assert_execution_ended_wire(&terminal, false);
 }
 
+#[test]
+fn stopped_unit_recovers_only_the_uncommitted_suffix_after_an_index_failure() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let fail = Arc::new(AtomicBool::new(false));
+    config.before_job_write = Some({
+        let fail = fail.clone();
+        Arc::new(move |path| {
+            if path.ends_with("record.json") && fail.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            Ok(())
+        })
+    });
+    let runner = Runner::open(config.clone()).unwrap();
+    let id = running_record(&f, &runner);
+    set_rewrite_rules(&runner, id, rewrite_rules());
+    let directory = config
+        .state_dir()
+        .join("sandboxes")
+        .join(id.to_string())
+        .join("output");
+    fs::create_dir_all(&directory).unwrap();
+    let mut stdout = b"first\n".to_vec();
+    runner
+        .output_at(id, OutputStream::Stdout, &stdout, Some(stdout.len() as u64))
+        .unwrap();
+    // Cross a read boundary and end with a path requiring an explicit EOF.
+    stdout.extend(vec![b'x'; OUTPUT_LOG_READ_BYTES as usize]);
+    stdout.extend_from_slice(b" /w/repo");
+    fs::write(directory.join("stdout"), &stdout).unwrap();
+    fs::write(directory.join("stderr"), b"err /w/repo/sibling\n").unwrap();
+    fs::write(directory.join("exit"), b"0\n").unwrap();
+    fail.store(true, Ordering::SeqCst);
+    runner.monitor_unit(id);
+    assert!(!fail.load(Ordering::SeqCst));
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    assert_eq!(job.stdout_offset, stdout.len() as u64);
+    assert_eq!(job.stderr_offset, b"err /w/repo/sibling\n".len() as u64);
+    let detail = job.terminal.unwrap().refusal_detail.unwrap();
+    assert!(detail.starts_with("rule=disk_full;"), "{detail}");
+    assert!(!detail.contains("output_incomplete"), "{detail}");
+    stdout.truncate(stdout.len() - b"/w/repo".len());
+    stdout.extend_from_slice(b"/caller/workspace");
+    let expected = (stdout, b"err /s\n".to_vec());
+    assert_eq!(rewritten_replay(&runner, id), expected);
+    drop(runner);
+    assert_eq!(rewritten_replay(&reopen(config), id), expected);
+}
+
+#[test]
+fn stopped_unit_persists_missing_output_even_on_exit_zero() {
+    for (errno, prefix) in [
+        (libc::ENOSPC, "rule=disk_full; output_incomplete=true;"),
+        (libc::EIO, "rule=output_incomplete;"),
+    ] {
+        let f = Fixture::new();
+        let mut config = f.config();
+        config.manual_tick = true;
+        let writes = Arc::new(AtomicU64::new(0));
+        config.before_job_write = Some({
+            let writes = writes.clone();
+            Arc::new(move |path| {
+                if path.ends_with("chunk-1") {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(())
+            })
+        });
+        let runner = Runner::open(config.clone()).unwrap();
+        let id = running_record(&f, &runner);
+        // The fixed prefix is independent of the job's environment, even
+        // when a value happens to be the name of the rule itself.
+        {
+            let mut inner = runner.core.inner.lock().unwrap();
+            let request = inner.jobs.get_mut(&id).unwrap().request.as_mut().unwrap();
+            request
+                .env
+                .insert("RUST_LOG".into(), "output_incomplete".into());
+            request
+                .env
+                .insert("CARGO_TERM_COLOR".into(), "disk_full".into());
+        }
+        let directory = config
+            .state_dir()
+            .join("sandboxes")
+            .join(id.to_string())
+            .join("output");
+        fs::create_dir_all(&directory).unwrap();
+        runner
+            .output_at(id, OutputStream::Stdout, b"ok\n", Some(3))
+            .unwrap();
+        fs::write(directory.join("stdout"), b"ok\nend\n").unwrap();
+        fs::write(directory.join("stderr"), b"").unwrap();
+        fs::write(directory.join("exit"), b"0\n").unwrap();
+        runner.monitor_unit(id);
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        let check = |runner: &Runner| {
+            assert_eq!(rewritten_replay(runner, id), (b"ok\n".to_vec(), Vec::new()));
+            let frames = runner.replay(id, 1).unwrap();
+            let [Frame::Terminal(t)] = frames.as_slice() else {
+                panic!("expected only a terminal: {frames:?}")
+            };
+            assert_eq!(t.outcome, Outcome::Exit { code: 0 });
+            assert_eq!(t.ran, Some(Ran::Remote));
+            assert!(t.execution_ended());
+            let detail = t.refusal_detail().unwrap();
+            assert!(detail.starts_with(prefix), "{detail}");
+        };
+        check(&runner);
+        drop(runner);
+        check(&reopen(config));
+    }
+}
+
+#[test]
+fn stopped_unit_recovers_stderr_when_stdout_will_not_fit() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let full = Arc::new(AtomicBool::new(false));
+    config.before_job_write = Some({
+        let full = full.clone();
+        Arc::new(move |path| {
+            if path.ends_with("chunk-0") && full.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            Ok(())
+        })
+    });
+    let runner = Runner::open(config.clone()).unwrap();
+    let id = running_record(&f, &runner);
+    let directory = config
+        .state_dir()
+        .join("sandboxes")
+        .join(id.to_string())
+        .join("output");
+    fs::create_dir_all(&directory).unwrap();
+    File::create(directory.join("stdout"))
+        .unwrap()
+        .set_len(REPLAY_BYTES + 1)
+        .unwrap();
+    fs::write(directory.join("stderr"), b"last line\n").unwrap();
+    fs::write(directory.join("exit"), b"0\n").unwrap();
+    full.store(true, Ordering::SeqCst);
+    runner.monitor_unit(id);
+    assert_eq!(
+        rewritten_replay(&runner, id),
+        (Vec::new(), b"last line\n".to_vec())
+    );
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    assert_eq!(job.stdout_offset, 0);
+    assert!(job
+        .terminal
+        .unwrap()
+        .refusal_detail()
+        .unwrap()
+        .starts_with("rule=disk_full; output_incomplete=true;"));
+}
+
 fn systemd_runner(f: &Fixture, state: &str) -> (Runner, Arc<Mutex<Vec<Vec<String>>>>) {
     systemd_runner_with_state(f, Arc::new(Mutex::new(state.to_string())))
 }

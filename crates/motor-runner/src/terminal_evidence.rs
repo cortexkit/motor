@@ -8,6 +8,7 @@ mod cpu_probe;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExecutionEvidence {
     pub(crate) output_storage_full: bool,
+    pub(crate) output_incomplete: bool,
     peak: Option<u64>,
     limit: Option<u64>,
     max_events: Option<u64>,
@@ -563,11 +564,26 @@ impl Runner {
                 }
             }
         }
+        // The fixed prefix is for callers, not free text. An environment
+        // value such as "disk_full" must not redact the rule itself.
+        let prefix = if rule == "disk_full" && evidence.output_incomplete {
+            "rule=disk_full; output_incomplete=true;".to_owned()
+        } else {
+            format!("rule={rule};")
+        };
         let reason: String = reason.chars().take(512).collect();
-        self.safe_refusal_detail(
-            format!("rule={rule}; {}{withdrawal}; {reason}", evidence.detail()),
+        let mut detail = self.safe_refusal_detail(
+            format!("{}{}; {reason}", evidence.detail(), withdrawal),
             job.request.iter().flat_map(|r| r.env.values().cloned()),
-        )
+        );
+        let mut end = detail
+            .len()
+            .min(REFUSAL_DETAIL_MAX_BYTES - prefix.len() - 1);
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        format!("{prefix} {detail}")
     }
 }
 

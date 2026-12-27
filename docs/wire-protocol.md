@@ -526,6 +526,23 @@ sending a manifest that does not match the chunks already sent. Tests:
 `backlog_terminal_on_lifecycle_reconnect_keeps_streaming_chunks_contiguous`,
 `backlog_terminal_after_host_restart_keeps_streaming_chunks_contiguous`.
 
+7.3b. A Linux runner that cannot save output from a job's logs tries once
+after the command ends to copy the unread part of each log. It starts at the
+last committed source offset. This does not run the command again. Missing
+output has no sequence number and does not change the command's exit code.
+Check the prefix of `terminal.refusal_detail`, including on a successful exit:
+
+- `rule=disk_full; output_incomplete=true;` means the disk filled up and the
+  runner could not save all the output.
+- `rule=disk_full;` without that marker means the disk filled up. Files and
+  output may be incomplete even if the runner saved everything it could read.
+- `rule=output_incomplete;` reports missing output without a disk-full report.
+
+The rest of the detail is diagnostic text. Older runners can report a full
+disk without indicating whether output is missing. Tests:
+`stopped_unit_recovers_only_the_uncommitted_suffix_after_an_index_failure`,
+`stopped_unit_persists_missing_output_even_on_exit_zero`.
+
 7.4. Once `ck-motor` has attempted to send `run`, it resubmits the command only
 when the runner proves that it never started, and it never invents a
 before-start outcome. If the acknowledgement is lost, it

@@ -270,7 +270,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **CPUs.** `--vcpus` reserves CPUs; the command can't use more than it reserved.
 - **Memory.** A job can ask for memory in whole GiB, unless you turn off [`/memory_sizes`](#/memory_sizes). A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed. `ck motor run` ends with a line that names the most the job used, for example "used at most 4.2 of 16 GiB of memory". Asking for much more than that makes a job wait longer for a server.
 - **Timeout.** The timeout counts from the moment the command starts. When it runs out, the whole job is stopped.
-- **Disk.** The checkout and everything the job writes share one disk: 96 GiB on the build servers, where it stays for the checkout's next job, and about 68 GiB on an overflow sandbox. When it is full, programs fail with "No space left on device", and the job's last lines say so, also if the command ended with 0. The build folder is usually what fills it: build fewer targets at once, or leave out Rust's debug data with `CARGO_PROFILE_DEV_DEBUG=0`.
+- **Disk.** The checkout and everything the job writes share one disk: 96 GiB on the build servers, where it stays for the checkout's next job, and about 68 GiB on an overflow sandbox. If the disk fills up, even the last lines of output can be missing. Check the warning at the end of `ck motor run`. Build fewer targets at once, or leave out Rust's debug data with `CARGO_PROFILE_DEV_DEBUG=0`.
 
 ### Windows
 
@@ -484,6 +484,9 @@ Exit status:
 | 202 | The command reached its timeout and was stopped. |
 | 203 | The job was cancelled. |
 | 204 | The request couldn't be built on your computer (bad arguments, or a problem with the checkout or Git). Nothing was sent. |
+| 205 | The command exited with 0, but the runner could not save all its output. Check what the command did before running it again. |
+
+If the job reaches its disk limit, `ck motor run` and `ck motor attach` warn that output and files may be incomplete. A full disk alone does not change the exit status. If the runner reports missing output, the warning includes the command's original exit code. A nonzero code stays the same. `ck motor attach --status` still reports the original result.
 
 When a command ends with a pipe, its exit status is the one of the pipe's last part. So `cargo test | tail` ends with 0 even when the tests failed. If the status is 0 but another part of the last pipe failed, `ck motor run` and `ck motor attach` say so in one line at the end, with the exit code of each part in order:
 
