@@ -686,10 +686,9 @@ impl Handler {
         }
     }
 
-    /// ck-motor refuses every job until its first settings are applied, and the
-    /// client library asks for them only once. A daemon that is slow while the
-    /// computer starts would leave it like that until somebody changes a setting.
-    /// So ask again after 1 s, then after twice as long each time, up to 60 s.
+    /// The client library retries an unanswered request, but not an explicit
+    /// error from the service or a failed catalog update. Either can happen
+    /// during startup and leave all builds blocked until a setting changes.
     fn ask_again_for_first_settings(&self) {
         let Some(managed) = &self.managed else {
             return;
@@ -1324,7 +1323,9 @@ impl ModuleHandler for Handler {
     async fn on_config_error(&self, error: ConfigError) {
         if let Some(managed) = &self.managed {
             *managed.delivery_error.lock().unwrap() = Some(error.to_string());
-            self.ask_again_for_first_settings();
+            if !matches!(error, ConfigError::Timeout) {
+                self.ask_again_for_first_settings();
+            }
         }
     }
 

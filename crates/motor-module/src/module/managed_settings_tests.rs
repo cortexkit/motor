@@ -390,6 +390,10 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
 async fn first_settings_are_asked_for_again_after_a_failed_answer() {
     let mut daemon = Daemon::start(true).await;
     let (corr, _) = daemon.request("config.declare").await;
+    // The client library retries a timeout. It must not also start our retry.
+    daemon.handler.on_config_error(ConfigError::Timeout).await;
+    let attempts = &daemon.handler.managed.as_ref().unwrap().asked_again;
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 0);
     daemon.reply(corr, json!({"op":"config.declare"})).await;
     for op in ["config.get", "catalog.update"] {
         if op == "catalog.update" {
