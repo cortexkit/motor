@@ -20,8 +20,9 @@ use subc_client_rs::{
         ConfigDeclareRequest, ConfigError, ConfigReviewReply, ConfigReviewRequest, ConfigState,
         ConfigView,
     },
-    BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, ModuleHandle, ModuleHandler,
-    RequestClass, RequestCtx, RequestPool, RequestPools, RouteBindRequest, RouteHandle,
+    BindDecision, ConnectionEnd, HandlerOutcome, HealthAnswer, HealthReport, ModuleHandle,
+    ModuleHandler, RequestClass, RequestCtx, RequestPool, RequestPools, RouteBindRequest,
+    RouteHandle,
 };
 use subc_protocol::{
     manifest::{
@@ -1386,6 +1387,9 @@ impl ModuleHandler for Handler {
         self.direct_jobs.lock().unwrap().clear();
     }
     async fn health(&self) -> HealthReport {
+        self.health_answer().await.into_parts().0
+    }
+    async fn health_answer(&self) -> HealthAnswer {
         let startup_error = self.startup_error.lock().unwrap().clone();
         let reason = startup_error.or_else(|| {
             if self.motor.get().is_none() {
@@ -1403,14 +1407,11 @@ impl ModuleHandler for Handler {
             }
             None
         });
-        let mut report = {
-            let cache = self.health_cache.lock().unwrap();
-            let now = tokio::time::Instant::now();
-            match reason.as_deref() {
-                Some(reason) => cache.report_with_refusal(now, Some(reason)),
-                None => cache.report(now),
-            }
-        };
+        let (mut report, causes) = self
+            .health_cache
+            .lock()
+            .unwrap()
+            .sample(tokio::time::Instant::now(), reason.as_deref());
         // These counters describe this machine's module, not remote hosts.
         if let Some(serde_json::Value::Object(metrics)) = report.metrics.as_mut() {
             if let Some(settings) = &self.managed {
@@ -1430,7 +1431,7 @@ impl ModuleHandler for Handler {
                 crate::diagnostics::health_metrics(),
             );
         }
-        report
+        HealthAnswer::new(report).with_causes(causes)
     }
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let result = async {

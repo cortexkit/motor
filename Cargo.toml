@@ -20,11 +20,11 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [workspace.dependencies]
-subc-protocol = "=0.40.17"
+subc-protocol = "=0.40.19"
 subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.34"
+subc-client-rs = "=0.52.35"
 subc-os = "=0.1.95"
-subc-config = "=0.2.18"
+subc-config = "=0.2.19"
 subc-jsonc = "=0.1.8"
 cortexkit-store-types = "=0.2.2"
 serde = { version = "1", features = ["derive"] }

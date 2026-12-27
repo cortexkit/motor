@@ -1,4 +1,16 @@
 use super::*;
+use subc_client_rs::HealthAnswer;
+
+impl HealthCache {
+    fn report(&self, now: Instant) -> HealthReport {
+        self.sample(now, None).0
+    }
+
+    fn answer(&self, now: Instant, refusal: Option<&str>) -> HealthAnswer {
+        let (report, causes) = self.sample(now, refusal);
+        HealthAnswer::new(report).with_causes(causes)
+    }
+}
 
 #[test]
 fn linux_availability_requires_the_broker_not_a_runner_sample() {
@@ -239,7 +251,7 @@ fn local_failure_preserves_failing_status_and_marks_platforms_unavailable() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
     cache.update(Some(true), now);
-    let report = cache.report_with_refusal(now, Some("storage_lease_busy"));
+    let (report, _) = cache.sample(now, Some("storage_lease_busy"));
     assert_eq!(report.status, HealthStatus::Failing);
     assert!(report.detail.unwrap().contains("storage_lease_busy"));
     let metrics = report.metrics.unwrap();
@@ -360,7 +372,7 @@ fn linux_health_never_mentions_a_direct_runner() {
 fn failing_detail_leads_with_reason_before_caller_facing_summary() {
     let now = Instant::now();
     let cache = hosted_text_cache(now);
-    let report = cache.report_with_refusal(now, Some("module_not_initialized"));
+    let (report, _) = cache.sample(now, Some("module_not_initialized"));
     assert_eq!(report.status, HealthStatus::Failing);
     let detail = report.detail.unwrap();
     assert!(
@@ -447,7 +459,7 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
         let mut cache = HealthCache::default();
         cache.update(Some(true), now);
         cache.account = Some(account_health(check, enabled));
-        cache.report(now)
+        cache.answer(now, None)
     };
     let start = Instant::now();
     let fresh = HealthCache::default();
@@ -457,7 +469,7 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
     }
     let mut stalled = HealthCache::default();
     stalled.update(Some(true), start);
-    let refused = |reason| fresh.report_with_refusal(start, Some(reason));
+    let refused = |reason| fresh.answer(start, Some(reason));
     let (ok, degraded, not_ready) = (
         HealthStatus::Ok,
         HealthStatus::Degraded,
@@ -470,49 +482,70 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
     let signed_out = "Builds need a CortexKit account. Sign in with `ck account login`";
     let no_broker = "The build servers can't be reached, so no new build can start. \
                      Check your network; Remote Builds keeps trying";
-    for (state, report, status, expected_summary) in [
+    for (state, answer, status, expected_summary, code, group) in [
         (
             "waits for settings",
             refused("waiting for settings from the daemon"),
             not_ready,
             not_started,
+            "module_not_ready",
+            "wait",
         ),
         (
             "storage held",
             refused("storage_lease_busy"),
             not_ready,
             not_started,
+            "module_not_ready",
+            "wait",
         ),
         (
             "first check",
-            fresh.report(start),
+            fresh.answer(start, None),
             ok,
             "Remote Builds is checking your sign-in. That takes less than a minute",
+            "checking_sign_in",
+            "wait",
         ),
-        ("checks fail", failing.report(start), degraded, no_check),
         (
-            "checks stopped",
-            stalled.report(start + STALE_AFTER),
+            "checks fail",
+            failing.answer(start, None),
             degraded,
             no_check,
+            "sign_in_unconfirmed",
+            "sign_in",
+        ),
+        (
+            "checks stopped",
+            stalled.answer(start + STALE_AFTER, None),
+            degraded,
+            no_check,
+            "sign_in_unconfirmed",
+            "sign_in",
         ),
         (
             "signed out",
             checked("auth_required", None, None),
             ok,
             signed_out,
+            "sign_in_required",
+            "sign_in",
         ),
         (
             "no sign-in yet",
             checked("not_found", None, None),
             ok,
             signed_out,
+            "sign_in_required",
+            "sign_in",
         ),
         (
             "sign-in refused",
             checked("ok", Some(403), None),
             ok,
             signed_out,
+            "sign_in_required",
+            "sign_in",
         ),
         (
             "vault locked",
@@ -520,6 +553,8 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
             ok,
             "No build can start, because the vault is locked since this computer started. \
              Run `ck auth unlock`",
+            "vault_locked",
+            "vault_locked",
         ),
         (
             "no account service",
@@ -527,13 +562,24 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
             ok,
             "The account service can't be reached, so no new build can start. \
              Check your network; Remote Builds keeps trying",
+            "account_unavailable",
+            "connection",
         ),
-        ("no broker", checked("ok", None, None), ok, no_broker),
+        (
+            "no broker",
+            checked("ok", None, None),
+            ok,
+            no_broker,
+            "build_service_unavailable",
+            "connection",
+        ),
         (
             "broker fault",
             checked("ok", Some(503), None),
             ok,
             no_broker,
+            "build_service_unavailable",
+            "connection",
         ),
         (
             "not enabled",
@@ -541,6 +587,8 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
             ok,
             "This account isn't enabled for Remote Builds. \
              To use another CortexKit account, run `ck account login`",
+            "account_not_enabled",
+            "permission",
         ),
         (
             "too old",
@@ -548,14 +596,40 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
             ok,
             "No build can start, because Remote Builds is too old for the build servers. \
              Run `ck upgrade`",
+            "update_required",
+            "update",
         ),
         (
             "clock",
             checked("clock_behind", Some(200), Some(true)),
             ok,
             "No build can start, because this computer's clock is behind. Set it to the right time",
+            "clock_behind",
+            "settings",
         ),
     ] {
+        let mut wire = serde_json::to_value(&answer).unwrap();
+        let report: HealthReport = serde_json::from_value(wire.clone()).unwrap();
+        let facts = wire.as_object_mut().unwrap().remove("causes").unwrap();
+        assert_eq!(facts, json!([{"code":code,"group":group}]), "{state}");
+        let cause = serde_json::from_value(facts[0].clone()).unwrap();
+        causes::list().allows(&cause).unwrap();
+        // The envelope includes the operation; the report inside it does not.
+        assert_eq!(wire["op"], "health.check", "{state}");
+        let expected = serde_json::to_value(answer.report()).unwrap();
+        assert_eq!(serde_json::to_value(&report).unwrap(), expected, "{state}");
+        assert_eq!(
+            wire,
+            serde_json::to_value(HealthAnswer::new(report.clone())).unwrap(),
+            "{state}"
+        );
+        let legacy: HealthAnswer = serde_json::from_value(wire).unwrap();
+        assert!(legacy.causes().is_none());
+        assert_eq!(
+            serde_json::to_value(legacy.report()).unwrap(),
+            expected,
+            "{state}"
+        );
         assert_eq!(report.status, status, "{state}");
         let summary = report
             .summary
@@ -583,6 +657,11 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
     }
     for enabled in [Some(true), None] {
         let working = checked("ok", Some(200), enabled);
-        assert_eq!((working.status, working.summary), (ok, None));
+        assert!(serde_json::to_value(&working)
+            .unwrap()
+            .get("causes")
+            .is_none());
+        assert_eq!(working.report().status, ok);
+        assert!(working.report().summary.is_none());
     }
 }

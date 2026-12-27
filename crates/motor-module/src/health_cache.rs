@@ -1,8 +1,9 @@
+use crate::causes;
 use crate::hosted::check::{CLIENT_TOO_OLD, CLOCK_IS_BEHIND};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
-use subc_client_rs::{HealthReport, HealthStatus};
+use subc_client_rs::{Causes, HealthReport, HealthStatus};
 use tokio::time::Instant;
 
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -55,48 +56,59 @@ const RETRY_SIGN_IN: &str = "not confirmed; retry sign-in";
 /// example, is no fault of the module, so the status stays ok.
 #[derive(Clone, Copy)]
 struct Hindrance {
+    translation: causes::Reason,
     reason: &'static str,
     summary: &'static str,
 }
 
 const NOT_STARTED: Hindrance = Hindrance {
+    translation: causes::MODULE_NOT_READY,
     reason: "module not ready; check the CortexKit service and retry",
     summary: "Remote Builds isn't ready, so no build can start. If this stays so, run `ck module restart motor`",
 };
 const FIRST_CHECK: Hindrance = Hindrance {
+    translation: causes::CHECKING_SIGN_IN,
     reason: "checking your sign-in; try again shortly",
     summary: "Remote Builds is checking your sign-in. That takes less than a minute",
 };
 const LOCKED: Hindrance = Hindrance {
+    translation: causes::VAULT_LOCKED,
     reason: "unlock the vault with `ck auth unlock`, then retry",
     summary: "No build can start, because the vault is locked since this computer started. Run `ck auth unlock`",
 };
 const SIGNED_OUT: Hindrance = Hindrance {
+    translation: causes::SIGN_IN_REQUIRED,
     reason: "sign in with ck, then retry",
     summary: "Builds need a CortexKit account. Sign in with `ck account login`",
 };
 const NO_ACCOUNT_SERVICE: Hindrance = Hindrance {
+    translation: causes::ACCOUNT_UNAVAILABLE,
     reason: "account service not reached; check network and retry",
     summary: "The account service can't be reached, so no new build can start. Check your network; Remote Builds keeps trying",
 };
 const NO_CHECK: Hindrance = Hindrance {
+    translation: causes::SIGN_IN_UNCONFIRMED,
     reason: "sign-in not confirmed; check network and retry",
     summary: "Remote Builds can't check your sign-in. Check your network. If this stays so, run `ck module restart motor`",
 };
 const TOO_OLD: Hindrance = Hindrance {
+    translation: causes::UPDATE_REQUIRED,
     reason: "this ck-motor is too old for the build servers; run `ck upgrade`",
     summary: "No build can start, because Remote Builds is too old for the build servers. Run `ck upgrade`",
 };
 const CLOCK_BEHIND: Hindrance = Hindrance {
+    translation: causes::CLOCK_BEHIND,
     reason: "this computer's clock is behind; set it to the right time",
     summary:
         "No build can start, because this computer's clock is behind. Set it to the right time",
 };
 const NO_BROKER: Hindrance = Hindrance {
+    translation: causes::BUILD_SERVICE_UNAVAILABLE,
     reason: "broker connection not confirmed; check network and retry",
     summary: "The build servers can't be reached, so no new build can start. Check your network; Remote Builds keeps trying",
 };
 const NOT_ENABLED: Hindrance = Hindrance {
+    translation: causes::ACCOUNT_NOT_ENABLED,
     reason: crate::hosted::account::NOT_ENABLED,
     summary: "This account isn't enabled for Remote Builds. To use another CortexKit account, run `ck account login`",
 };
@@ -142,11 +154,11 @@ impl HealthCache {
         }
     }
 
-    pub(crate) fn report(&self, now: Instant) -> HealthReport {
-        self.report_with_refusal(now, None)
-    }
-
-    pub(crate) fn report_with_refusal(&self, now: Instant, refusal: Option<&str>) -> HealthReport {
+    pub(crate) fn sample(
+        &self,
+        now: Instant,
+        refusal: Option<&str>,
+    ) -> (HealthReport, Option<Causes>) {
         let stalled =
             now.saturating_duration_since(self.last_refresh.unwrap_or(self.created)) >= STALE_AFTER;
         let fresh = self.last_refresh.is_some() && !stalled;
@@ -264,7 +276,7 @@ impl HealthCache {
         if jobs.is_none() {
             detail.push_str("; job state not confirmed yet");
         }
-        HealthReport {
+        let report = HealthReport {
             summary: hindrance.map(|hindrance| hindrance.summary.into()),
             status: if refusal.is_some() {
                 HealthStatus::Failing
@@ -278,7 +290,12 @@ impl HealthCache {
                 "daemon": "running", "connection": connection, "platforms": platforms,
                 "machine": {"name": machine, "jobs": jobs},
             })),
-        }
+        };
+        // The summary and the cause describe the same sample. Never put the
+        // operator's refusal text or machine name into a translated message.
+        let causes = hindrance
+            .and_then(|h| Causes::from_object(&json!({"causes": [h.translation.cause()]})));
+        (report, causes)
     }
 }
 

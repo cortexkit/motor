@@ -491,5 +491,13 @@ async fn daemon_without_config_gate_stays_not_ready() {
     .await
     .unwrap();
     assert!(daemon.handler.motor.get().is_none());
+    let answer = daemon.handler.health_answer().await;
+    let wire = serde_json::to_value(&answer).unwrap();
+    assert_eq!(
+        wire["causes"],
+        json!([{"code":"module_not_ready", "group":"wait"}])
+    );
+    assert_eq!(wire["metrics"]["settings"]["applied"], false);
+    assert_eq!(answer.report().status, HealthStatus::Failing);
     daemon.finish().await;
 }

@@ -427,7 +427,13 @@ or a stale sample degrade module health. Busy queues alone do not degrade it.
 Failing detail starts with the machine-readable reason followed by `; `,
 before the caller-machine summary.
 
-A person sees only `summary`: one sentence of at most 200 characters, with at most one
+`health.check` returns an English `summary` and a matching `causes` entry when
+something prevents a build from starting. Apps can translate the cause; older
+readers keep the summary. Neither field is present in normal operation, even
+when a job waits for capacity. A cause identifies the module's condition, not
+whether any particular job started.
+
+The summary is one sentence of at most 200 characters, with at most one
 command at its end. Every state in which no build can start has one: not ready, first
 check, checks that fail, signed out, locked vault, account service or broker out of
 reach, account not enabled, ck-motor too old, and a clock that is behind. The sentence
