@@ -3625,6 +3625,15 @@ mod tests {
     }
 
     #[test]
+    fn run_help_distinguishes_the_hosted_probe_from_a_queued_build() {
+        let help = Command::Run.help();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--hosted operator probe:"));
+        assert!(help.contains("fail without waiting, even with --queue-wait"));
+        assert!(help.contains("Omit --hosted to queue normally."));
+    }
+
+    #[test]
     fn help_describes_the_memory_limit() {
         let help = Command::Run.help();
         assert!(help.contains("\n  --memory N  "));

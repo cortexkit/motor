@@ -1180,9 +1180,11 @@ a 12-hour queue-wait budget unless `--queue-wait` sets another and, when the run
 agent jobs; see [scheduling.md](scheduling.md). Source:
 `crates/motor-module/src/cli.rs`.
 
-`--hosted` is an operator probe of the hosted path. The flag is not required
-for ordinary runs to request a lease. Without a configured broker, it exits
-204 and submits nothing.
+Omit `--hosted` for ordinary builds. They already use the broker and wait
+for a free server. `--hosted` is an operator probe: if the broker reports
+no free capacity, the probe returns the refusal immediately (exit 200),
+even with `--queue-wait`. Without a configured broker, it exits 204 and
+submits nothing.
 
 `ck motor run --boat-only` sends one spill-eligible Linux job to a Boat
 overflow sandbox without considering registered hosts. It is an operator CLI

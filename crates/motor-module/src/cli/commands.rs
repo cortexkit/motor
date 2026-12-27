@@ -168,7 +168,7 @@ const COMMANDS: &[Spec] = &[
             value(O::SecretFile, "--secret-file", "PATH", "save the reattach secret in this new 0600 file"),
             value(O::RecordFile, "--record-file", "PATH", "save stream records as JSONL in this new 0600 file (output may be sensitive)"),
             flag(O::AllowSpill, "--allow-spill", "allow this gate job to use overflow capacity without giving up gate priority"),
-            flag(O::Hosted, "--hosted", "run only on a hosted runner; requires a configured broker"),
+            flag(O::Hosted, "--hosted", "operator probe: if the broker has no free capacity, fail without waiting, even with --queue-wait. Omit --hosted to queue normally."),
             flag(O::BoatOnly, "--boat-only", "send one spill-eligible Linux job to Boat; requires an account allowed Boat-only leases"),
             value(O::Placement, "--placement", "HOST/VM", "request a preferred Linux host and VM without overflow; check the reported placement"),
         ],
