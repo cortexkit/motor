@@ -1157,11 +1157,8 @@ pub(crate) fn committed_repo() -> (tests::harness::Scratch, std::path::PathBuf) 
     #[cfg(windows)]
     let scratch = tests::harness::Scratch::new();
     #[cfg(unix)]
-    let scratch = tests::harness::Scratch(
-        crate_dir()
-            .join("target")
-            .join(format!("hosted-fixture-{}", Uuid::now_v7())),
-    );
+    let (scratch, repo) = tests::harness::Scratch::with_checkout_under(&crate_dir().join("target"));
+    #[cfg(windows)]
     let repo = scratch.0.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     #[cfg(unix)]

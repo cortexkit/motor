@@ -24,17 +24,33 @@ use tokio::{
 };
 use x509_cert::der::{Decode, Encode};
 
-pub struct Scratch(pub std::path::PathBuf);
+pub struct Scratch(pub std::path::PathBuf, Option<std::path::PathBuf>);
 impl Scratch {
     pub fn new() -> Self {
         let path =
             cortexkit_test_support::scratch_root().join(format!("motor-hosted-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(path, None)
+    }
+
+    /// Only the checkout needs a path the hosted runner accepts. Keep the
+    /// journal in test scratch: a macOS VM's shared checkout cannot perform
+    /// the full disk flush that a journal append requires.
+    pub fn with_checkout_under(parent: &std::path::Path) -> (Self, std::path::PathBuf) {
+        let mut scratch = Self::new();
+        let folder = parent.join(format!("hosted-fixture-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(parent).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let repo = folder.join("repo");
+        scratch.1 = Some(folder);
+        (scratch, repo)
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if let Some(folder) = &self.1 {
+            let _ = std::fs::remove_dir_all(folder);
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

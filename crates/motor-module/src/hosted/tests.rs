@@ -1288,14 +1288,10 @@ async fn return_paths_hosted_failure_is_stored_without_changing_remote_terminal(
 #[tokio::test]
 #[ignore = "requires checkout under /Users or /home"]
 async fn hosted_real_snapshot_lost_run_ack_never_resubmits_and_refusals_release() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("hosted-fixture-{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&path).unwrap();
-    let scratch = Scratch(path);
-    assert!(allowed_path(&std::fs::canonicalize(&scratch.0).unwrap()));
-    let repo = scratch.0.join("repo");
+    let (scratch, repo) =
+        Scratch::with_checkout_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
     std::fs::create_dir_all(&repo).unwrap();
+    assert!(allowed_path(&std::fs::canonicalize(&repo).unwrap()));
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
             .current_dir(&repo)
