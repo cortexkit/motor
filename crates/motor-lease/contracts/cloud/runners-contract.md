@@ -180,7 +180,7 @@ workspace across leases for warm placement without learning or guessing its path
 `test-vectors/runners/lease.json` records a TEST-ONLY salt and inputs that reproduce its values.
 
 Canonical JSON for hashing uses the body keys in each endpoint's listed order and no whitespace;
-`requester_jwk`, where present, uses `kty`, `crv`, `x`. The lease hash omits `requester_jwk` and `client`.
+`requester_jwk`, where present, uses `kty`, `crv`, `x`. The lease hash omits `requester_jwk`, `client` and `wait_s`.
 The usage hash covers the full canonical usage body. A host signature instead hashes the raw
 request bytes, not canonical JSON.
 
@@ -377,7 +377,7 @@ The exact body fields, in canonical order, are:
 
 ```text
 {job_id, vcpus, platform, net, workspace_key_hash, repo_hash,
- placement_hint, avoid_host, timeout_s, requester_jwk, allow_spill[, mem_mib][, placement][, queue_key][, client]}
+ placement_hint, avoid_host, timeout_s, requester_jwk, allow_spill[, mem_mib][, placement][, queue_key][, client][, wait_s]}
 ```
 
 `allow_spill` is a required boolean, described under "Per-lease spill policy" below. `mem_mib` and
@@ -385,7 +385,10 @@ The exact body fields, in canonical order, are:
 when present, must be exactly the string `"boat"` (see "Boat-only leases" below); any other value,
 including `null`, is 400 `bad_request` with `field: "placement"`. Optional `queue_key` is described
 under "Waiter reservation" below, and optional `client` under
-[What may change for installed clients](#what-may-change-for-installed-clients). No other members are accepted.
+[What may change for installed clients](#what-may-change-for-installed-clients). `wait_s` is optional
+and takes a JSON integer from 0 to 80 inclusive. A wrong type or an integer outside that range
+is 400 `bad_request` with `field: "wait_s"`. The common strict JSON rules reject fractional or
+exponent spellings and unsafe numbers as `field: "body"`. No other members are accepted.
 
 The canonical lease hash uses this exact member order:
 
@@ -393,7 +396,7 @@ The canonical lease hash uses this exact member order:
 { job_id, vcpus, platform, net, workspace_key_hash, repo_hash, placement_hint, avoid_host, timeout_s, allow_spill[, mem_mib][, placement][, queue_key] }
 ```
 
-It omits `requester_jwk` and `client`. `allow_spill` goes immediately after `timeout_s` with its exact boolean
+It omits `requester_jwk`, `client` and `wait_s`. `allow_spill` goes immediately after `timeout_s` with its exact boolean
 value (`true` and `false` hash differently). Only when present, the original stated `mem_mib`
 is appended after `allow_spill`, before applying the memory floor. Without it, canonical bytes
 and hashes are unchanged. A re-request must repeat its presence and exact value, even when two
@@ -492,14 +495,21 @@ registered, a platform served only by the avoided host answers `no_capacity` (or
 hash covers `avoid_host`, so a re-request must repeat it exactly; a different value is 409
 `job_conflict`.
 
+If the queue records a booking on that host after its latest snapshot, the broker counts the refused
+room against that snapshot until the next accepted heartbeat. Repeating `avoid_host` does not charge
+the room again, and other jobs can still use the remaining room.
+
 After authentication and schema validation, checks proceed in this order:
 
-1. Read the account's allowance and the claim on `job_id` in D1, and claim the `job_id` if nobody has. A claim belonging to another tenant is
-   404 `job_unknown` and reveals none of that job's data. A closed account writes no new claim
+1. Read the account's allowance and the claim on `job_id` in D1. A claim belonging to another tenant is
+   404 `job_unknown` and reveals none of that job's data. How the broker
+   [stores builds](runners.md#how-builds-are-stored) decides who claims a `job_id`: with `BUILD_RECORDS: "rows"` its
+   first lease, with `"minutes"` only its booking, which the placement object remembers, so a refused lease leaves nothing. With both,
+   a number that another account's build has now, or had within the last hour, is refused at the booking in the same way. A closed account writes no new claim
    (see [Account closure](#account-closure)), and neither does an account whose allowance is 0:
-   its lease for a `job_id` nobody has claimed is refused 402 `budget_exhausted` here. A job the
-   account claimed earlier goes on to the next steps.
-2. Check for an existing `TenantDO` row. A release marker takes precedence and gives 409
+   its lease for a `job_id` that isn't one of its jobs is refused 402 `budget_exhausted`. A job of the
+   account goes on to the next steps.
+2. Check for an existing job of the account, also one that ended long ago. A release marker takes precedence and gives 409
    `job_released`, even after settlement. Otherwise a settled job is 409 `job_finished`; a reserved
    job ever reported `admitted` or `started` is 409 `job_admitted`. Otherwise an identical lease hash
    returns 201 on the same reservation, with a fresh `run` token for this requester's key. A
@@ -510,7 +520,7 @@ After authentication and schema validation, checks proceed in this order:
    after the broker deletes job records under the
    [retention rule](runners.md#retention), a lease whose `job_id` (UUIDv7) time falls at or before
    that tenant's deleted period is refused 404 `job_unknown`, so a deleted job id is never accepted
-   again. The D1 claim from step 1 remains, as for any refusal.
+   again. A D1 claim from step 1 remains, as for any refusal.
 3. Compute the budget candidate from current totals. For finite allowances,
    `remaining = max(0, allowance − settled_total − reserved_total)` and
    `max_s = min(timeout_s, floor(remaining / (vcpus × 1000)))`; unlimited uses `timeout_s`.
@@ -625,9 +635,30 @@ reservation ends with its job, at the latest at the job's deadline.
 - A repeated lease of a booked job never meets this rule, and neither does [replace](#post-v1leasesjob_idreplace).
   An `"unlimited"` account reserves too, but nothing is compared with it.
 
-Placement and budget refusals leave no `TenantDO` job row and unchanged totals, but retain the D1
+**Waiting on the line.** An omitted or zero `wait_s` gets the ordinary immediate reply. With the
+broker's `LEASE_HOLD` switch off, the broker still validates `wait_s` and replies immediately.
+With it on, the broker first tries the ordinary lease. It can hold the HTTP request open, up to
+`wait_s` seconds from that attempt, only after an ordinary 503 `no_capacity`. A binding hint, a
+drain refusal, a reason such as `workspace_busy` or `account_limit`, or any other reply is sent
+immediately. A request over the limits of 64 held requests per account or 256 overall gets the
+ordinary refusal without waiting.
+Only a job in the shared queue can be held, so even with `wait_s` a refusal can arrive immediately;
+the client then waits for `Retry-After` as usual.
+
+Holding doesn't book anything or change the queue rules. The held job counts as about to ask while
+it waits and for the second after its deadline: room that it could use isn't given to a younger job. The broker
+tries the same lease again when capacity might fit, on a registered host or a rented machine. A grant,
+provisioning reply or any other non-holdable result is returned immediately. If the lease again finds no room it
+keeps waiting, without extending the deadline. At the deadline the last refusal is returned, with
+`Retry-After: 1` if it waited at least 10 seconds. If the waiting connection inside the broker is
+cut, for example on a deploy, the broker returns the last refusal with `Retry-After: 1`. Release
+or cancellation while waiting ends the request with its last refusal and does not ask again. A
+client disconnect ends the hold; if a reservation was already booked, retrying the same `job_id`
+finds it as with any lost lease reply.
+
+Placement and budget refusals leave no job and unchanged totals, but retain the D1
 claim, if step 1 wrote one. The same tenant can retry after capacity returns or allowance increases; another tenant
-still gets 404. Existing-job refusals never mutate its row or totals. Claims, job rows and
+gets 404 for a claimed job. Existing-job refusals never mutate its record or totals. Claims, job records and
 settlement records are deleted 13 months after they were written or settled
 ([retention](runners.md#retention)); a deleted job is unknown from then on.
 
@@ -642,7 +673,7 @@ Success is **201** with exactly these fields (the same shape is used by reattach
 and `endpoint_spki_sha256` are the placed host's registry values. `job_token` has purpose `run`;
 `token_expires_at_ms` is its `exp × 1000`.
 
-A re-request may change only `requester_jwk`, retaining the same lease id, placement, endpoint,
+A re-request may change `requester_jwk`, `client` or `wait_s`, retaining the same lease id, placement, endpoint,
 SPKI hash, run limit and reservation. The new token has a fresh issue time and 300-second life.
 The broker remembers the requester key of the job's latest run token; a
 [replace](#post-v1leasesjob_idreplace) signs for that key. If a token is expired before
@@ -671,13 +702,13 @@ project" under [Placement](#placement-deadlines-and-metering). The checks run in
 2. An account without the right gets 403 `queue_first_not_allowed`. An operator grants it per account,
    and it is off by default.
 3. When the account has no waiting job under that key, the reply is 404 `not_waiting`. The job may be
-   placed, silent for 90 seconds, never refused, waiting for its own checkout
+   placed, silent for 100 seconds, never refused, waiting for its own checkout
    (`workspace_busy`), or belong to another account; the reply does not say which.
 4. Otherwise the reply is 200 `{"result":"first","ahead_of":N}`. `N` counts the project's other waiting
    jobs. Any other job of the project that was first no longer is. Repeating the call is harmless.
 
 A client may put a replacement first and then cancel the old job it replaces: the project keeps the old
-job's turn. Once the old job has been [released](#post-v1leasesjob_idrelease), or silent for 90 seconds, without having been placed, the first job
+job's turn. Once the old job has been [released](#post-v1leasesjob_idrelease), or silent for 100 seconds, without having been placed, the first job
 takes over its `first_refused_ms` if that is older than its own. Until then, a reservation that falls due
 by the old job's age already goes to the first job, and for 35 seconds after the old job's last request
 the first job also counts from the old job's place in the queue.
@@ -695,30 +726,33 @@ The body is exactly `{requester_jwk}`, or `{requester_jwk, client}` with the opt
 Lease id, placement, endpoint, SPKI hash, run limit and reservation remain unchanged. The new
 `attach` token is bound to the supplied key and has its own `iat` and `exp = iat + 300`. It reserves
 and settles nothing and does not move the original deadline. Earlier tokens are not revoked;
-they expire at their own `exp`. Unknown, claim-only or another tenant's jobs return 404
-`job_unknown`, and so does a job whose records were deleted under the retention rule. For a known
+they expire at their own `exp`. Only the caller's own account is asked, so another tenant's job is as
+unknown as one that doesn't exist or was never booked: 404 `job_unknown`, and so does a job whose records were deleted under the retention rule. For a known
 job the broker then decides, in this order:
 
 1. A release marker is 409 `job_released`, even after settlement.
 2. A job settled with reason `lost` (a lost Boat sandbox) is 409 `sandbox_lost`.
 3. A settled registered-host job (any provider but Boat) whose settlement came from its host's
-   usage report (reason `reported`), with a recorded settlement time `settled_at_ms` such that
+   usage report (reason `reported`), or that was settled because that report never came (reason
+   `host_lost`), with a recorded settlement time `settled_at_ms` such that
    `settled_at_ms + 86400000 > now` (86400 s), returns 200 with an `attach` token and exactly the
    reply an unsettled host job gets: the same lease id, placement, endpoint, SPKI hash, `max_s`
    and `reserved_vcpu_ms`. The host keeps such a job's terminal record and output for 24 hours
    and replays them to an `attach` token, so a client that lost the end of the output can recover
-   it. This reattach reserves and settles nothing, changes no totals, writes no usage and changes
+   it. A host that was cut off past the job's deadline may have run it to the end and hold its output just
+   the same, so a `host_lost` job is treated alike. If the host has no such record, the token leads to
+   nothing. This reattach reserves and settles nothing, changes no totals, writes no usage and changes
    no job field. The window is registered-host only because a Boat sandbox is reused for another
    job and its SSH keys rewritten, so an attach could reach a sandbox now serving someone else.
    A closed account has no such window: once the broker has told its record of the closure, this
    job is 409 `job_finished` like the ones below.
-4. Every other settled job is 409 `job_finished`: Boat jobs, jobs settled as `host_lost`,
+4. Every other settled job is 409 `job_finished`: Boat jobs, jobs settled as
    `released` or `deadline` (or `finished`), and any settled job whose settlement is 86400 s old or
    older or has no recorded settlement time (jobs settled before the time was recorded).
 
 The same rule is checked again after signing, so a job released or settled for any other reason
 while its token was being signed is refused with the code above, and a job settled by its host's
-usage report in that time still gets the token. Lease re-request and release keep answering a
+usage report or as `host_lost` in that time still gets the token. Lease re-request and release keep answering a
 settled job with 409 `job_finished` (or `job_released`) until its record is deleted 13 months
 after settlement; from then on they, like reattach, answer 404 `job_unknown`.
 `test-vectors/runners/settled-reattach.json`
@@ -744,8 +778,6 @@ returns 409 `job_finished`; an admitted job returns 409 `job_admitted`, in that 
 
 Repeating the release changes nothing. A lease request with the same `job_id` that comes after the release
 starts over, as after an expired record, so a client that cancels a job must stop asking for it.
-While a new broker version is rolled out, a job with a `queue_key` can stay in the shared queue until it has
-been silent for 90 seconds.
 
 For a booked job success is **202** with exactly `{job_id, release_at_ms}`. The first release records
 `release_at_ms = latest_run_token_expires_at_ms + 60000`. Repeated releases before settlement
@@ -767,12 +799,14 @@ release as above: the reservation remains and normal usage bills the run, includ
 time up to the host's cancel. This still applies to an admission reported after token expiry.
 A `reserved` report does not cancel release, but cannot prove the job absent either. A fresh
 host that never acks no longer holds release pending once the token has expired and its latest
-fresh, current-generation heartbeat, received by the broker strictly after `until_ms`, omits the
-job. Without either proof, release remains pending even past the ordinary job deadline; the
+fresh, current-generation heartbeat omits the job and both its signed time and broker receive
+time are strictly after `until_ms`. Without either proof, release remains pending even past the ordinary job deadline; the
 broker checks again at 15-second intervals once release is due. If the host is retired or its
 latest heartbeat is older than the 60-second placement freshness window (including no
 current-generation snapshot), the broker instead keeps today's
-zero-charge settlement at `release_at_ms` without an ack. See the heartbeat fence below.
+zero-charge settlement at `release_at_ms` without an ack. While the broker itself is out of reach, and
+for 60 seconds after it is heard again, the missing report proves nothing, so the release stays pending
+(see [After an outage of the broker](runners.md#after-an-outage-of-the-broker)). See the heartbeat fence below.
 
 **Remaining host-lost gap: a released job can run unbilled.** With the switch off, or under the
 stale/retired fallback with it on, every executed job should be billed, but this
@@ -787,7 +821,7 @@ job whose run token has expired, which leaves at least 60 seconds for the heartb
 Moves a registered-host job that no host has admitted yet to another registered host, keeping the
 same job, lease id, run limit and reservation. ck-motor uses it, for example, when the placed host can't start the job soon.
 
-Authentication, path validation and the D1 claim check are exactly release's, and the body is
+Authentication and path validation are exactly release's, and the body is
 exactly `{}`, or `{client}` with the optional [`client`](#what-may-change-for-installed-clients), with JSON
 Content-Type. Unknown, claim-only or another tenant's jobs return 404
 `job_unknown`. For a known job, in this order:
@@ -800,7 +834,9 @@ Content-Type. Unknown, claim-only or another tenant's jobs return 404
    [Placement, deadlines and metering](#placement-deadlines-and-metering), with the original
    lease's platform, vCPUs, optional stated memory, workspace, `placement_hint` and `avoid_host`,
    and with every host the job has already been placed on excluded as `avoid_host` is. The
-   destination host's ceiling determines the effective memory for its hold and token. Only
+   current host's refused room counts against its snapshot until its next accepted heartbeat if the
+   hold on that host is newer than the snapshot. Earlier hosts are excluded, not charged for refused
+   room. The destination host's ceiling determines the effective memory for its hold and token. Only
    registered hosts are considered: replace never spills to Boat, whatever `allow_spill` said.
    A binding explicit-only hint stays binding, so such a job has no other host to move to.
 5. If no host is selectable, the answer is **503** `{"error":"no_capacity"}` with
@@ -838,7 +874,9 @@ token may be issued for the host being revoked. After the move, a re-request re-
 new host as usual. A released job keeps its existing `job_released` refusal instead.
 
 Exception: if the old host is retired or has no current-generation heartbeat within the
-60-second placement freshness window, replace proceeds without an ack. Its revocation remains
+60-second placement freshness window, replace proceeds without an ack. This doesn't apply in the first
+60 seconds after an outage of the broker itself, when no host has a fresh heartbeat: replace then
+returns `replace_pending`. The revocation remains
 available to that host until the old run token expires. This is the **remaining host-lost gap**:
 the broker cannot enforce a fence on an unreachable host. With the switch off, replace and
 lease re-requests behave exactly as before, with no fence or `replace_pending` refusal.
@@ -867,7 +905,7 @@ reply listing the job in `ignored` and the refusal of its usage report.
 ### POST /v1/leases/{job_id}/finish
 
 Boat placements only (nothing inside a Boat sandbox signs to the broker, so ck-motor reports the
-end). Authentication and release's D1 claim check run first: an unknown, claim-only or other
+end). An unknown, never booked or other
 tenant's job is 404 `job_unknown`. The body is exactly `{outcome, run_ms}`, or
 `{outcome, run_ms, cpu_probe}`, with JSON Content-Type;
 `outcome` is `exit`, `signal`, `timeout`, `cancelled` or `lost`, and `run_ms` a non-negative safe
@@ -998,16 +1036,17 @@ values. Signature verification precedes JSON parsing.
 After routing, checks run in this order:
 
 1. Invalid path-host grammar, any query string, missing/wrong Content-Type or an oversized body:
-   400 `bad_request`, with no `HostDO` storage or counter write. For metrics only, an oversized
+   400 `bad_request`, with no host state or counter write. For metrics only, an oversized
    body returns 413 with an empty body instead.
 2. Malformed headers, a `CK-Host` mismatch, an unregistered host or a bad signature against its
    registered key: 401 `host_auth_failed`, with no counter write. Signing a request for host B
    with host A's key changes nothing on B. Retirement is not an authentication failure.
-3. `HostDO` accepts only a counter strictly above its last accepted counter. Replay or a
+3. The broker accepts only a counter strictly above its last accepted counter. Replay or a
    non-increasing value is 401 `host_auth_failed` without change. The initial counter is 0;
    stored counters belong to the registry generation. Retirement followed by re-registration
    increments generation, so the new generation starts from 0 and can accept counter 1.
-   A passing counter is persisted before all remaining checks.
+   A passing counter is persisted before the reply, together with the accepted report and any
+   acknowledgements. A skew or schema refusal persists the counter but no body effects.
 4. Timestamp skew greater than 60000 ms from the broker is 401 `host_auth_failed`; exactly
    60000 ms is accepted. A skew refusal consumes the counter but applies no body effects.
 5. Schema and bounds are checked: invalid JSON or fields are 400 `bad_request`, with the
@@ -1096,9 +1135,10 @@ host/tenant `pressure` objects and monitor-only `hub` object are optional, addit
   only host-generated errors or step names, never job or guest output. Do not include account,
   workspace, job or path data anywhere in metrics (the disk mount identifies a monitored filesystem).
 
-HostDO holds the latest canonical body with broker `received_at_ms`. D1 `host_metrics_5m` uses
-`floor(received_at_ms / 300000) * 300000` buckets and is pruned after 14 days by the bounded Cron
-retention pass. It increments `samples`, retains maximum busy percentage and load, last busy
+The broker holds the latest canonical body with broker `received_at_ms` and mirrors each
+`floor(received_at_ms / 300000) * 300000` bucket to D1 `host_metrics_5m` on the next accepted
+heartbeat or measurement after the bucket closes.
+The bounded Cron retention pass prunes it after 14 days. The bucket counts `samples`, retains maximum busy percentage and load, last busy
 percentage and total memory, minimum available memory and disk free space, last total tenant
 slots, and maximum summed tenant slots used and jobs running. Disk free space is the minimum
 across the body's disks, or NULL with no disks; a bucket retains the minimum non-null sample.
@@ -1121,6 +1161,9 @@ retain whether any hub sample lacked a meta leader (0/1), the maximum under-repl
 count, and the maximum non-null retry age. Omitted samples never erase a figure, and old or
 all-omitted buckets remain NULL. `hosts.hub_metrics_seen_ms` records the first accepted hub push
 on an active host, survives rollup retention, and is cleared when the host retires or re-registers.
+
+`host_metrics_stale` is a live alert for an active placement host that is not explicit-only and whose
+last accepted push is more than 10 minutes old. A host that has never pushed doesn't alert.
 
 `hub_unhealthy` is a live alert for an active monitor host identified by that marker. With the
 two newest buckets both within the last 15 minutes (inclusive), it fires when both contain a
@@ -1159,15 +1202,28 @@ The exact body is:
 {free_vcpus, free_mem_mib, queued, warm:[{tenant, workspace_key_hash, vm, busy?}],
  running:[{job_id, state, elapsed_ms}], healthy, draining?, revoked_ack?:[job_id,…], accept_until_ms?,
  tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}], closed_gone?:[subject,…], reservation_active?:true,
- reservation_until_ms?}
+ reservation_until_ms?, metrics?}
 ```
 
 Integers are non-negative safe integers. `healthy` is boolean. `warm` and `running` each have at
 most 64 entries. `state` is exactly `reserved`, `admitted` or `started`. The heartbeat replaces
-the host capacity snapshot, timestamped at broker receive time. `queued` is stored but does not
+the host capacity snapshot, timestamped at broker receive time and stored before acknowledgement.
+The stored snapshot remains usable after the placement object wakes, subject to the usual 60-second
+freshness limit.
+`queued` is stored but does not
 affect placement.
 
 The broker refuses members outside the list above.
+
+A placement host can include `metrics` at most once per minute instead of sending a separate
+[`/metrics` request](#post-v1hostshost_idmetrics) for that sample. The member is the same JSON
+object and uses the same placement-host schema and limits, including 16 KiB for the UTF-8 bytes
+of the value and the five-minute limit on `at_ms`. The heartbeat signature covers the member;
+it has no signature, timestamp header or counter of its own. A syntactically valid JSON value
+that fails metrics validation is dropped and counted in the broker's logs. It changes neither
+the heartbeat's status nor its reply body. The heartbeat envelope still has its ordinary
+body-size and JSON limits. `test-vectors/runners/heartbeat-metrics.json` records exact signed
+samples. Enable the member only on a broker that accepts it.
 
 Only a `macos-arm64` host sends `reservation_active: true`, from the **request** for a
 whole-machine GitHub build reservation through its grant. While waiting for running jobs to
@@ -1316,7 +1372,10 @@ yet. It subtracts each placed job's vCPUs and memory from that host's reported f
 the host's latest accepted snapshot lists it in `running` in any state (`reserved`, `admitted` or
 `started`). It compares the resulting capacity (see the in-flight ledger under
 [Placement, deadlines and metering](#placement-deadlines-and-metering)), so several leases placed
-within one heartbeat interval don't all pass against the same values. The figures are still a
+within one heartbeat interval don't all pass against the same values. Bookings and returns of room
+are durable before the broker answers, together with the capacity snapshot they apply to.
+When the in-flight ledger is full it refuses new bookings with retryable `no_capacity` rather than
+discarding live holds. The figures are still a
 snapshot, not a lock: the host's own admission is the real limit, and a lease it can't take is
 refused before Run with a fast `hosted_host_full`, which clients retry like `no_capacity`.
 
@@ -1352,28 +1411,32 @@ the same way. A host in tenant-VM mode keeps the meanings above. In per-job mode
 Registered ceilings, the revocation fence, the usage report and the `mem_burst_mib` claim are the
 same in both modes.
 
-Running entries are processed in order. An unknown, claim-only or other-host job is listed in
+Running entries are processed in order. A report names a job only by its `job_id`; the broker knows its account from the
+booking ([whose build it is](runners.md#how-builds-are-stored)). If it can't find out whether it knows a job, the whole
+heartbeat is refused with 503 `unavailable`, and no job is listed as ignored. An unknown, claim-only or other-host job is listed in
 `ignored` without failing siblings or writing `TenantDO` storage. That includes a job
 [replaced](#post-v1leasesjob_idreplace) away from this host. A host must stop a job its reply
 lists in `ignored`, and must never admit it. A job placed on this host that the broker settled
 without this host's usage report (settle reason `host_lost` or `released`) is listed in `ignored`.
-The existing rule then applies: the host stops it and never admits it. A job settled by this
-host's own usage report is not listed and has no effect, as today. A reserved job on this host updates
-`last_elapsed_ms = max(last_elapsed_ms, min(elapsed_ms, max_s × 1000))`. States `admitted` and
+The existing rule then applies: the host stops it and never admits it. This is about the run alone:
+`ignored` doesn't end an attach to the job's output, and the host keeps a finished job's output for its
+24 hours and replays it to an [`attach` token](#post-v1leasesjob_idreattach) as before. A job settled by this
+host's own usage report is not listed and has no effect. For a reserved job on this host the broker
+keeps `last_elapsed_ms = max(last_elapsed_ms, min(elapsed_ms, max_s × 1000))` until settlement, even
+if the build disappears from the running list. States `admitted` and
 `started` permanently mark it admitted; later `reserved` does not clear that flag. This prevents
 lease re-request and replace, but not reattach.
 
 Success is **200**. With `HOST_REVOKE_FENCE` off, when the host's stored latest snapshot after this heartbeat is draining, the
 reply is exactly `{"ignored":[<job_id>…],"closed_subjects":[<subject>…],"draining":true}`, in that
 member order. Otherwise it is exactly `{"ignored":[<job_id>…],"closed_subjects":[<subject>…]}`,
-unchanged for hosts that never send the field. The echo describes the stored snapshot even when
-this heartbeat finished after a newer one. A host waits for the `draining: true` echo before
+including hosts that never send the field. A host waits for the `draining: true` echo before
 waiting for its existing leases to finish. `ignored` lists strings in entry order.
 
 `closed_subjects` lists open erasure orders first, whether or not the heartbeat names the
 subjects. These are sorted by when their order opened, oldest first, then by subject. It then
-lists the other closed subjects among the `warm` entries and owners of `running` jobs with a
-broker claim (including jobs in `ignored`), sorted by subject. Disk samples do not add subjects
+lists the other closed subjects among the `warm` entries and the accounts of the `running` jobs that the
+broker knows (including jobs in `ignored`), sorted by subject. Disk samples do not add subjects
 to that second group. The result has no duplicates and is capped at 1,024 entries; without an
 open order, the reply is unchanged. The array is empty when there is nothing to report.
 
@@ -1504,8 +1567,8 @@ Null and every other value are refused with 400 `bad_request`, `field: "oom_kill
 when present, after the optional working peak and in the order shown above; an explicit null
 overage enters the hash. Omission of both preserves every existing report's hash and reply bytes.
 Changing, adding or removing either member for the same job is 409 `usage_conflict`; an identical
-resend returns the stored reply. Both are stored in the tenant job record and nullable D1
-`settlements` columns of the same names.
+resend returns the stored reply. Both are stored in the tenant job record and in the D1 view
+[`builds`](runners.md#how-builds-are-stored) under the same names.
 
 `outcome` is exactly `exit`, `signal`, `timeout`, `cancelled` or
 `lost`. Outcome, OOM cause and memory/egress measurements are audit-only: billing remains vCPU-ms
@@ -1515,7 +1578,8 @@ settlement at the reservation even if the host over-reports.
 
 After authentication and schema checks, precedence is:
 
-1. Unknown, claim-only or other-host job: 404 `job_unknown`. The signing host's counter is
+1. Unknown, claim-only or other-host job: 404 `job_unknown`. The broker finds the job's account as for a
+   [heartbeat](runners.md#how-builds-are-stored). The signing host's counter is
    consumed; the job's host and totals are unchanged. A job [replaced](#post-v1leasesjob_idreplace)
    away from the signing host is instead 409 `job_conflict`, with the same effect: that host
    must not have run it, and its report is never billed.
@@ -1571,7 +1635,7 @@ these effective figures. An entry is removed on any of these events (the 1024-en
   absence count and host generation. New placements start the episode at creation; an absence
   counts only when the snapshot's `received_at_ms` is at least 10,000 ms after that origin.
   Presence in any state clears the count and the origin, so the next absence starts a new grace
-  period. A host-generation change resets the evidence; legacy entries without it initialize at
+  period. A host-generation change or a broker outage resets the evidence; legacy entries without it initialize at
   their first accepted snapshot, never at time zero. Stale, older, duplicate and other-generation
   snapshots cannot add to the streak. Reconciliation and snapshot acceptance are one transaction;
 - when the job settles (usage report or alarm), is released, or is replaced away from H, and
@@ -1585,13 +1649,14 @@ these effective figures. An entry is removed on any of these events (the 1024-en
   reservation. A job absent from that snapshot gets no new hold. Admission or a committed entry
   for another host still suppresses refresh as before.
 
-Absence release does not revoke a run token or change re-request replies: the tenant object still
-issues tokens for the stored placement. The host's own admission checks are the safety boundary.
+Absence release does not revoke a run token: the tenant object can still issue tokens for the stored
+placement. If extending a hold fails, a lease re-request instead gets retryable `no_capacity`; the
+client retries with the same `job_id`. The host's own admission checks are the safety boundary.
 A token without a ledger hold may incur a host-side refusal, but cannot bypass host admission.
 
 Consistency: placement decisions and ledger writes are serialized in the one placement object and
-survive its eviction. Releases on settlement, release, replace and re-sign are sent by the job's
-tenant object after its own state change commits; a failed message is logged and not retried. A
+survive its eviction. Releases on settlement, release and replace, and extensions on re-sign, are
+sent by the job's tenant object after its own state change commits. A failed message is logged. A
 confirmation whose placement entry is already absent is ignored, so a delayed confirmation cannot
 remove the newer placement's hold. A delayed refresh for an old host is ignored while a committed
 hold for another host remains. A lost release leaves an entry until admission, absence reconciliation
@@ -1615,9 +1680,13 @@ requests it had to refuse and reserves a host for the one that has waited longes
   maintenance. The placement object stores
   `{job_id, platform, vcpus, mem_mib, first_refused_ms, last_seen_ms, next_ask_ms}`. A retry of the same
   `job_id` refreshes `last_seen_ms` and keeps `first_refused_ms`. The record is removed when the
-  job is placed or [released](#post-v1leasesjob_idrelease), or when 90 seconds pass with no retry; with a
-  `queue_key` a placed or released one stays for 30 minutes (see "Queue key"). At most 1,024 waiters are kept,
-  placed records of a `queue_key` included. When the table is full, the account that holds the
+  job is placed or [released](#post-v1leasesjob_idrelease), or when 100 seconds pass with no retry; with a
+  `queue_key` a placed or released one stays for 30 minutes (see "Queue key"). Time in which the broker
+  could not be reached doesn't count as silence, neither here nor for the 35 seconds below: it is counted
+  from the first contact after the outage. After a crash or deploy, up to eight seconds of ordinary
+  waiting activity can be lost. A job that had only just joined may start at a new age; a saved age,
+  an acknowledged `first`, or an age already handed to another job is not lost. At most 1,024 waiters
+  are kept, placed records of a `queue_key` included. When the queue is full, the account that holds the
   most records loses the one with the oldest `last_seen_ms`, so no account can push the others
   out. If several hold the most, the asking account gives one up if it is among them, otherwise
   the oldest `last_seen_ms` decides. Without a `queue_key`, a
@@ -1629,7 +1698,7 @@ requests it had to refuse and reserves a host for the one that has waited longes
   again and is no longer refused for this reason. Meanwhile a reservation it held has ended, it gets no other and
   no kept room, "Older waiters first" leaves no room to it, and it counts neither as a job ahead nor for
   the retry wait. The request that finds its workspace free, or no host with room, makes it a waiter
-  again, with its old age, before a host is chosen to reserve. The record is still removed after 90 seconds
+  again, with its old age, before a host is chosen to reserve. The record is still removed after 100 seconds
   with no retry, and on release.
 - *Reservation.* A host is *eligible* for a waiter when it could serve it and is also healthy,
   heard from within 60 seconds, on its current generation, not draining and within its drain
@@ -1672,7 +1741,7 @@ requests it had to refuse and reserves a host for the one that has waited longes
   five waiters that are next for a Boat sandbox (see below). A waiter that was also offered to Boat and
   refused there gets the same wait, however long Boat, a start limit or the account's limit would ask
   for: "Older waiters first" leaves freed room to it around the time it was told. A client that waits the
-  full time keeps its place, because a waiter lasts 90 seconds. A lease that is no waiter, such as a
+  full time keeps its place, because a waiter lasts 100 seconds. A lease that is no waiter, such as a
   Boat-only one or one for a platform without hosts, is told Boat's whole wait.
 - *Boat order.* Boat sandboxes also go to the oldest waiters first. The order counts only waiters of
   the same account and platform that may use one (`allow_spill`, and nothing in `overflow.blocked_by`
@@ -1766,6 +1835,9 @@ limit nor the reservation increases. When due, the alarm settles
 `min(vcpus × last_elapsed_ms, reserved_vcpu_ms)`, zero without
 proved elapsed time, and releases the rest. Usage and alarm settlement serialize; the first
 transition wins. Usage after host-lost settlement is 409 `job_settled` and changes no totals.
+While the broker itself is out of reach, and for two minutes after it is heard again, no job is settled as
+host-lost, so a host that could not reach the broker can still report its usage as normal
+(see [After an outage of the broker](runners.md#after-an-outage-of-the-broker)).
 An unadmitted release can instead settle for zero at its release deadline, as described above.
 
 Each nonzero settlement adds its settled vCPU-ms exactly once to the UTC-hour `runners` /
@@ -1825,7 +1897,8 @@ account that are waiting for room and asked in the last 35 seconds. So a large b
 and again by small ones. In return, part of the account's own limit can stay unused until the large build
 fits.
 
-A build that may look for a place keeps its room as long as it asks again within 90 seconds, unless an
+A build that may look for a place keeps its room as long as it asks again within 120 seconds, not counting
+an outage of the broker, unless an
 older build takes the room for a Boat sandbox. It also loses the
 room when it is refused `workspace_busy`, because it then waits for its own earlier job, when it is
 refused for good, and when it is [released](#post-v1leasesjob_idrelease). If it comes back asking for more vCPUs or memory, it is checked again with its old age.
@@ -2059,7 +2132,7 @@ before real spill is turned on.
   60-second minimum, finish, release and reattach refusals, and replace refusal are exactly as
   for a spilled lease. Its usage is charged to the tenant like any Boat job. The start-health pause
   described below does not apply to it.
-- **Record.** D1 `provider_jobs.boat_only` is 1 for such a job and 0 otherwise, so parity runs
+- **Record.** `boat_only` in D1 `provider_jobs`, or in the view `builds`, is 1 for such a job and 0 otherwise, so parity runs
   can be separated from real spill. `test-vectors/runners/boat-only-lease.json` pins a granted
   request and its canonical bytes, the 403 for an account without the gate, and the 400 for
   `allow_spill: false`.
@@ -2108,9 +2181,9 @@ that is already up is not affected. A lease with `placement: "boat"` is never re
 No reply shape changes.
 
 Creates count against the tenant's hourly start limit: its operator-set account limit (1 to 1000),
-otherwise `BOAT_MAX_STARTS_PER_HOUR` (6). A fresh claim holds a persisted start reservation;
-admission includes reservations plus sent starts in the last hour. The send fence counts the
-start and releases its reservation. Unsent claims ending release their reservation. A sent create
+otherwise `BOAT_MAX_STARTS_PER_HOUR` (6). A claim whose create is not sent yet counts as a reserved start;
+admission includes these plus the starts sent in the last hour. When the create goes out, the
+claim's start counts as sent instead. A claim that ends before that frees its start. A sent create
 is never refunded on failure or a lost reply, but exact-key replays count only once. D1 records
 sent creates by UTC calendar day for spend reporting, not admission.
 
@@ -2163,6 +2236,11 @@ is free, the lease's next request takes it, in the order above, if its Boat TTL 
 The hold moves along, the start that is left behind charges nothing, and its sandbox serves a later
 lease. A start that wasn't sent to Boat yet is given up. The client only sees the 201 earlier.
 
+**A free sandbox books at once.** When a ready sandbox of the right size is free, the broker checks that
+its runner still takes jobs and books it in the same request, so the first answer is the 201. Only a lease
+that has to wait leaves a provisioning record. If two leases ask for the same sandbox at the same time, one
+gets it, and the other goes on as if it had not been free.
+
 **Booking.** The reservation is booked in the request that returns the lease, in one transaction
 that re-checks the budget (counting the record's own hold as available; if the lease is refused for it, 402 or
 `budget_reserved`, the record ends too) and that the record is
@@ -2200,7 +2278,9 @@ restrict,port-forwarding,permitopen="127.0.0.1:9443",command="/bin/false" ssh-ed
 ```
 
 SSH strings are a big-endian uint32 length followed by the bytes. A re-request or reattach with a
-different requester key rewrites the line to that key before any token is returned. Finish,
+different requester key rewrites the line to that key before any token is returned. While Boat doesn't
+take or return the file, a re-request gets 202 `provisioning` and a reattach 503 `unavailable`. The job
+runs on meanwhile, and the client asks again. Finish,
 settlement and a deadline rewrite the file empty. The file is hygiene, not revocation: the tenant
 has root in its own sandbox, and established sessions survive a rewrite.
 
@@ -2209,7 +2289,7 @@ has root in its own sandbox, and established sessions survive a rewrite.
 `settled_at_ms` is when the broker received the finish or observed the loss. At the host-lost
 deadline an unfinished Boat job settles its full reservation with reason `deadline`. If its
 sandbox stops or fails under the lease (Boat's auto-stop, a Boat fault, a guest crash) or the key
-file cannot be written, the job settles with reason `lost`, and lease re-request, reattach and
+file reads back differently three times, the job settles with reason `lost`, and lease re-request, reattach and
 finish answer 409 `sandbox_lost`. Boat settlements update the tenant's budget totals but are
 **never counted** in the `runners` / `vcpu_ms` usage aggregate; their facts (and Boat's own
 machine-time meter per run window) are recorded in D1 only, until a billing rule exists.
@@ -2343,6 +2423,8 @@ pins both purposes with `JOB_TOKEN_WORKSPACE_HASH="true"`, using the same determ
 inputs and appending the lease's workspace hash after `purpose`. The existing vectors keep the
 switch off. `test-vectors/runners/lease.json` pins the lease request and exact reply, including
 the lease id and SPKI hash.
+`test-vectors/runners/wait-s-lease.json` pins the immediate refusal with holding off, and the
+validation replies for schema and strict JSON failures.
 `test-vectors/runners/host-signature.json` pins the exact host signature input and signature.
 `test-vectors/runners/usage-settlement.json` pins the report and settlement reply, plus accepted
 reports with a working-set peak and with an explicit null working-set peak.

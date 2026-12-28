@@ -85,8 +85,12 @@ also record `GET /v1/tenant`.
 (`402 budget_exhausted`). Only the former is a reason to wait.
 
 `client-member.json` records requests before and after a client upgrade. The
-optional `client` member comes last and does not change the booking identity.
+optional `client` member does not change the booking identity.
 Its capability names must be distinct. A release request cannot carry it.
+
+`wait-s-lease.json` records how the broker validates the optional `wait_s`
+member of a lease request. It accepts whole seconds from 0 to 80. The wait
+applies to a single request, not the booking or the build's queue budget.
 
 `settled-reattach.json` records a reattach for a registered-host job that its
 host already settled by usage report: HTTP 200 with a `purpose: "attach"` token

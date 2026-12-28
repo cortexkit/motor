@@ -1,0 +1,10 @@
+[
+  { "wait_s_json": "80", "status": 503, "reply": "{\"error\":\"no_capacity\"}", "retry_after": "5" },
+  { "wait_s_json": "0", "status": 503, "reply": "{\"error\":\"no_capacity\"}", "retry_after": "5" },
+  { "wait_s_json": "\"5\"", "status": 400, "reply": "{\"error\":\"bad_request\",\"field\":\"wait_s\"}", "retry_after": null },
+  { "wait_s_json": "-1", "status": 400, "reply": "{\"error\":\"bad_request\",\"field\":\"wait_s\"}", "retry_after": null },
+  { "wait_s_json": "81", "status": 400, "reply": "{\"error\":\"bad_request\",\"field\":\"wait_s\"}", "retry_after": null },
+  { "wait_s_json": "1.5", "status": 400, "reply": "{\"error\":\"bad_request\",\"field\":\"body\"}", "retry_after": null },
+  { "wait_s_json": "1e0", "status": 400, "reply": "{\"error\":\"bad_request\",\"field\":\"body\"}", "retry_after": null },
+  { "wait_s_json": "9007199254740992", "status": 400, "reply": "{\"error\":\"bad_request\",\"field\":\"body\"}", "retry_after": null }
+]
