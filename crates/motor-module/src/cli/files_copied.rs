@@ -75,7 +75,15 @@ mod tests {
             &mut interrupts,
         )
         .await;
-        assert_eq!(code, 0);
+        // The fixture sends no returned files, even when the request asks for one.
+        assert_eq!(
+            code,
+            if returns.is_empty() {
+                0
+            } else {
+                EXIT_OUTPUT_INCOMPLETE
+            }
+        );
         assert!(out.is_empty());
         String::from_utf8(err).unwrap()
     }
@@ -90,9 +98,10 @@ mod tests {
             stderr(true, "/w/task", &[]).await,
             "ck motor run: files copied; you can edit this folder\n"
         );
-        assert!(stderr(true, "/w/main", &["/w/task/out"])
-            .await
-            .starts_with("ck motor run: files copied; you can edit this folder\n"));
+        let report = stderr(true, "/w/main", &["/w/task/out"]).await;
+        assert!(report.starts_with("ck motor run: files copied; you can edit this folder\n"));
+        assert_eq!(report.matches("files copied").count(), 1);
+        assert!(report.contains("file delivery was incomplete"), "{report}");
         assert_eq!(stderr(false, "/w/main", &[]).await, "");
     }
 }

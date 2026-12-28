@@ -2186,7 +2186,10 @@ async fn cli_returns_absolute_git_ignored_job_created_file_and_reattaches_with_v
             23
         );
         assert_eq!(fs::read(&path).unwrap(), b"returned\n");
-        assert_eq!(String::from_utf8_lossy(&err).matches(&line).count(), 1);
+        let replay = format!("ck motor attach: returned {} (9 bytes)", path.display());
+        let report = String::from_utf8_lossy(&err);
+        assert_eq!(report.matches(&replay).count(), 1, "{report}");
+        assert!(!report.contains(&line), "{report}");
     }
 }
 
