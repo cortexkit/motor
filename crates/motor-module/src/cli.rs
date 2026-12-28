@@ -83,7 +83,8 @@ pub const EXIT_CANCELLED: u8 = 203;
 /// problem such as the checkout or git); nothing was submitted. Retrying without
 /// a change will not help.
 pub const EXIT_USAGE: u8 = 204;
-/// A Unix command exited with 0, but some job output is confirmed missing.
+/// A command exited with 0, but requested files did not reach their destinations
+/// or the runner reported missing Linux job output.
 pub const EXIT_OUTPUT_INCOMPLETE: u8 = 205;
 
 /// The timeout sent when `--timeout` is omitted. Every job from this command
@@ -131,7 +132,8 @@ Exit status: the command's own exit code; 128+N when a signal N killed it;
 (the job ID is printed); 202 timeout; 203 cancelled; 204 request could not be
 built locally (bad arguments or a local problem such as the checkout or git),
 nothing submitted; retrying without a change will not help;
-205 the command exited with 0 but some output is missing. Do not run it again without checking its effects.
+205 the command exited with 0 but a requested file did not reach its destination,
+or the runner reported missing Linux job output. Check its effects before running it again.
 
 Ctrl-C or SIGTERM cancels the job and waits for its outcome; a second one stops
 waiting. If the route closes, run tries to reattach for up to 10 minutes without
@@ -534,11 +536,12 @@ JOB_ID may also be the first 13 characters, as `ck motor list` shows them.
 Secrets are never accepted as arguments or from environment variables.
 `ck motor cancel JOB_ID` uses the same lookup to stop a job that is still running.
 Replays output from the start, then streams until the job ends. --status prints
-the current state and outcome as JSON on stdout without streaming (exit 0 while
-running), and checkout: PATH on stderr (checkout: unknown if not saved).
+the current state and outcome as JSON on stdout without streaming or fetching
+files (exit 0 while running), and checkout: PATH on stderr (checkout: unknown if not saved).
 Both wait up to 60 seconds for ck-motor if its capability is temporarily absent.
 For streamed output, the terminal exit statuses and interrupt behavior are the same as `ck motor run`.
-205 the command exited with 0 but some output is missing. Do not run it again without checking its effects.";
+205 the command exited with 0 but a requested file did not reach its destination,
+or the runner reported missing Linux job output. Check its effects before running it again.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AttachArgs {
@@ -1853,7 +1856,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 };
             }
             StreamRecord::Terminal(terminal) => {
-                session.returns.finish(terminal.job_id, err).await;
+                let files_incomplete = session.returns.finish(terminal.job_id, name, err).await;
                 if let Some(state) = &hosted {
                     let _ = writeln!(
                         err,
@@ -1869,7 +1872,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 if let Some(path) = &session.default_secret_file {
                     let _ = retain_terminal_secret(path);
                 }
-                return settle_named(&terminal, name, err);
+                return settle_named(&terminal, name, files_incomplete, err);
             }
             StreamRecord::Started(_) => {
                 if name == "run" {
@@ -1959,10 +1962,15 @@ fn job_hint(job_id: Option<Uuid>) -> String {
 
 /// The exit status for a terminal record, after reporting job problems to `err`.
 pub fn settle(terminal: &TerminalRecord, err: &mut dyn Write) -> u8 {
-    settle_named(terminal, "run", err)
+    settle_named(terminal, "run", false, err)
 }
 
-fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u8 {
+fn settle_named(
+    terminal: &TerminalRecord,
+    name: &str,
+    files_incomplete: bool,
+    err: &mut dyn Write,
+) -> u8 {
     let id = terminal.job_id;
     let output_notice = output_incomplete::Notice::from_terminal(terminal);
     // Output evidence gets a fixed warning, not the general detail display.
@@ -2033,6 +2041,9 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
     }
     if let Some(notice) = output_notice {
         notice.report(terminal, name, err);
+    }
+    if files_incomplete && returned_files::report_incomplete_after_success(terminal, name, err) {
+        return EXIT_OUTPUT_INCOMPLETE;
     }
     exit_code(terminal)
 }
@@ -3872,7 +3883,7 @@ mod tests {
             ("attach", ""),
         ] {
             let mut err = Vec::new();
-            assert_eq!(settle_named(&refused, name, &mut err), EXIT_REFUSED);
+            assert_eq!(settle_named(&refused, name, false, &mut err), EXIT_REFUSED);
             assert_eq!(
                 String::from_utf8(err).unwrap(),
                 format!("ck motor {name}: refused before start: queue_wait_exceeded{hint} (job_id={id})\n")

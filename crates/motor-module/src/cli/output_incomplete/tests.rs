@@ -318,8 +318,9 @@ async fn attach_status_keeps_the_json_and_remote_outcome_without_a_stream_warnin
 }
 
 #[test]
-fn run_and_attach_help_explain_the_new_status() {
-    let explanation = "205 the command exited with 0 but some output is missing. Do not run it again without checking its effects.";
+fn run_and_attach_help_explain_incomplete_delivery_status() {
+    let explanation = "205 the command exited with 0 but a requested file did not reach its destination,\n\
+                       or the runner reported missing Linux job output. Check its effects before running it again.";
     for command in [Command::Run, Command::Attach] {
         assert!(command.help().contains(explanation));
     }
