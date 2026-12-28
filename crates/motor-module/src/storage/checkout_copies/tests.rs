@@ -22,6 +22,7 @@ pub(crate) fn lease_body(id: Uuid) -> LeaseRequest {
         placement: None,
         queue_key: Some(id.to_string()),
         client: None,
+        wait_s: None,
     }
 }
 

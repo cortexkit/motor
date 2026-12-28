@@ -8,3 +8,4 @@ mod default_memory;
 mod mem_burst;
 mod mirror;
 mod revoke_fence;
+mod wait_s;

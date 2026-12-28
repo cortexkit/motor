@@ -36,6 +36,7 @@ fn lease(id: Uuid, platform: &str) -> motor_lease::LeaseRequest {
         placement: None,
         queue_key: None,
         client: None,
+        wait_s: None,
     }
 }
 

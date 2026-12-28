@@ -158,7 +158,12 @@ impl FakeBroker {
             if request.path == "/v1/leases" {
                 return match serde_json::from_slice(request.body) {
                     Ok(body) => self.lease(body, now_ms / 1000),
-                    Err(_) => BrokerReply::error(400, "bad_request"),
+                    Err(_) => match invalid_wait_field(request.body) {
+                        Some(field) => {
+                            BrokerReply::json(400, json!({"error": "bad_request", "field": field}))
+                        }
+                        None => BrokerReply::error(400, "bad_request"),
+                    },
                 };
             }
             if let Some(job_id) = request
@@ -690,8 +695,45 @@ fn valid_keyed_hash(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// The ordinary lease-hash projection: requester keys can rotate on a re-request,
-/// but placement and resource choices (including the allow_spill value) cannot.
+// Only diagnose errors here. The full LeaseRequest decoder still decides
+// acceptance, including rejecting duplicate keys and unknown members.
+fn invalid_wait_field(body: &[u8]) -> Option<&'static str> {
+    #[derive(serde::Deserialize)]
+    struct WaitMember {
+        wait_s: Value,
+    }
+
+    let first = body
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace());
+    if first != Some(b'{') {
+        return None;
+    }
+    let wait_s = serde_json::from_slice::<WaitMember>(body).ok()?.wait_s;
+    let Value::Number(number) = wait_s else {
+        return Some("wait_s");
+    };
+    if let Some(wait_s) = number.as_u64() {
+        if wait_s <= u64::from(MAX_LEASE_WAIT_S) {
+            return None;
+        }
+        return Some(if wait_s <= MAX_SAFE_INTEGER {
+            "wait_s"
+        } else {
+            "body"
+        });
+    }
+    // A negative safe integer fails the member range; fractions, exponents
+    // and unsafe integers fail the JSON rules before member validation.
+    Some(match number.as_i64() {
+        Some(wait_s) if wait_s.unsigned_abs() <= MAX_SAFE_INTEGER => "wait_s",
+        _ => "body",
+    })
+}
+
+/// The ordinary lease-hash projection: keys can rotate and the client and wait
+/// can change on a re-request, but placement and resources cannot.
 /// `lease` refuses a body without allow_spill before this is used, so the member
 /// is always present here.
 fn lease_identity(request: &LeaseRequest) -> Value {

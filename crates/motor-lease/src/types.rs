@@ -6,6 +6,7 @@ pub const WORKER_AUDIENCE: &str = "cortexkit-runners";
 pub const CLOCK_SKEW_S: u64 = 60;
 pub const MAX_TOKEN_LIFETIME_S: u64 = 300;
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_LEASE_WAIT_S: u8 = 80;
 
 pub fn valid_name(value: &str) -> bool {
     !value.is_empty()
@@ -260,6 +261,9 @@ pub struct LeaseRequest {
     /// Which client asks. Absent from requests of clients that don't say it.
     #[serde(default, deserialize_with = "optional_client")]
     pub client: Option<ClientInfo>,
+    /// How long the broker may hold this attempt, not part of the lease identity.
+    #[serde(default, deserialize_with = "optional_wait_s")]
+    pub wait_s: Option<u8>,
 }
 
 /// Which client sends a request, and what it can do that the first version of these
@@ -319,16 +323,30 @@ fn optional_client<'de, D: serde::Deserializer<'de>>(
     ClientInfo::deserialize(deserializer).map(Some)
 }
 
+fn optional_wait_s<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u8>, D::Error> {
+    let wait_s = u8::deserialize(deserializer)?;
+    if wait_s > MAX_LEASE_WAIT_S {
+        return Err(serde::de::Error::custom("wait_s must be at most 80"));
+    }
+    Ok(Some(wait_s))
+}
+
 impl Serialize for LeaseRequest {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        if self.wait_s.is_some_and(|wait_s| wait_s > MAX_LEASE_WAIT_S) {
+            return Err(serde::ser::Error::custom("wait_s must be at most 80"));
+        }
         let mut body = serializer.serialize_struct(
             "LeaseRequest",
             10 + usize::from(self.allow_spill.is_some())
                 + usize::from(self.mem_mib.is_some())
                 + usize::from(self.placement.is_some())
                 + usize::from(self.queue_key.is_some())
-                + usize::from(self.client.is_some()),
+                + usize::from(self.client.is_some())
+                + usize::from(self.wait_s.is_some()),
         )?;
         body.serialize_field("job_id", &self.job_id)?;
         body.serialize_field("vcpus", &self.vcpus)?;
@@ -339,10 +357,12 @@ impl Serialize for LeaseRequest {
         body.serialize_field("placement_hint", &self.placement_hint)?;
         body.serialize_field("avoid_host", &self.avoid_host)?;
         body.serialize_field("timeout_s", &self.timeout_s)?;
-        // Preserve the bytes of old stored requests. All requests with a
-        // client name use the broker's canonical order, even without a key.
-        let legacy_order =
-            self.mem_mib.is_none() && self.queue_key.is_none() && self.client.is_none();
+        // Preserve the bytes of old stored requests. Requests with a client
+        // name or wait setting use the broker's canonical order.
+        let legacy_order = self.mem_mib.is_none()
+            && self.queue_key.is_none()
+            && self.client.is_none()
+            && self.wait_s.is_none();
         if !legacy_order {
             body.serialize_field("requester_jwk", &self.requester_jwk)?;
         }
@@ -363,6 +383,9 @@ impl Serialize for LeaseRequest {
         }
         if let Some(client) = &self.client {
             body.serialize_field("client", client)?;
+        }
+        if let Some(wait_s) = self.wait_s {
+            body.serialize_field("wait_s", &wait_s)?;
         }
         body.end()
     }

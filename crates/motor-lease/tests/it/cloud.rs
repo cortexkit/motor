@@ -453,9 +453,10 @@ fn cloud_guest_disk_pair_requires_both_keys_and_safe_ordered_integers() {
 }
 
 fn canonical_lease_hash(body_bytes: &str) -> String {
-    // Neither a client upgrade nor a rotated requester key changes the lease.
+    // The requester key, client version and wait can change without rebooking.
     let mut body: LeaseRequest = serde_json::from_str(body_bytes).unwrap();
     body.client = None;
+    body.wait_s = None;
     let wire = serde_json::to_string(&body).unwrap();
     let requester = format!(
         ",\"requester_jwk\":{}",
@@ -490,6 +491,12 @@ fn derived_non_null_placement_hint_matches_the_cross_check_hash() {
     assert_eq!(
         canonical_lease_hash(body_bytes),
         "bf25b1ca5d91ce3edfb35e7bf66efb259bb5b2877e4e3fc870b090d23b1f1282"
+    );
+    let mut with_wait: LeaseRequest = serde_json::from_str(body_bytes).unwrap();
+    with_wait.wait_s = Some(80);
+    assert_eq!(
+        canonical_lease_hash(&serde_json::to_string(&with_wait).unwrap()),
+        canonical_lease_hash(body_bytes)
     );
 }
 

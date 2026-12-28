@@ -51,6 +51,7 @@ pub fn lease_request() -> LeaseRequest {
         placement: None,
         queue_key: None,
         client: None,
+        wait_s: None,
     }
 }
 pub fn post(b: &mut FakeBroker, path: &str, body: &impl Serialize, now: u64) -> BrokerReply {

@@ -1403,6 +1403,7 @@ fn lease_body(
         placement: None,
         queue_key: None,
         client: client_info::sent(),
+        wait_s: None,
     })
 }
 fn reattach_body(key: &SigningKey) -> ReattachRequest {

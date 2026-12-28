@@ -560,6 +560,7 @@ async fn hosted_wrong_spki_sends_no_token_and_does_not_replace() {
                 placement: None,
                 queue_key: None,
                 client: None,
+                wait_s: None,
             },
         )
         .await
@@ -1586,6 +1587,7 @@ async fn hosted_job_released_stops_reattaching_without_resubmitting() {
 pub(crate) fn canonical_lease_bytes(body: &motor_lease::LeaseRequest) -> String {
     let mut body = body.clone();
     body.client = None;
+    body.wait_s = None;
     let wire = serde_json::to_string(&body).unwrap();
     let requester = format!(
         ",\"requester_jwk\":{}",
