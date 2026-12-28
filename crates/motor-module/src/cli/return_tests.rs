@@ -29,6 +29,14 @@ impl ExecClient for FakeRunner {
     async fn status(&self, _: Uuid, _: &str) -> Result<JobStatusReply, SubmitError> {
         unreachable!()
     }
+    async fn status_json(&self, job_id: Uuid, _: &str) -> Result<serde_json::Value, SubmitError> {
+        let last = self.records.last().unwrap().clone();
+        let StreamRecord::Terminal(terminal) = serde_json::from_value(last).unwrap() else {
+            panic!("expected a terminal record");
+        };
+        assert_eq!(terminal.job_id, job_id);
+        Ok(json!({"job_id": job_id, "state": "terminal", "terminal": terminal}))
+    }
     async fn cancel(&self, _: Uuid, _: Option<&str>) -> Result<(), String> {
         unreachable!()
     }
@@ -61,12 +69,12 @@ impl<F: Fn() + Send + Sync> ExecClient for Editing<F> {
 }
 
 fn terminal(id: Uuid) -> serde_json::Value {
+    terminal_with_outcome(id, Outcome::Exit { code: 23 })
+}
+
+fn terminal_with_outcome(id: Uuid, outcome: Outcome) -> serde_json::Value {
     json!(StreamRecord::Terminal(TerminalRecord::new(
-        id,
-        Outcome::Exit { code: 23 },
-        0,
-        0,
-        0
+        id, outcome, 0, 0, 0
     )))
 }
 
@@ -145,6 +153,140 @@ async fn run<C: ExecClient>(client: &C, paths: Vec<String>, attach: bool) -> (u8
 }
 
 #[tokio::test]
+async fn successful_command_with_one_missing_file_reports_incomplete_delivery() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-partial-success");
+    let root = canonicalize(scratch.path()).unwrap();
+    let delivered = root.join("delivered.txt");
+    let missing = root.join("missing.txt");
+    let paths = vec![
+        delivered.to_str().unwrap().to_owned(),
+        missing.to_str().unwrap().to_owned(),
+    ];
+    let id = Uuid::now_v7();
+    let mut records = stream(id, &paths, false, b"ready");
+    records[1] = terminal_with_outcome(id, Outcome::Exit { code: 0 });
+    let client = FakeRunner {
+        root,
+        records,
+        submissions: AtomicUsize::new(0),
+    };
+    for attach in [false, true] {
+        let (code, err) = run(&client, paths.clone(), attach).await;
+        assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "attach={attach}: {err}");
+        assert!(err.contains("exited with code 0"), "{err}");
+        assert!(
+            err.contains(&format!("not returned {}: missing", missing.display())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&delivered).unwrap(), b"ready");
+        assert!(!missing.exists());
+    }
+    assert_eq!(client.submissions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn files_and_output_can_both_be_missing_without_hiding_command_failure() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-and-output");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out").to_str().unwrap().to_owned();
+    let paths = vec![path.clone()];
+    let id = Uuid::now_v7();
+    for (outcome, killed, expected, success) in [
+        (Outcome::Exit { code: 0 }, None, 205, Some("code 0")),
+        (Outcome::Exit { code: 23 }, None, 23, None),
+        (Outcome::Exit { code: 205 }, None, 205, None),
+        (
+            Outcome::WindowsExit { code: 0 },
+            None,
+            205,
+            Some("Windows exit code 0"),
+        ),
+        (Outcome::WindowsExit { code: 42 }, None, 42, None),
+        (
+            Outcome::WindowsExit { code: 0 },
+            Some(Killed::Deadline),
+            EXIT_TIMEOUT,
+            None,
+        ),
+        (
+            Outcome::Exit { code: 0 },
+            Some(Killed::Cancel),
+            EXIT_CANCELLED,
+            None,
+        ),
+        (Outcome::Signal { signal: 9 }, None, 137, None),
+    ] {
+        let mut terminal = TerminalRecord::new(id, outcome, 0, 0, 0)
+            .with_refusal_detail("rule=output_incomplete; internal evidence");
+        terminal.killed = killed;
+        // A chunk arrived but was never followed by a manifest.
+        let chunk = stream(id, &paths, true, b"partial").remove(0);
+        let client = FakeRunner {
+            root: root.clone(),
+            records: vec![chunk, json!(StreamRecord::Terminal(terminal))],
+            submissions: AtomicUsize::new(0),
+        };
+        for attach in [false, true] {
+            let (code, err) = run(&client, paths.clone(), attach).await;
+            assert_eq!(code, expected, "attach={attach}: {err}");
+            assert!(err.contains(&format!("not returned {path}")), "{err}");
+            assert!(err.contains("no return result received"), "{err}");
+            assert!(err.contains("Some job output is missing"), "{err}");
+            assert_eq!(
+                err.contains("but file delivery was incomplete"),
+                success.is_some(),
+                "{err}"
+            );
+            if let Some(exit) = success {
+                assert!(
+                    err.contains(&format!("the command exited with {exit}")),
+                    "{err}"
+                );
+            }
+            assert!(!Path::new(&path).exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_file_delivery_leaves_the_recorded_command_result_unchanged() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-recorded");
+    let root = canonicalize(scratch.path()).unwrap();
+    let folder = root.to_str().unwrap();
+    let path = root.join("out");
+    let capture = root.join("records.jsonl");
+    let original = terminal_with_outcome(Uuid::now_v7(), Outcome::Exit { code: 0 });
+    let request = RunRequest::new(folder, folder, folder, "true")
+        .with_return_paths(vec![path.to_str().unwrap().to_owned()]);
+    let client = FakeRunner {
+        root,
+        records: vec![original.clone()],
+        submissions: AtomicUsize::new(0),
+    };
+    let (_tx, mut interrupts) = mpsc::channel(1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = drive_run_with_secret_directory(
+        &client,
+        &request,
+        (None, Some(records::Capture::create(&capture).unwrap())),
+        None,
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    )
+    .await;
+    assert_eq!(
+        code,
+        EXIT_OUTPUT_INCOMPLETE,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let recorded: serde_json::Value = serde_json::from_slice(&fs::read(capture).unwrap()).unwrap();
+    assert_eq!(recorded, original);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn cli_return_v1_and_v2_write_files_and_reattach() {
     for (chunked, counted) in [(false, false), (true, false), (true, true)] {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-return-stream");
@@ -152,7 +294,9 @@ async fn cli_return_v1_and_v2_write_files_and_reattach() {
         let path = root.join(".cortexkit/gate/return-probe.txt");
         let paths = vec![path.to_str().unwrap().to_owned()];
         let bytes = vec![b'x'; if chunked { 700_000 } else { 8 }];
-        let mut records = stream(Uuid::now_v7(), &paths, chunked, &bytes);
+        let id = Uuid::now_v7();
+        let mut records = stream(id, &paths, chunked, &bytes);
+        *records.last_mut().unwrap() = terminal_with_outcome(id, Outcome::Exit { code: 0 });
         if chunked && !counted {
             let manifest = records.len() - 2;
             records[manifest]["files"][0]
@@ -167,7 +311,7 @@ async fn cli_return_v1_and_v2_write_files_and_reattach() {
         };
         for attach in [false, true] {
             let (code, err) = run(&client, paths.clone(), attach).await;
-            assert_eq!(code, 23, "{err}");
+            assert_eq!(code, 0, "{err}");
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(
                 err.matches(&format!(
@@ -355,14 +499,21 @@ async fn cli_return_local_symlink_chain_and_destination_are_refused() {
     link(&original.join("out"), &root.join("destination-link"));
     for path in [root.join("parent-link/out"), root.join("destination-link")] {
         let paths = vec![path.to_str().unwrap().to_owned()];
+        let id = Uuid::now_v7();
+        let mut records = stream(id, &paths, false, b"bad");
+        records[1] = terminal_with_outcome(id, Outcome::Exit { code: 0 });
         let client = FakeRunner {
             root: root.clone(),
-            records: stream(Uuid::now_v7(), &paths, false, b"bad"),
+            records,
             submissions: AtomicUsize::new(0),
         };
         let (code, err) = run(&client, paths, false).await;
-        assert_eq!(code, 23);
+        assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
         assert!(err.contains(": read_error (local write refused:"), "{err}");
+        assert!(
+            err.contains("symlink") || err.contains("link or junction"),
+            "{err}"
+        );
         assert_eq!(fs::read(original.join("out")).unwrap(), b"keep");
     }
     assert!(fs::symlink_metadata(root.join("destination-link"))
@@ -381,15 +532,17 @@ async fn cli_return_invalid_digest_never_installs_unverified_bytes() {
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-integrity");
     let root = canonicalize(scratch.path()).unwrap();
     let paths = vec![root.join("out").to_str().unwrap().to_owned()];
-    let mut records = stream(Uuid::now_v7(), &paths, true, b"bad");
+    let id = Uuid::now_v7();
+    let mut records = stream(id, &paths, true, b"bad");
     records[1]["files"][0]["sha256"] = json!("0".repeat(64));
+    records[2] = terminal_with_outcome(id, Outcome::Exit { code: 0 });
     let client = FakeRunner {
         root,
         records,
         submissions: AtomicUsize::new(0),
     };
     let (code, err) = run(&client, paths.clone(), false).await;
-    assert_eq!(code, 23);
+    assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
     assert!(
         err.contains("not returned") && err.contains("read_error"),
         "{err}"
@@ -658,16 +811,18 @@ async fn cli_return_keeps_a_file_that_changed_while_the_job_ran() {
                     crate::local_files::set_modified(&path, some_day).unwrap();
                 }
             };
+            let mut records = stream(id, &paths, chunked, b"new");
+            *records.last_mut().unwrap() = terminal_with_outcome(id, Outcome::Exit { code: 0 });
             let client = Editing {
                 runner: FakeRunner {
                     root: root.clone(),
-                    records: stream(id, &paths, chunked, b"new"),
+                    records,
                     submissions: AtomicUsize::new(0),
                 },
                 edit,
             };
             let (code, err) = run(&client, paths.clone(), false).await;
-            assert_eq!(code, 23, "{err}");
+            assert_eq!(code, if kept { EXIT_OUTPUT_INCOMPLETE } else { 0 }, "{err}");
             let beside =
                 path.with_file_name(format!("out.returned-{}", &id.simple().to_string()[24..]));
             let said: Vec<_> = err
@@ -744,9 +899,11 @@ async fn cli_return_on_attach_replaces_no_file_that_was_edited() {
     let path = root.join("out");
     let paths = vec![path.to_str().unwrap().to_owned()];
     let id = Uuid::now_v7();
+    let mut records = stream(id, &paths, true, b"new");
+    *records.last_mut().unwrap() = terminal_with_outcome(id, Outcome::Exit { code: 0 });
     let client = FakeRunner {
         root: root.clone(),
-        records: stream(id, &paths, true, b"new"),
+        records,
         submissions: AtomicUsize::new(0),
     };
     let label = format!("out.returned-{}", &id.simple().to_string()[24..]);
@@ -769,7 +926,7 @@ async fn cli_return_on_attach_replaces_no_file_that_was_edited() {
             crate::local_files::set_modified(copy, some_day).unwrap();
         }
         let (code, err) = run(&client, paths.clone(), true).await;
-        assert_eq!(code, 23, "{err}");
+        assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
         assert_eq!(err.matches("kept your changed").count(), 1, "{err}");
         assert!(err.contains(&format!("as {} (", copy.display())), "{err}");
         assert_eq!(fs::read(&path).unwrap(), b"mine");
@@ -783,7 +940,8 @@ async fn cli_return_on_attach_replaces_no_file_that_was_edited() {
     }
     // A removed file comes back under its own name.
     fs::remove_file(&path).unwrap();
-    run(&client, paths, true).await;
+    let (code, err) = run(&client, paths, true).await;
+    assert_eq!(code, 0, "{err}");
     assert_eq!(fs::read(&path).unwrap(), b"new");
 }
 
@@ -928,6 +1086,8 @@ async fn cli_return_to_a_renamed_folder_says_where_it_was_and_works_after_moving
     let id = Uuid::now_v7();
     let mut records = stream(id, &paths, true, b"built");
     records[0]["return_workspace"] = json!(root.to_str().unwrap());
+    let remote_terminal = TerminalRecord::new(id, Outcome::WindowsExit { code: 0 }, 0, 0, 0);
+    *records.last_mut().unwrap() = json!(StreamRecord::Terminal(remote_terminal.clone()));
     fs::rename(&root, &moved).unwrap();
     let client = FakeRunner {
         // The attach is started somewhere else.
@@ -936,7 +1096,11 @@ async fn cli_return_to_a_renamed_folder_says_where_it_was_and_works_after_moving
         submissions: AtomicUsize::new(0),
     };
     let (code, err) = run(&client, paths.clone(), true).await;
-    assert_eq!(code, 23, "{err}");
+    assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
+    assert!(
+        err.contains("the command exited with Windows exit code 0"),
+        "{err}"
+    );
     assert!(!err.contains("escape"), "{err}");
     assert!(err.contains(&format!("not returned {}\n", path.display())));
     let advice = format!(
@@ -948,9 +1112,31 @@ async fn cli_return_to_a_renamed_folder_says_where_it_was_and_works_after_moving
     assert!(err.contains("for an hour after the job's end"), "{err}");
 
     fs::rename(&moved, &root).unwrap();
-    let (_, err) = run(&client, paths, true).await;
+    let (_tx, mut interrupts) = mpsc::channel(1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = drive_attach(
+        &client,
+        &AttachArgs {
+            job_id: id,
+            secret_file: None,
+            status: true,
+        },
+        "secret",
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    )
+    .await;
+    assert_eq!(code, 0);
+    let status: JobStatusReply = serde_json::from_slice(&out).unwrap();
+    assert_eq!(status.terminal, Some(remote_terminal));
+    assert!(!path.exists(), "--status does not fetch files");
+
+    let (code, err) = run(&client, paths, true).await;
+    assert_eq!(code, 0, "{err}");
     assert!(err.contains("returned"), "{err}");
     assert_eq!(fs::read(&path).unwrap(), b"built");
+    assert_eq!(client.submissions.load(Ordering::SeqCst), 0);
 }
 
 /// The names in a server's answer lead into the checkout, where some tools run files
@@ -962,7 +1148,9 @@ async fn an_attach_creates_no_file_that_only_the_server_names() {
             let scratch = cortexkit_test_support::ScratchDir::new("cli-return-unasked");
             let root = canonicalize(scratch.path()).unwrap();
             let paths = vec![root.join(".envrc").to_str().unwrap().to_owned()];
-            let mut records = stream(Uuid::now_v7(), &paths, chunked, b"export A=1");
+            let id = Uuid::now_v7();
+            let mut records = stream(id, &paths, chunked, b"export A=1");
+            *records.last_mut().unwrap() = terminal_with_outcome(id, Outcome::Exit { code: 0 });
             let first = records[0].as_object_mut().unwrap();
             first.remove("return_paths");
             if let Some(listed) = &listed {
@@ -974,11 +1162,35 @@ async fn an_attach_creates_no_file_that_only_the_server_names() {
                 submissions: AtomicUsize::new(0),
             };
             let (code, err) = run(&client, Vec::new(), true).await;
-            assert_eq!(code, 23, "{err}");
+            assert_eq!(
+                code,
+                if listed.is_none() {
+                    EXIT_OUTPUT_INCOMPLETE
+                } else {
+                    0
+                },
+                "{err}"
+            );
             assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{err}");
             assert!(!err.contains(".envrc"), "{err}");
             // Without the list, an older ck-motor sent the records.
             assert_eq!(err.contains("none was written"), listed.is_none(), "{err}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_old_terminal_without_any_file_evidence_does_not_imply_missing_files() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-no-evidence");
+    let client = FakeRunner {
+        root: canonicalize(scratch.path()).unwrap(),
+        records: vec![terminal_with_outcome(
+            Uuid::now_v7(),
+            Outcome::Exit { code: 0 },
+        )],
+        submissions: AtomicUsize::new(0),
+    };
+    let (code, err) = run(&client, Vec::new(), true).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
 }

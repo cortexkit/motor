@@ -53,7 +53,14 @@ fn open_directory(parent: &File, name: &CString) -> io::Result<File> {
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            // O_NOFOLLOW with O_DIRECTORY can report ENOTDIR for a symlink.
+            Some(libc::ELOOP | libc::ENOTDIR) => io::Error::other(format!(
+                "destination folders must be directories, not symlinks: {error}"
+            )),
+            _ => error,
+        });
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }

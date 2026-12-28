@@ -1,6 +1,6 @@
 //! Local installation of returned files, bounded by the submitting checkout.
 use cortexkit_exec_remote_types as shared;
-use motor_protocol::Uuid;
+use motor_protocol::{Outcome, TerminalRecord, Uuid};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -19,6 +19,25 @@ mod windows;
 use windows as disk;
 
 const NOT_REGULAR: &str = "destination is not a regular file (symlinks are refused)";
+
+/// Explains why a successful command is getting a different CLI exit status.
+pub(super) fn report_incomplete_after_success(
+    terminal: &TerminalRecord,
+    name: &str,
+    err: &mut dyn Write,
+) -> bool {
+    let exit = match (&terminal.killed, &terminal.outcome) {
+        (None, Outcome::Exit { code: 0 }) => "code 0",
+        (None, Outcome::WindowsExit { code: 0 }) => "Windows exit code 0",
+        _ => return false,
+    };
+    let _ = writeln!(
+        err,
+        "ck motor {name}: job_id={}: the command exited with {exit}, but file delivery was incomplete",
+        terminal.job_id
+    );
+    true
+}
 
 /// The SHA-256 of each return path's local file when the job got its copy of the
 /// folder. A path without an entry had no file, or nothing is known about it:
@@ -272,11 +291,13 @@ impl Returns {
         }
     }
 
-    /// Puts the returned files in place and says for each what happened to it.
+    /// Puts the returned files in place and returns true for incomplete delivery,
+    /// including when a file was saved beside a local edit.
     /// Comparing and writing them can take a while, so it happens on a blocking
     /// thread.
-    pub(super) async fn finish(&mut self, job: Uuid, err: &mut dyn Write) {
-        if std::mem::take(&mut self.unlisted_files) {
+    pub(super) async fn finish(&mut self, job: Uuid, name: &str, err: &mut dyn Write) -> bool {
+        let unlisted = std::mem::take(&mut self.unlisted_files) && !self.listed;
+        if unlisted {
             let _ = writeln!(
                 err,
                 "ck motor attach: the server sent files, but ck-motor doesn't say which ones the \
@@ -285,19 +306,21 @@ impl Returns {
         }
         let delivery = self.delivery(job);
         if delivery.files.is_empty() {
-            return;
+            return unlisted;
         }
         match tokio::task::spawn_blocking(move || delivery.install()).await {
-            Ok(lines) => {
-                for line in lines {
+            Ok(report) => {
+                for line in report.lines {
                     let _ = writeln!(err, "{line}");
                 }
+                report.incomplete
             }
             Err(error) => {
                 let _ = writeln!(
                     err,
-                    "ck motor run: writing the returned files failed: {error}"
+                    "ck motor {name}: writing the returned files failed: {error}"
                 );
+                true
             }
         }
     }
@@ -339,17 +362,25 @@ struct Delivery {
     files: Vec<(String, Option<String>, Result<Staged, String>)>,
 }
 
+struct Report {
+    incomplete: bool,
+    lines: Vec<String>,
+}
+
 impl Delivery {
-    /// Returns the lines for stderr.
-    fn install(self) -> Vec<String> {
+    fn install(self) -> Report {
         let job = self.job;
         let Some(root) = self.root.filter(|root| root.is_dir()) else {
-            return folder_gone(self.folder.as_deref(), job, &self.files);
+            return Report {
+                incomplete: true,
+                lines: folder_gone(self.folder.as_deref(), job, &self.files),
+            };
         };
         // Where the files that were delivered so far are, for a path that was
         // named twice.
         let mut delivered = BTreeMap::<PathBuf, Option<PathBuf>>::new();
-        self.files
+        let mut incomplete = false;
+        let lines = self.files
             .into_iter()
             .map(|(path, before, staged)| {
                 let result = staged.and_then(|mut staged| {
@@ -363,11 +394,15 @@ impl Delivery {
                 });
                 match result {
                     Ok((size, None)) => format!("ck motor run: returned {path} ({size} bytes)"),
-                    Ok((size, Some(beside))) => format!(
-                        "ck motor run: kept your changed {path}; the returned file is beside it as {} ({size} bytes)",
-                        beside.display()
-                    ),
+                    Ok((size, Some(beside))) => {
+                        incomplete = true;
+                        format!(
+                            "ck motor run: kept your changed {path}; the returned file is beside it as {} ({size} bytes)",
+                            beside.display()
+                        )
+                    }
                     Err(cause) => {
+                        incomplete = true;
                         let hint = match cause.as_str() {
                             "missing" => {
                                 " (the job didn't create it, or it is outside the workspace)"
@@ -388,7 +423,8 @@ impl Delivery {
                     }
                 }
             })
-            .collect()
+            .collect();
+        Report { incomplete, lines }
     }
 }
 
@@ -596,7 +632,9 @@ mod tests {
         );
         returns.manifest(&manifest, 0);
         assert_eq!(std::fs::read(&destination).unwrap(), b"original");
-        assert!(returns.delivery(id).install()[0].contains("134217728 bytes"));
+        let report = returns.delivery(id).install();
+        assert!(!report.incomplete);
+        assert!(report.lines[0].contains("134217728 bytes"));
         assert_eq!(std::fs::metadata(&destination).unwrap().len(), 134_217_728);
         assert_eq!(
             std::fs::read_dir(&root).unwrap().count(),
@@ -630,10 +668,11 @@ mod tests {
             Ok(staged)
         };
         returns.result = Some(paths.iter().map(|_| staged()).collect());
-        let lines = returns.delivery(motor_protocol::Uuid::now_v7()).install();
+        let report = returns.delivery(motor_protocol::Uuid::now_v7()).install();
         assert_eq!(READS.get(), 1);
-        assert_eq!(lines.len(), 3);
-        assert!(lines.iter().all(|line| line.contains(": returned ")));
+        assert!(!report.incomplete);
+        assert_eq!(report.lines.len(), 3);
+        assert!(report.lines.iter().all(|line| line.contains(": returned ")));
         assert_eq!(std::fs::read(destination).unwrap(), b"new");
     }
 
@@ -664,7 +703,7 @@ mod tests {
         );
         returns.manifest(&manifest, 0);
         assert!(returns.chunks.is_empty());
-        returns.delivery(id).install();
+        assert!(returns.delivery(id).install().incomplete);
         assert!(!destination.exists());
         // The first of three pieces came before the runner deleted the file.
         for (seq, cause) in [(4, "expired"), (3, "read_error")] {
@@ -678,7 +717,8 @@ mod tests {
             .with_chunks(3);
             let manifest = shared::ReturnManifest::new(id, seq, vec![entry], 0, 134_217_728);
             returns.manifest(&manifest, 0);
-            let lines = returns.delivery(id).install();
+            let Report { incomplete, lines } = returns.delivery(id).install();
+            assert!(incomplete);
             assert!(lines[0].contains(&format!(": {cause} (")), "{lines:?}");
             assert!(!destination.exists());
         }
@@ -693,7 +733,7 @@ mod tests {
         );
         returns.manifest(&bad, 0);
         assert!(returns.chunks.is_empty());
-        returns.delivery(id).install();
+        assert!(returns.delivery(id).install().incomplete);
         assert!(!destination.exists());
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }

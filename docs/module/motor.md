@@ -153,6 +153,8 @@ You can go on working meanwhile. If you change or create that file while the job
 
 For now that holds only for `ck motor run` and `ck motor attach`. A file that an agent asks for with `return_paths` replaces your version; the agent's undo has the old one, unless undo is off or the file is larger than 64 MiB.
 
+If the command exited with 0 but a requested file did not reach its intended path, `ck motor run` and streaming `ck motor attach` exit with 205 and say what went wrong. If a copy was saved beside a local edit, the message names it.
+
 Agents name files to return with `return_paths`, relative to the command's working folder.
 
 ### Send environment variables
@@ -450,7 +452,7 @@ Change it if your agents or tools create worktrees somewhere else. It doesn't ch
 
 ### `ck motor run`
 
-Runs one command remotely against a snapshot of the Git checkout that contains the working folder, streams its output to your terminal, and exits with the command's exit status.
+Runs one command remotely against a snapshot of the Git checkout that contains the working folder, streams its output to your terminal, and reports the result with the exit status below.
 
 ```text
 ck motor run [OPTIONS] -- COMMAND...
@@ -486,7 +488,7 @@ Exit status:
 | 202 | The command reached its timeout and was stopped. |
 | 203 | The job was cancelled. |
 | 204 | The request couldn't be built on your computer (bad arguments, or a problem with the checkout or Git). Nothing was sent. |
-| 205 | The command exited with 0, but the runner could not save all its output. Check what the command did before running it again. |
+| 205 | The command exited with 0, but a requested file did not reach its intended path or the runner reported missing Linux job output. Check what the command did before running it again. |
 
 If the job reaches its disk limit, `ck motor run` and `ck motor attach` warn that output and files may be incomplete. A full disk alone does not change the exit status. If the runner reports missing output, the warning includes the command's original exit code. A nonzero code stays the same. `ck motor attach --status` still reports the original result.
 
@@ -496,7 +498,7 @@ When a command ends with a pipe, its exit status is the one of the pipe's last p
 ck motor run: a part of the last pipe failed: 1, 0
 ```
 
-The exit status stays 0. For a script, put `set -o pipefail` at the start of the command: the status is then not 0 when a part of a pipe fails. The codes are also in the JSON of `ck motor attach --status`, as `pipestatus` in `terminal`, and in the file of `--record-file`.
+The pipe warning does not change the exit status. For a script, put `set -o pipefail` at the start of the command: the status is then not 0 when a part of a pipe fails. The codes are also in the JSON of `ck motor attach --status`, as `pipestatus` in `terminal`, and in the file of `--record-file`.
 
 This covers only the last pipe, and only if nothing runs after it:
 
@@ -523,7 +525,7 @@ ck motor attach JOB_ID [--secret-file PATH] [--status]
 
 Main options:
 
-- `--status`: print the state as JSON without streaming. Exits 0 while the job is still running, or with the job's exit status once it has ended.
+- `--status`: print the state as JSON without streaming or fetching files. Exits 0 while the job is still running, or with the job's exit status once it has ended.
 - `--secret-file PATH`: read the job's secret from this file. Needed when the job was started with `--secret-file`.
 
 `JOB_ID` can also be the first 13 characters or more of a job ID, as [`ck motor list`](#ck-motor-list) shows them. If several jobs of this computer fit, `attach` lists them and does nothing else. The same goes for `ck motor cancel`.

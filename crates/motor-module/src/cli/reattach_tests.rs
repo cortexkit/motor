@@ -186,7 +186,7 @@ async fn a_reconnected_run_asks_only_for_what_it_has_not_printed() {
     )));
     let terminal = json!(StreamRecord::Terminal(TerminalRecord::new(
         id,
-        Outcome::Exit { code: 23 },
+        Outcome::Exit { code: 0 },
         0,
         0,
         0
@@ -234,7 +234,7 @@ async fn a_reconnected_run_asks_only_for_what_it_has_not_printed() {
     )
     .await;
     let err = String::from_utf8(err).unwrap();
-    assert_eq!(code, 23, "{err}");
+    assert_eq!(code, 0, "{err}");
     assert_eq!(*client.asked.lock().unwrap(), [3]);
     assert_eq!(String::from_utf8(out).unwrap(), "one\ntwo\n");
     assert!(!err.contains("output is missing"), "{err}");
