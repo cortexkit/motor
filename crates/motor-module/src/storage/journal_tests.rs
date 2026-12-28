@@ -50,6 +50,19 @@ fn terminal(id: Uuid) -> TerminalRecord {
 }
 
 #[test]
+fn a_request_wait_cannot_reach_the_saved_booking() {
+    let mut lease = checkout_copies::tests::lease_body(Uuid::now_v7());
+    lease.wait_s = Some(80);
+    let wire = serde_json::to_value(&lease).unwrap();
+    assert_eq!(wire["wait_s"], 80);
+    let mut hosted = crate::HostedJobState::new(&crate::Config::default());
+    hosted.lease_request = Some(lease);
+    let saved = serde_json::to_value(hosted).unwrap();
+    assert_eq!(saved["lease_request"]["job_id"], wire["job_id"]);
+    assert!(saved["lease_request"].get("wait_s").is_none());
+}
+
+#[test]
 fn retired_spill_marker_is_compatible_across_store_rewrites() {
     #[derive(Deserialize)]
     struct OldHostedState {

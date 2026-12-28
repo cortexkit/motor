@@ -67,6 +67,7 @@ async fn a_capacity_retry_can_change_booking_but_keeps_its_queue_key() {
 }
 
 async fn takes_freed_copy(refusal: serde_json::Value) {
+    let plain = refusal.get("reason").is_none();
     let _clock = HeldClock::new();
     let waits = crate::logging::Captured::default();
     let _logs = crate::logging::scoped(waits.clone());
@@ -100,10 +101,15 @@ async fn takes_freed_copy(refusal: serde_json::Value) {
         Outcome::Exit { code: 23 }
     );
 
-    let bodies = lease_bodies(&h);
+    let mut bodies = lease_bodies(&h);
     assert_eq!(bodies.len(), 3);
     assert_eq!(bodies[0]["workspace_key_hash"], hashes[0]);
-    // All copies were in use, so the booking was asked for again as it was.
+    // Only the wait on this request may differ while all copies are in use.
+    assert!(bodies[0].get("wait_s").is_none() && bodies[2].get("wait_s").is_none());
+    assert_eq!(
+        bodies[1].as_object_mut().unwrap().remove("wait_s"),
+        plain.then_some(80.into())
+    );
     assert_eq!(bodies[1], bodies[0]);
     // The other copy has a booking of its own, at the same place in the line.
     assert_eq!(bodies[2]["workspace_key_hash"], hashes[2]);

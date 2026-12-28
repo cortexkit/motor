@@ -24,6 +24,16 @@ fn motor(h: &Harness, root: &Path) -> Motor {
 }
 
 async fn assert_cancelled(motor: &Motor, h: &Harness, id: Uuid, stream: JobStream) {
+    assert_settled_cancel(motor, h, id, stream, 1).await;
+}
+
+async fn assert_settled_cancel(
+    motor: &Motor,
+    h: &Harness,
+    id: Uuid,
+    stream: JobStream,
+    releases: usize,
+) {
     let task = tokio::spawn(terminal(stream));
     until(
         "placement cancellation terminal without advancing the clock",
@@ -46,8 +56,103 @@ async fn assert_cancelled(motor: &Motor, h: &Harness, id: Uuid, stream: JobStrea
             .iter()
             .filter(|path| path.ends_with("/release"))
             .count(),
-        1
+        releases
     );
+}
+
+async fn cancel_held(status: Option<u16>, releases: usize) {
+    let _clock = HeldClock::new();
+    let logs = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(logs.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies.lock().unwrap().push_back((
+        503,
+        serde_json::json!({"error":"no_capacity"}),
+        "1",
+    ));
+    match status {
+        None => h.unanswered_lease.store(2, Ordering::SeqCst),
+        Some(201) => {
+            // The first release arrived before the request that booked a machine.
+            h.release_replies.lock().unwrap().push_back((
+                404,
+                serde_json::json!({"error":"job_unknown"}),
+                "",
+            ));
+        }
+        Some(202) => h.lease_replies.lock().unwrap().push_back((
+            202,
+            serde_json::json!({"status":"provisioning", "retry_after_ms":1000}),
+            "",
+        )),
+        Some(503) => h.lease_replies.lock().unwrap().push_back((
+            503,
+            serde_json::json!({"error":"no_capacity"}),
+            "1",
+        )),
+        _ => unreachable!(),
+    }
+    let (scratch, repo) = committed_repo();
+    let motor = motor(&h, &scratch.0.join("state"));
+    let mut run = request(&repo);
+    run.queue_wait_limit_s = Some(300);
+    let stream = motor.run(run).unwrap();
+    let id = stream.job_id;
+    until("retry scheduled", || {
+        logs.text().contains("hosted broker retry wait")
+    })
+    .await;
+    h.lease_reply_gate.send_replace(false);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    until("held request", || h.lease_bodies.lock().unwrap().len() == 2).await;
+    let mut sent = super::pinned_routing_tests::lease_bodies(&h);
+    assert_eq!(
+        sent[1].as_object_mut().unwrap().remove("wait_s"),
+        Some(80.into())
+    );
+    assert_eq!(sent[0], sent[1]);
+    let stored = serde_json::to_value(motor.hosted_state(id).unwrap()).unwrap();
+    assert!(stored["lease_request"].is_object());
+    assert!(stored["lease_request"].get("wait_s").is_none());
+    tokio::time::advance(Duration::from_secs(79)).await;
+    motor.cancel(CancelRequest::new(id)).await.unwrap();
+    until("release while the lease reply is still held", || {
+        h.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == &format!("/v1/leases/{id}/release"))
+    })
+    .await;
+    if status.is_none() {
+        tokio::time::advance(Duration::from_secs(10)).await;
+    } else {
+        h.lease_reply_gate.send_replace(true);
+    }
+    assert_settled_cancel(&motor, &h, id, stream, releases).await;
+    assert_eq!(
+        motor.hosted_state(id).unwrap().placement.is_some(),
+        status == Some(201)
+    );
+    assert_eq!(h.lease_bodies.lock().unwrap().len(), 2);
+    assert!(!logs.text().contains("hosted broker outage wait"));
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_releases_a_held_request_before_the_broker_replies() {
+    cancel_held(Some(503), 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_releases_again_after_a_late_grant_or_provisioning() {
+    cancel_held(Some(201), 2).await;
+    cancel_held(Some(202), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_releases_again_if_the_held_reply_never_arrives() {
+    cancel_held(None, 2).await;
 }
 
 #[tokio::test(start_paused = true)]

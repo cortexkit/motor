@@ -1353,17 +1353,35 @@ impl Harness {
                     if path == "/v1/leases" && drop_lease.swap(false, Ordering::SeqCst) {
                         continue;
                     }
+                    let held = path == "/v1/leases"
+                        && !*lease_reply_gate.borrow()
+                        && serde_json::from_slice::<serde_json::Value>(&body)
+                            .unwrap()
+                            .get("wait_s")
+                            .is_some();
+                    let body = serde_json::to_vec(&reply.body).unwrap();
+                    let head = format!("HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: {retry_after}\r\nConnection: close\r\n\r\n", reply.status, body.len());
                     if path == "/v1/leases" {
                         timeline.mark("lease reply ready");
                         let mut gate = lease_reply_gate.subscribe();
+                        if held {
+                            // Holding a lease reply must not keep the broker from
+                            // accepting the release that ends that very request.
+                            tokio::spawn(async move {
+                                if gate.wait_for(|open| *open).await.is_ok() {
+                                    write_broker_reply(&mut socket, head.as_bytes(), &body)
+                                        .await
+                                        .unwrap();
+                                }
+                            });
+                            continue;
+                        }
                         gate.wait_for(|open| *open).await.unwrap();
                     } else if path.ends_with("/release") {
                         let mut gate = release_reply_gate.subscribe();
                         gate.wait_for(|open| *open).await.unwrap();
                     }
-                    let body = serde_json::to_vec(&reply.body).unwrap();
                     timeline.mark(format!("broker reply {path} status={}", reply.status));
-                    let head = format!("HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: {retry_after}\r\nConnection: close\r\n\r\n", reply.status, body.len());
                     let sent = write_broker_reply(&mut socket, head.as_bytes(), &body)
                         .await
                         .unwrap();

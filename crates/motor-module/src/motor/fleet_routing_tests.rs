@@ -522,12 +522,14 @@ async fn fleet_network_keeps_the_opt_in_before_capture_or_contact() {
             {
                 let bodies = h.lease_bodies.lock().unwrap();
                 assert_eq!(bodies.len(), 3);
-                assert!(bodies.iter().all(|body| body == &bodies[0]));
-                let hashes: Vec<_> = bodies
-                    .iter()
-                    .map(|body| motor_lease::sha256_hex(body))
-                    .collect();
-                assert!(hashes.iter().all(|hash| hash == &hashes[0]));
+                let mut expected: motor_lease::LeaseRequest =
+                    serde_json::from_slice(&bodies[0]).unwrap();
+                assert_eq!(expected.wait_s, None);
+                assert_eq!(bodies[0], serde_json::to_vec(&expected).unwrap());
+                expected.wait_s = Some(80);
+                let retry = serde_json::to_vec(&expected).unwrap();
+                assert_eq!(bodies[1], retry);
+                assert_eq!(bodies[2], retry);
                 let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
                 assert_eq!(body["job_id"], id.to_string());
                 assert_eq!(body["net"], true);
@@ -825,8 +827,11 @@ async fn fleet_capacity_waits_do_not_exhaust_three_placements() {
         "four broker waits and five distinct bookings"
     );
     assert!(bodies.iter().all(|body| body["allow_spill"] == true));
+    assert!(bodies[0].get("wait_s").is_none());
+    let mut followup = bodies[0].clone();
+    followup["wait_s"] = 80.into();
     for body in &bodies[1..5] {
-        assert_eq!(body, &bodies[0]);
+        assert_eq!(body, &followup);
     }
     let bookings: std::collections::BTreeSet<_> = bodies
         .iter()

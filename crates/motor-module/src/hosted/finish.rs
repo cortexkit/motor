@@ -213,7 +213,7 @@ impl Client {
             ));
         })?;
         let reply = self
-            .post_with_refresh(&format!("/v1/leases/{id}/finish"), body, bearer)
+            .post_with_refresh(&format!("/v1/leases/{id}/finish"), body, bearer, false)
             .await?;
         let status = reply.status().as_u16();
         tracing::info!(job_id = %id, outcome = %body.outcome, run_ms = body.run_ms,

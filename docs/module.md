@@ -198,6 +198,14 @@ has no record of answers `motor_job_not_found`, which is final: a record outlive
 its job. Detaching a stream still leaves the job
 running.
 
+When a lease request is waiting on the connection, cancellation sends a release
+immediately and listens for the reply for up to ten seconds. A release can
+arrive first, so a late grant, provisioning reply or missing reply needs a
+second release or a finish report. Tests:
+`cancel_releases_a_held_request_before_the_broker_replies`,
+`cancel_releases_again_after_a_late_grant_or_provisioning`,
+`cancel_releases_again_if_the_held_reply_never_arrives`.
+
 For a hosted upload blocked before VM boot, cancellation closes the upload before its sole owner reconnects, and the host returns `cancelled` with `ran: none` only while its interrupted-upload result remains unobserved and unreported (tests: `queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_start`, `interrupted_upload_cancel_preserves_already_delivered_terminal`, and `interrupted_upload_cancel_preserves_usage_already_reported`).
 
 If the host instead reports `transfer_interrupted` with `ran: none` after a
@@ -1078,10 +1086,20 @@ checkout. When all four are busy, `ck motor run` says
 and `ck motor attach --status` shows the same wait in `waiting_on`. A Windows
 or macOS runner serializes jobs using the same checkout.
 
+The first booking request asks for an immediate reply. After a `503 no_capacity`
+without a `reason`, an unpinned job with at least 90 seconds of queue time left
+can ask the broker to keep the next request open for up to 80 seconds. The
+broker can reply sooner. The client follows `Retry-After` either way. After a
+lost reply it asks again without the wait, using the same booking. If an older
+broker rejects the wait field, subsequent requests omit it. Tests:
+`only_plain_capacity_followups_can_wait_and_never_beyond_the_budget`,
+`lost_held_reply_retries_the_same_booking_with_a_short_request`,
+`a_broker_that_does_not_know_wait_gets_short_requests_for_the_rest_of_the_run`.
+
 A waiting job isn't tied to one copy. After each `no_capacity` it checks whether
 fewer jobs hold another copy than its own, and if so asks for that one. That
 request is a new booking under the same `queue_key`, so the job keeps its place
-in the line and every booking keeps one body. If the broker calls the copy busy
+in the line. The wait field does not change the booking. If the broker calls the copy busy
 three times in a row, the job counts it as held even when no local record shows
 who holds it. A restart chooses the copy again too. Tests:
 `a_fifth_build_takes_the_copy_that_becomes_free_first`,

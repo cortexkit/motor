@@ -32,6 +32,8 @@ pub(crate) struct QueueBudget {
     /// The wall clock at the last save. A computer that wakes is seen by it at
     /// once.
     saved_at_ms: u64,
+    /// Keep a broker's refusal of long polls across rebookings of this run.
+    pub(super) short_polls_only: bool,
 }
 
 impl QueueBudget {
@@ -42,6 +44,7 @@ impl QueueBudget {
             spent_ms,
             running_since: None,
             saved_at_ms: 0,
+            short_polls_only: false,
         }
     }
 

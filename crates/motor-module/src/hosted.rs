@@ -6,6 +6,7 @@ mod client_info;
 pub(crate) mod fence_probe;
 mod finish;
 pub(crate) mod first;
+mod lease_wait;
 pub(crate) mod outage;
 pub(crate) mod placement;
 pub(crate) mod proxy;
@@ -289,6 +290,7 @@ fn store_lease_request<S: serde::Serializer>(
     if let Some(body) = &mut stored {
         body.placement = None;
         body.queue_key = None;
+        body.wait_s = None;
     }
     stored.serialize(serializer)
 }
@@ -1928,33 +1930,36 @@ impl Client {
         path: &str,
         body: &T,
         bearer: &str,
+        held: bool,
     ) -> Result<reqwest::Response, Error> {
         *self.broker_failure.lock().unwrap() = Some("broker HTTP request pending".into());
         *self.broker_status.lock().unwrap() = None;
         let url = format!("{}{path}", self.route.broker_url.trim_end_matches('/'));
         *self.proxy_fault.lock().unwrap() = None;
         let (http, proxy) = self.http().await;
-        let reply = http
-            .post(&url)
-            .bearer_auth(bearer)
-            .json(body)
-            .send()
-            .await
-            .map_err(|error| {
-                *self.broker_failure.lock().unwrap() = Some(format!("transport: {error}"));
-                *self.proxy_fault.lock().unwrap() =
-                    proxy::request_fault(proxy.as_ref(), &url, &error);
-                tracing::info!(
-                    path,
-                    connect = error.is_connect(),
-                    timeout = error.is_timeout(),
-                    "hosted broker request failed"
-                );
-                broker_reply_error(error)
-            })?;
+        let mut request = http.post(&url).bearer_auth(bearer).json(body);
+        if held {
+            if self.cancel_pending() {
+                return Err(Error::Cancelled);
+            }
+            request = request.timeout(lease_wait::REQUEST_LIMIT);
+        }
+        let reply = request.send().await.map_err(|error| {
+            *self.broker_failure.lock().unwrap() = Some(format!("transport: {error}"));
+            *self.proxy_fault.lock().unwrap() = proxy::request_fault(proxy.as_ref(), &url, &error);
+            tracing::info!(
+                path,
+                connect = error.is_connect(),
+                timeout = error.is_timeout(),
+                "hosted broker request failed"
+            );
+            broker_reply_error(error)
+        })?;
         tracing::info!(
             path,
             http_status = reply.status().as_u16(),
+            wait_s = held.then_some(lease_wait::SECONDS),
+            job_id = self.job_id().map(tracing::field::display),
             "hosted broker replied"
         );
         self.observe_probe_reply(path, reply.status().as_u16());
@@ -1965,8 +1970,9 @@ impl Client {
         path: &str,
         body: &T,
         mut bearer: String,
+        held: bool,
     ) -> Result<reqwest::Response, Error> {
-        let mut reply = self.post_once(path, body, &bearer).await?;
+        let mut reply = self.post_once(path, body, &bearer, held).await?;
         if self.route.token_source == BrokerTokenSource::CkAccount
             && reply.status() == reqwest::StatusCode::UNAUTHORIZED
         {
@@ -1974,7 +1980,7 @@ impl Client {
             tokens.invalidate(&bearer).await;
             self.discard_probe_reply(path, reply).await;
             bearer = tokens.bearer().await?;
-            reply = self.post_once(path, body, &bearer).await?;
+            reply = self.post_once(path, body, &bearer, held).await?;
             if reply.status() == reqwest::StatusCode::UNAUTHORIZED {
                 self.discard_probe_reply(path, reply).await;
                 tokens.invalidate(&bearer).await;
@@ -1992,7 +1998,18 @@ impl Client {
         body: &T,
         bearer: String,
     ) -> Result<R, Error> {
-        let reply = self.post_with_refresh(path, body, bearer).await?;
+        self.post_attempt(path, body, bearer, false, &mut false)
+            .await
+    }
+    async fn post_attempt<T: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &T,
+        bearer: String,
+        held: bool,
+        plain_capacity: &mut bool,
+    ) -> Result<R, Error> {
+        let reply = self.post_with_refresh(path, body, bearer, held).await?;
         if reply.status().as_u16() == 202 && path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
             self.report_project_order(ProjectOrder::default());
@@ -2057,6 +2074,7 @@ impl Client {
                 status == 503 && path == "/v1/leases" && broker_code == Some("no_capacity")
             });
             if let Some(reply) = no_capacity {
+                *plain_capacity = reply.get("reason").is_none();
                 self.report_overflow_limits(OverflowLimits::from_refusal(reply));
             }
             self.report_account_limit(no_capacity.and_then(AccountLimit::from_refusal));
@@ -2405,6 +2423,7 @@ impl Client {
         let stored_request = job.hosted.and_then(|state| {
             state.lease_request.map(|mut body| {
                 body.queue_key = state.lease_queue_key;
+                body.wait_s = None;
                 body
             })
         });
@@ -3227,7 +3246,7 @@ impl Client {
     /// server errors retry the same body. For the first request of a new job that
     /// takes at most one minute. A job in line goes on until its queue wait ends,
     /// and its clock runs meanwhile.
-    async fn post_ready_authorized<T: Serialize, R: serde::de::DeserializeOwned>(
+    async fn post_ready_authorized<T: lease_wait::Body, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: &T,
@@ -3243,6 +3262,7 @@ impl Client {
         let mut busy_answers = 0;
         let recovery_probe = matches!(limit, LeaseDeadline::RecoveryProbe);
         let mut boat_deadline = None;
+        let mut plain_capacity = false;
         loop {
             if self.cancel_pending() {
                 return Err(Error::Cancelled);
@@ -3259,18 +3279,54 @@ impl Client {
                 self.lease_requests
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let request = self.post_authorized(path, body, bearer);
-            tokio::pin!(request);
-            // Disconnect is not rollback: the broker commits a reservation before
-            // replying (runners-contract.md, lease transaction and Boat booking).
-            // On cancel, await this reply and let the submission record and settle
-            // any grant before returning; never discard it to stop placement.
-            let reply = tokio::select! {
-                biased;
-                reply = &mut request => Some(reply),
-                _ = self.cancelled() => Some(request.await),
-                _ = tokio::time::sleep_until(request_deadline) => None,
+            let waiting = if plain_capacity && limit.can_hold(request_started) {
+                body.waiting()
+            } else {
+                None
             };
+            plain_capacity = false;
+            let reply = {
+                let attempt = self.post_attempt(
+                    path,
+                    waiting.as_ref().unwrap_or(body),
+                    bearer,
+                    waiting.is_some(),
+                    &mut plain_capacity,
+                );
+                let request = async {
+                    if waiting.is_some() {
+                        // Include proxy discovery and any account refresh in the
+                        // same limit, even if a 401 leads to a second HTTP call.
+                        tokio::time::timeout_at(
+                            request_started + lease_wait::REQUEST_LIMIT,
+                            attempt,
+                        )
+                        .await
+                        .unwrap_or(Err(Error::BrokerTransport))
+                    } else {
+                        attempt.await
+                    }
+                };
+                tokio::pin!(request);
+                tokio::select! {
+                    biased;
+                    reply = &mut request => Some(reply),
+                    _ = self.cancelled() => {
+                        if waiting.is_some() {
+                            Some(Box::pin(self.cancel_held(&limit, request)).await)
+                        } else {
+                            // A short request may already have booked a machine. Record
+                            // the grant before letting cancellation settle it.
+                            Some(request.await)
+                        }
+                    },
+                    _ = tokio::time::sleep_until(request_deadline) => None,
+                }
+            };
+            if waiting.is_some() && !self.cancel_pending() && limit.disable_if_unsupported(&reply) {
+                bearer = Box::pin(self.bearer_in_line(&mut limit, pending)).await?;
+                continue;
+            }
             let reply = match reply {
                 Some(Err(Error::HostFull | Error::Capacity)) if cut_off == Error::BoatHostFull => {
                     Some(Err(Error::NoCapacity(HOST_FULL_RETRY_MS)))

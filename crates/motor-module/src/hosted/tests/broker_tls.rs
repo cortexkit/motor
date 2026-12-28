@@ -216,6 +216,20 @@ async fn computer_list_fallback_for_broker_https_and_pinned_host_rules() {
     let right_pin = motor_lease::base64url(&Sha256::digest(company_leaf.key.public_key_der()));
     let server1 = serve(&company_leaf).await;
 
+    let direct = client_for(server1.addr, "company-server.test")
+        .get(format!(
+            "https://company-server.test:{}/v1/tenant",
+            server1.addr.port()
+        ))
+        .send()
+        .await
+        .expect("the broker trusts the computer's root without a proxy");
+    assert_eq!(direct.status(), reqwest::StatusCode::OK);
+    assert_eq!(direct.version(), reqwest::Version::HTTP_11);
+    assert_eq!(direct.text().await.unwrap(), "ok");
+    assert!(cortexkit_tls::used_computer_list());
+    assert_eq!(server1.requests.load(Ordering::SeqCst), 1);
+
     let proxy = connect::Proxy::new("company-server.test", server1.addr).await;
     let reply = proxy
         .client()
@@ -228,7 +242,7 @@ async fn computer_list_fallback_for_broker_https_and_pinned_host_rules() {
     assert_eq!(reply.text().await.unwrap(), "ok");
     proxy.assert_one_tunnel();
     assert!(cortexkit_tls::used_computer_list());
-    assert_eq!(server1.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(server1.requests.load(Ordering::SeqCst), 2);
 
     // Same trusted issuer, wrong server name: refused before any HTTP request.
     let wrong_name_err = client_for(server1.addr, "other-name.test")
@@ -250,7 +264,7 @@ async fn computer_list_fallback_for_broker_https_and_pinned_host_rules() {
         ),
         "{wrong_name_err:?}"
     );
-    assert_eq!(server1.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(server1.requests.load(Ordering::SeqCst), 2);
 
     // Expired certificate from the computer's root: still refused.
     let expired_leaf = leaf(&company, "expired.test", |params| {

@@ -181,6 +181,7 @@ mod tests {
                     "/v1/leases",
                     &serde_json::json!({}),
                     &format!("job-{number}"),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -275,7 +276,7 @@ mod tests {
             ..Config::default()
         };
         let error = Client::new(HostedJobState::new(&config))
-            .post_once("/v1/leases", &serde_json::json!({}), "token")
+            .post_once("/v1/leases", &serde_json::json!({}), "token", false)
             .await
             .unwrap_err();
         assert_eq!(error, Error::BrokerTransport);

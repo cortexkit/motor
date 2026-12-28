@@ -779,6 +779,15 @@ returns 409 `job_finished`; an admitted job returns 409 `job_admitted`, in that 
 Repeating the release changes nothing. A lease request with the same `job_id` that comes after the release
 starts over, as after an expired record, so a client that cancels a job must stop asking for it.
 
+**Cancelling while a lease request is open.** The release can overtake a lease request that is still on its
+way. The release then answers 404, and the request that arrives after it can still book. The request's own
+answer settles it, so a client that cancels keeps the request open:
+
+1. Send the release. If the broker holds the request already, that ends it with its last refusal.
+2. Wait for the request's answer, at most 10 seconds. After 503 `no_capacity` nothing is booked. After 201,
+   release the booking. After 202 `provisioning`, release again.
+3. Without an answer after 10 seconds, release once more, then close the request.
+
 For a booked job success is **202** with exactly `{job_id, release_at_ms}`. The first release records
 `release_at_ms = latest_run_token_expires_at_ms + 60000`. Repeated releases before settlement
 return the same time and change no totals. Release is delayed cancellation, not immediate

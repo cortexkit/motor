@@ -31,7 +31,7 @@ impl Client {
     pub(crate) async fn put_first(&self, queue_key: &str) -> Result<u64, FirstError> {
         let bearer = self.bearer().await.map_err(FirstError::SignIn)?;
         let reply = self
-            .post_with_refresh(PATH, &json!({"job_id": queue_key}), bearer)
+            .post_with_refresh(PATH, &json!({"job_id": queue_key}), bearer, false)
             .await
             .map_err(|error| match error {
                 Error::Broker | Error::BrokerTransport => FirstError::Unreachable,

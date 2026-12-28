@@ -75,6 +75,150 @@ fn busy_reply() -> (u16, serde_json::Value, &'static str) {
     )
 }
 
+fn no_capacity() -> (u16, serde_json::Value, &'static str) {
+    (503, serde_json::json!({"error":"no_capacity"}), "1")
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_plain_capacity_followups_can_wait_and_never_beyond_the_budget() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies.lock().unwrap().extend([
+        no_capacity(),
+        (
+            503,
+            serde_json::json!({"error":"no_capacity","reason":"budget_reserved"}),
+            "1",
+        ),
+        (
+            503,
+            serde_json::json!({"error":"no_capacity","reason":"account_limit"}),
+            "1",
+        ),
+        busy_reply(),
+        (
+            202,
+            serde_json::json!({"status":"provisioning","retry_after_ms":1000}),
+            "",
+        ),
+        no_capacity(),
+        no_capacity(),
+    ]);
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        config(&h),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut run = request(&repo);
+    // The ten seconds behind the busy checkout do not count against this limit.
+    run.queue_wait_limit_s = Some(95);
+    let job = tokio::spawn(records(motor.run(run).unwrap()));
+    for (i, seconds) in [1, 1, 1, 10, 1, 1, 1].into_iter().enumerate() {
+        until_retry_wait(&waits, i + 1).await;
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+    }
+    assert_eq!(
+        terminal_without_more_time(job).await.outcome,
+        Outcome::Exit { code: 23 }
+    );
+    let mut bodies = lease_bodies(&h);
+    assert_eq!(bodies.len(), 8);
+    for (i, body) in bodies.iter_mut().enumerate() {
+        let held = body.as_object_mut().unwrap().remove("wait_s");
+        assert_eq!(held, matches!(i, 1 | 6).then_some(80.into()), "request {i}");
+    }
+    assert!(bodies.iter().all(|body| body == &bodies[0]));
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_that_does_not_know_wait_gets_short_requests_for_the_rest_of_the_run() {
+    let _clock = HeldClock::new();
+    for field in ["body", "wait_s"] {
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.lease_replies.lock().unwrap().extend([
+            no_capacity(),
+            (
+                400,
+                serde_json::json!({"error":"bad_request", "field":field}),
+                "",
+            ),
+            no_capacity(),
+        ]);
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            config(&h),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let mut run = request(&repo);
+        run.queue_wait_limit_s = Some(600);
+        let job = tokio::spawn(records(motor.run(run).unwrap()));
+        for i in 1..=2 {
+            until_retry_wait(&waits, i).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            terminal_without_more_time(job).await.outcome,
+            Outcome::Exit { code: 23 }
+        );
+        let mut bodies = lease_bodies(&h);
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(
+            bodies[1].as_object_mut().unwrap().remove("wait_s"),
+            Some(80.into())
+        );
+        assert!(bodies.iter().all(|body| body == &bodies[0]));
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_held_reply_retries_the_same_booking_with_a_short_request() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies.lock().unwrap().push_back(no_capacity());
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        config(&h),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut run = request(&repo);
+    run.queue_wait_limit_s = Some(300);
+    let job = tokio::spawn(records(motor.run(run).unwrap()));
+    until_retry_wait(&waits, 1).await;
+    h.drop_lease.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    until("outage after a lost grant", || {
+        waits.text().contains("hosted broker outage wait")
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        terminal_without_more_time(job).await.outcome,
+        Outcome::Exit { code: 23 }
+    );
+    let mut bodies = lease_bodies(&h);
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(
+        bodies[1].as_object_mut().unwrap().remove("wait_s"),
+        Some(80.into())
+    );
+    assert_eq!(bodies, vec![bodies[0].clone(); 3]);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn fleet_overflow_limits_reach_status_progress_and_queue_expiry() {
     let _clock = HeldClock::new();
@@ -702,9 +846,13 @@ async fn fleet_capacity_wait_takes_host_full_and_no_capacity_in_either_order() {
         let bodies = lease_bodies(&h);
         assert_eq!(bodies.len(), 4);
         assert_eq!(bodies[0]["queue_key"], id.to_string());
-        let mut shape = bodies[0].clone();
-        for body in &bodies[1..] {
+        assert!(bodies[0].get("wait_s").is_none());
+        for (body, (_, previous_status, _)) in bodies[1..].iter().zip(&answers) {
+            let mut shape = bodies[0].clone();
             shape["job_id"] = body["job_id"].clone();
+            if *previous_status == 503 {
+                shape["wait_s"] = 80.into();
+            }
             assert_eq!(&shape, body);
         }
         let state = motor.hosted_state(id).unwrap();
