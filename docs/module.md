@@ -1228,13 +1228,21 @@ Tests: `command_line_one_word_is_verbatim`,
 | 202 | The runner stopped the command at its timeout. |
 | 203 | The job was cancelled. |
 | 204 | The request could not be built locally, because of bad arguments or a local problem such as the checkout or git; nothing was submitted. Retrying without a change will not help. |
-| 205 | The command exited with 0 but the runner reports missing output. The command ran. |
+| 205 | The command exited with 0 but a requested file did not reach its intended path or the Linux runner confirmed missing output. |
 
 `run` and `attach` warn on stderr when the runner reports a full disk or missing
-output. Only confirmed missing output changes a successful exit to 205. A
+output. A disk warning alone does not change the exit status. A
 nonzero exit, signal, cancellation or timeout keeps its usual status. The
 terminal record, `--record-file` and `attach --status` keep the command's
 actual outcome. Reattaching cannot recover output the runner never saved.
+
+A file saved beside a local edit counts as incomplete delivery. The message
+names the copy. If the destination folder was moved, put it back and use
+`ck motor attach` while the server still has the files. A successful delivery
+on that attempt returns the command's original exit code. Tests:
+`cli_return_on_attach_replaces_no_file_that_was_edited`,
+`successful_command_with_one_missing_file_reports_incomplete_delivery`,
+`incomplete_file_delivery_leaves_the_recorded_command_result_unchanged`.
 
 If the status is 0 but the terminal record's `pipestatus` holds another code,
 `run` and `attach` end with `a part of the last pipe failed: 1, 0` on stderr. The

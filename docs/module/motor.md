@@ -54,7 +54,7 @@ Then run a command from inside a Git checkout. Everything after `--` is the comm
 ck motor run -- 'cargo test 2>&1 | tail -n 20'
 ```
 
-The command runs against a snapshot of the checkout that contains the current folder (or `--cwd`). Its output appears in your terminal as it is produced, and `ck motor run` exits with the command's exit status.
+The command runs against a snapshot of the checkout that contains the current folder (or `--cwd`). Its output appears in your terminal as it is produced. If the command succeeds but delivery is incomplete, `ck motor run` returns 205 instead of 0.
 
 A single word after `--` is run as a bash command line, so pipes and redirects work inside it. Two or more words are treated as separate arguments and quoted so each one arrives unchanged:
 

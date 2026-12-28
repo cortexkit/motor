@@ -315,7 +315,8 @@ async fn cli_return_v1_and_v2_write_files_and_reattach() {
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(
                 err.matches(&format!(
-                    "ck motor run: returned {} ({} bytes)",
+                    "ck motor {}: returned {} ({} bytes)",
+                    if attach { "attach" } else { "run" },
                     path.display(),
                     bytes.len()
                 ))
@@ -454,7 +455,8 @@ async fn cli_return_each_failure_cause_is_reported_without_changing_exit() {
                 assert!(
                     err.lines().any(|line| line
                         == format!(
-                            "ck motor run: not returned {}: {cause} ({explanation})",
+                            "ck motor {}: not returned {}: {cause} ({explanation})",
+                            if attach { "attach" } else { "run" },
                             paths[0]
                         )),
                     "{err}"

@@ -311,7 +311,7 @@ impl Returns {
         match tokio::task::spawn_blocking(move || delivery.install()).await {
             Ok(report) => {
                 for line in report.lines {
-                    let _ = writeln!(err, "{line}");
+                    let _ = writeln!(err, "ck motor {name}: {line}");
                 }
                 report.incomplete
             }
@@ -393,11 +393,11 @@ impl Delivery {
                     Ok((staged.size, beside))
                 });
                 match result {
-                    Ok((size, None)) => format!("ck motor run: returned {path} ({size} bytes)"),
+                    Ok((size, None)) => format!("returned {path} ({size} bytes)"),
                     Ok((size, Some(beside))) => {
                         incomplete = true;
                         format!(
-                            "ck motor run: kept your changed {path}; the returned file is beside it as {} ({size} bytes)",
+                            "kept your changed {path}; the returned file is beside it as {} ({size} bytes)",
                             beside.display()
                         )
                     }
@@ -419,7 +419,7 @@ impl Delivery {
                             "expired" => " (the runner no longer has the returned file)",
                             _ => "",
                         };
-                        format!("ck motor run: not returned {path}: {cause}{hint}")
+                        format!("not returned {path}: {cause}{hint}")
                     }
                 }
             })
@@ -446,10 +446,10 @@ fn folder_gone(
     };
     let mut lines: Vec<_> = files
         .iter()
-        .map(|(path, ..)| format!("ck motor run: not returned {path}"))
+        .map(|(path, ..)| format!("not returned {path}"))
         .collect();
     lines.push(format!(
-        "ck motor run: {advice}; the server keeps the files for an hour after the job's end"
+        "{advice}; the server keeps the files for an hour after the job's end"
     ));
     lines
 }
@@ -672,7 +672,10 @@ mod tests {
         assert_eq!(READS.get(), 1);
         assert!(!report.incomplete);
         assert_eq!(report.lines.len(), 3);
-        assert!(report.lines.iter().all(|line| line.contains(": returned ")));
+        assert!(report
+            .lines
+            .iter()
+            .all(|line| line.starts_with("returned ")));
         assert_eq!(std::fs::read(destination).unwrap(), b"new");
     }
 
