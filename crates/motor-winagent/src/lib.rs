@@ -1156,9 +1156,9 @@ pub fn command_with_git_cache(
             .ok_or_else(|| invalid("manifest path is not UTF-8"))?
             .replace('\\', "/")
             .replace('\'', "'\\''");
-        // Nested manifests are best-effort.
-        // The caller's offline command still fails if a needed source is absent.
-        script.push_str(&format!("CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path '{path}' || printf '%s\\n' 'warning: Git cache preparation failed' >&2;\n"));
+        // Preparation shares stderr with the caller. Keep errors but suppress
+        // Cargo's package progress, even when the caller never invokes Cargo.
+        script.push_str(&format!("CARGO_NET_OFFLINE=false cargo fetch --quiet --locked --manifest-path '{path}' || printf '%s\\n' 'warning: Git cache preparation failed' >&2;\n"));
     }
     script.push_str(command);
     Ok(script)
@@ -2729,6 +2729,35 @@ mod tests {
             assert!(f.fetches(""));
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn failed_fetch_keeps_the_error_warning_and_caller_output() {
+            let f = Fixture::new();
+            f.manifest("", "[invalid", true);
+            let script = command_with_git_cache(
+                "echo caller; echo diagnostic >&2; exit 23",
+                &f.cargo_home,
+                &f.source,
+                &inventory(&f.source).unwrap(),
+            )
+            .unwrap();
+            let output = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .current_dir(&f.source)
+                .env("CARGO_HOME", &f.cargo_home)
+                .env("CARGO_TERM_COLOR", "never")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(23));
+            assert_eq!(output.stdout, b"caller\n");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("Cargo.toml"), "{stderr}");
+            assert!(
+                stderr.ends_with("warning: Git cache preparation failed\ndiagnostic\n"),
+                "{stderr}"
+            );
+        }
+
         #[test]
         fn keeps_best_effort_fetch_when_manifest_is_not_utf8() {
             let f = Fixture::new();
@@ -2846,7 +2875,7 @@ mod tests {
         fs::write(workspace.join("Cargo.lock"), &lock).unwrap();
         assert!(!cargo_home.join("git/db").exists());
         let script = command_with_git_cache(
-            "test \"$CARGO_NET_OFFLINE\" = true && cargo build --offline --locked",
+            "echo 'caller starts' >&2; test \"$CARGO_NET_OFFLINE\" = true && cargo build --offline --locked",
             &cargo_home,
             &sources,
             &inventory(&sources).unwrap(),
@@ -2859,6 +2888,7 @@ mod tests {
             .envs(git_rewrite_environment(&cargo_home).unwrap())
             .env("CARGO_HOME", &cargo_home)
             .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_TARGET_DIR", scratch.0.join("target"))
             .output()
             .unwrap();
@@ -2873,6 +2903,9 @@ mod tests {
         );
         assert!(cargo_home.join("git/db").is_dir());
         assert!(cargo_home.join("git/checkouts").is_dir());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("caller starts\n"), "{stderr}");
+        assert!(stderr.contains("Compiling offline-root"), "{stderr}");
     }
 
     #[test]

@@ -388,7 +388,11 @@ file-only Git rewrites and the staged registry, temporarily disabling Cargo's
 offline switch so it can fill `git/db` from the local mirrors. The VM still has
 no network adapter. The caller command retains `CARGO_NET_OFFLINE=true`; Cargo
 fails there if it needs a dependency that was not prepared. `--locked` keeps
-`Cargo.lock` unchanged and verifies package checksums.
+`Cargo.lock` unchanged and verifies package checksums. Only the preparation
+fetches use `--quiet`. A failed fetch still reports the error and a warning,
+then the caller's command runs with its own output settings. Tests:
+`tagged_git_mirror_reaches_cargo_build_offline_locked` and
+`failed_fetch_keeps_the_error_warning_and_caller_output`.
 
 5.3. Only the snapshot (`m/`) and selected Cargo-home members (`config.toml`,
 `local-registry/`, bundled `git-mirrors/` and its rewrite manifest, and the
