@@ -4139,6 +4139,9 @@ mod hosted_cli_tests {
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     }
 
+    // The refusal names the checkout, which on macOS can start with /private/var.
+    const CANCEL_SECRET: &str = "fixture-cancel-secret-7d48";
+
     struct CheckoutCancelClient {
         workspace: Option<PathBuf>,
         checkout: Option<PathBuf>,
@@ -4158,7 +4161,7 @@ mod hosted_cli_tests {
             unreachable!()
         }
         async fn status(&self, job_id: Uuid, secret: &str) -> Result<JobStatusReply, SubmitError> {
-            assert_eq!(secret, "private");
+            assert_eq!(secret, CANCEL_SECRET);
             Ok(JobStatusReply {
                 job_id,
                 state: "running".into(),
@@ -4189,7 +4192,7 @@ mod hosted_cli_tests {
             Ok(value)
         }
         async fn cancel(&self, _: Uuid, secret: Option<&str>) -> Result<(), String> {
-            assert_eq!(secret, Some("private"));
+            assert_eq!(secret, Some(CANCEL_SECRET));
             self.cancels.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -4238,14 +4241,14 @@ mod hosted_cli_tests {
             .unwrap()
             .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = drive_cancel(&client, &args, "private", None, &mut out, &mut err).await;
+        let code = drive_cancel(&client, &args, CANCEL_SECRET, None, &mut out, &mut err).await;
         assert_eq!(code, EXIT_USAGE, "different checkout must be refused");
         assert_eq!(client.cancels.load(Ordering::SeqCst), 0);
         assert!(out.is_empty());
         let err = String::from_utf8(err).unwrap();
         assert!(err.contains(main.to_str().unwrap()), "{err}");
         assert!(err.contains("--force"), "{err}");
-        assert!(!err.contains("private"), "{err}");
+        assert!(!err.contains(CANCEL_SECRET), "{err}");
     }
 
     #[tokio::test]
@@ -4269,7 +4272,7 @@ mod hosted_cli_tests {
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
             assert_eq!(
-                drive_cancel(&client, &args, "private", None, &mut out, &mut err).await,
+                drive_cancel(&client, &args, CANCEL_SECRET, None, &mut out, &mut err).await,
                 expected,
                 "status field {:?}",
                 client.force_setting,
@@ -4302,7 +4305,7 @@ mod hosted_cli_tests {
             .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            drive_cancel(&client, &args, "private", None, &mut out, &mut err).await,
+            drive_cancel(&client, &args, CANCEL_SECRET, None, &mut out, &mut err).await,
             0
         );
         assert_eq!(client.cancels.load(Ordering::SeqCst), 1);
@@ -4325,7 +4328,7 @@ mod hosted_cli_tests {
                 .unwrap();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             assert_eq!(
-                drive_cancel(&client, &args, "private", None, &mut out, &mut err).await,
+                drive_cancel(&client, &args, CANCEL_SECRET, None, &mut out, &mut err).await,
                 0
             );
             assert_eq!(client.cancels.load(Ordering::SeqCst), 1);
@@ -4353,7 +4356,7 @@ mod hosted_cli_tests {
                 .unwrap();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             assert_eq!(
-                drive_cancel(&client, &args, "private", None, &mut out, &mut err).await,
+                drive_cancel(&client, &args, CANCEL_SECRET, None, &mut out, &mut err).await,
                 EXIT_USAGE
             );
             assert_eq!(client.cancels.load(Ordering::SeqCst), 0);
@@ -4389,7 +4392,7 @@ mod hosted_cli_tests {
                 drive_attach(
                     &client,
                     &args,
-                    "private",
+                    CANCEL_SECRET,
                     &mut out,
                     &mut err,
                     &mut interrupts
