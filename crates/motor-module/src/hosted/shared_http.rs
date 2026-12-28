@@ -21,7 +21,7 @@ pub(super) async fn client(broker_url: &str) -> (reqwest::Client, Option<Proxy>)
     (client, proxy)
 }
 
-fn client_via(broker_url: &str, proxy: Option<String>) -> reqwest::Client {
+pub(super) fn client_via(broker_url: &str, proxy: Option<String>) -> reqwest::Client {
     /// The proxy and the client of each broker.
     static CLIENTS: Mutex<BTreeMap<String, (Option<String>, reqwest::Client)>> =
         Mutex::new(BTreeMap::new());

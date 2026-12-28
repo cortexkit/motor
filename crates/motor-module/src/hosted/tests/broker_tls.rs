@@ -21,13 +21,18 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod connect;
+
 #[test]
 fn broker_tls_config_is_shared_and_keeps_provider_order_and_alpn() {
     // Both handles point at one shared config built once per process.
     let first = broker_tls_config();
     let second = broker_tls_config();
     assert!(std::ptr::eq(first, second));
-    assert_eq!(first.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    assert_eq!(
+        first.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
 
     let groups: Vec<_> = first
         .crypto_provider()
@@ -93,14 +98,18 @@ impl Drop for HttpsServer {
     }
 }
 
-async fn serve(leaf: &Leaf) -> HttpsServer {
+fn acceptor(leaf: &Leaf, alpn: &[&[u8]]) -> tokio_rustls::TlsAcceptor {
     let mut config = motor_host::tls::server_config(
         vec![leaf.cert.der().clone()],
         PrivatePkcs8KeyDer::from(leaf.key.serialize_der()).into(),
     )
     .unwrap();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+async fn serve(leaf: &Leaf) -> HttpsServer {
+    let acceptor = acceptor(leaf, &[b"http/1.1"]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
@@ -207,16 +216,17 @@ async fn computer_list_fallback_for_broker_https_and_pinned_host_rules() {
     let right_pin = motor_lease::base64url(&Sha256::digest(company_leaf.key.public_key_der()));
     let server1 = serve(&company_leaf).await;
 
-    let reply = client_for(server1.addr, "company-server.test")
-        .get(format!(
-            "https://company-server.test:{}/v1/tenant",
-            server1.addr.port()
-        ))
+    let proxy = connect::Proxy::new("company-server.test", server1.addr).await;
+    let reply = proxy
+        .client()
+        .get(format!("{}/v1/tenant", proxy.broker_url))
         .send()
         .await
         .expect("broker client trusts a server signed by the computer's root");
     assert_eq!(reply.status(), reqwest::StatusCode::OK);
+    assert_eq!(reply.version(), reqwest::Version::HTTP_11);
     assert_eq!(reply.text().await.unwrap(), "ok");
+    proxy.assert_one_tunnel();
     assert!(cortexkit_tls::used_computer_list());
     assert_eq!(server1.requests.load(Ordering::SeqCst), 1);
 
@@ -325,4 +335,12 @@ async fn computer_list_fallback_for_broker_https_and_pinned_host_rules() {
             .map(|group| group.name()),
         Some(NamedGroup::X25519MLKEM768)
     );
+
+    // The test CA must also verify when HTTP/2 is negotiated inside a CONNECT tunnel.
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        connect::ten_held_posts_share_one_warmed_tunnel(&company_leaf),
+    )
+    .await
+    .expect("ten held HTTP/2 requests did not complete");
 }

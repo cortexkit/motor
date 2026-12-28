@@ -49,12 +49,18 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
 }
 
 fn http_client_builder_via(proxy: reqwest::Proxy) -> reqwest::ClientBuilder {
+    const KEEPALIVE: Duration = Duration::from_secs(25);
     // Reqwest has no built-in TLS provider with these Cargo features and
     // panics without a process default. Library callers and tests can build
     // clients without running main.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     reqwest::Client::builder()
         .use_preconfigured_tls(broker_tls_config().clone())
+        .http2_keep_alive_interval(KEEPALIVE)
+        .http2_keep_alive_while_idle(false)
+        // HTTP/1.1 has no protocol-level ping, so probe the underlying socket.
+        .tcp_keepalive(KEEPALIVE)
+        .tcp_keepalive_interval(KEEPALIVE)
         .proxy(proxy)
 }
 
@@ -69,9 +75,9 @@ fn broker_tls_config() -> &'static rustls::ClientConfig {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = cortexkit_tls::client_config(provider)
             .expect("aws-lc-rs default provider supports default TLS versions");
-        // Reqwest has no http2 feature here and offers only http/1.1 for protocol
-        // negotiation (ALPN); cortexkit-tls's client_config offers none.
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // Set TLS protocol negotiation (ALPN) explicitly because reqwest keeps
+        // the supplied config unchanged.
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         config
     })
 }
