@@ -3,15 +3,15 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-    "revision": "ded9421a5af003b1a4932d2158a3678fb3332b42",
+    "revision": "b6f56b2272f7e417510a07a04801450de566a545",
     "kind": "canonical"
   },
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "1e86148e09831e68a5931f5c020d1a65a43a44447cf436be9acd846e6f3716a9",
+      "sha256": "6d9370728471e75bdbf8237da4b0b4d9fc6ef2b32724a97336604eaa892e3567",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "ded9421a5af003b1a4932d2158a3678fb3332b42",
+      "source_commit": "b6f56b2272f7e417510a07a04801450de566a545",
       "source_path": "docs/runners-contract.md",
       "canonical": true
     },

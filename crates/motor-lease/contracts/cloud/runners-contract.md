@@ -311,7 +311,9 @@ The checkout can become free at any moment, so a longer Boat wait must not delay
 
 Clients treat `usage_conflict`, `job_settled` and `job_unknown` as final for that report, not
 retryable transport failures; so are a usage report's `job_conflict` (the job was replaced away
-from that host) and a replace's 409 refusals. `sandbox_lost` is final for that job: its Boat sandbox stopped or
+from that host) and a replace's 409 refusals. `job_released` is final for that `job_id`: the client released the job,
+or [no host listed it](#unused-place) within ten minutes, and then the client books anew with a new `job_id` and
+the same `queue_key`. `sandbox_lost` is final for that job: its Boat sandbox stopped or
 failed under the lease, and ck-motor must start a new `job_id`. `no_host_fits` is final for that
 lease body: retrying it never succeeds while the registry is unchanged, so the client routes the
 job elsewhere or reduces its vCPUs or memory using the reported ceilings. With `reason: "account_limit"`
@@ -512,7 +514,8 @@ After authentication and schema validation, checks proceed in this order:
 2. Check for an existing job of the account, also one that ended long ago. A release marker takes precedence and gives 409
    `job_released`, even after settlement. Otherwise a settled job is 409 `job_finished`; a reserved
    job ever reported `admitted` or `started` is 409 `job_admitted`. Otherwise an identical lease hash
-   returns 201 on the same reservation, with a fresh `run` token for this requester's key. A
+   returns 201 on the same reservation, with a fresh `run` token for this requester's key, until ten
+   minutes after the booking (see [A place that nobody uses](#unused-place)). A
    different hash is 409 `job_conflict`. For an account that is [paid from credit](#paid-from-credit), each
    such 201 needs credit. These replies do not reserve again. With no row and no
    Boat provisioning record for the job, a closed account's lease is refused 403
@@ -680,12 +683,30 @@ The broker remembers the requester key of the job's latest run token; a
 connecting, re-request before admission or use reattach; never
 connect with a token whose `token_expires_at_ms` is not after the client's current time. A run-token
 re-request or replace extends the host-lost deadline to cover the new admission window, full run
-limit and reporting grace; reattach does not. None of these operations starts another execution.
+limit and reporting grace; reattach does not. Once a host has taken the job, its
+[heartbeats](#placement-deadlines-and-metering) extend it. None of these operations starts another execution.
 
 Placement is not a capacity lock. On a full host, retrying the same lease keeps the same
 placement; a job no host has admitted yet can be moved to another registered host with
-[replace](#post-v1leasesjob_idreplace). The host releases the unused first reservation with a
-zero-duration usage report, or it remains until the host-lost alarm settles proved elapsed time.
+[replace](#post-v1leasesjob_idreplace). The host can release an unused reservation with a
+zero-duration usage report. Otherwise the broker releases it, as follows.
+
+<a id="unused-place"></a>**A place that nobody uses.** A job that its host has never listed 600000 ms after its booking is
+released by the broker, exactly as if its client had [released](#post-v1leasesjob_idrelease) it at that moment.
+Without this limit an account could renew its tokens for ever and hold places on the hosts for free.
+
+- Any accepted heartbeat of the job's current host that lists the job says that a client has connected there with a
+  valid token, whatever the state in it. Hosts list a job as `reserved` for as long as it waits for its checkout or a
+  machine, and that can take longer than ten minutes. Such a job is never released in this way, also when the host no
+  longer lists it: it may have started and ended between two heartbeats. A move to another host asks that host anew.
+- A Boat job is admitted when it is booked, so it is never released in this way either.
+- The ten minutes count from the booking, which is also when the first run token was issued. Neither a repeated
+  lease nor a [replace](#post-v1leasesjob_idreplace) starts them anew. The last token issued before stays valid
+  for its five minutes, and a host that admits the job with it cancels the release.
+- While the broker itself is out of reach, and for 60 seconds after it is heard again, no job is released in
+  this way, because its host may have listed it and had no chance to say so. The job stays booked until then.
+- So a client can get 409 `job_released` for a lease, a replace or a reattach of a booking that nobody released.
+  It books anew then, with a new `job_id` and the same `queue_key`. The old `job_id` never comes back.
 
 Gate priority is not a lease member: it travels only in the Run frame between ck-motor and the
 tenant's runner, so the broker never sees it and placement ignores it.
@@ -764,6 +785,9 @@ The body is exactly `{}` with JSON Content-Type. Authentication still precedes p
 validation. Unknown, claim-only or another tenant's jobs return 404 `job_unknown`; a settled job
 returns 409 `job_finished`; an admitted job returns 409 `job_admitted`, in that order.
 
+The broker itself releases a job that its host has never listed [ten minutes after its booking](#unused-place). All that
+follows for a booked job holds for that release too.
+
 **Before the booking.** A job of the account that isn't booked yet is claim-only, so its release answers 404
 `job_unknown` too. That means "nothing is booked", and the broker makes it stay true:
 
@@ -835,7 +859,8 @@ exactly `{}`, or `{client}` with the optional [`client`](#what-may-change-for-in
 Content-Type. Unknown, claim-only or another tenant's jobs return 404
 `job_unknown`. For a known job, in this order:
 
-1. A release marker: 409 `job_released`.
+1. A release marker: 409 `job_released`. The broker sets it itself [ten minutes after the booking](#unused-place),
+   however often the job was moved.
 2. A settled job: 409 `job_finished`.
 3. A job any heartbeat from its current host has reported `admitted` or `started`: 409
    `job_admitted`. A Boat job is admitted at booking, so it is never replaced.
@@ -1433,7 +1458,8 @@ The existing rule then applies: the host stops it and never admits it. This is a
 host's own usage report is not listed and has no effect. For a reserved job on this host the broker
 keeps `last_elapsed_ms = max(last_elapsed_ms, min(elapsed_ms, max_s × 1000))` until settlement, even
 if the build disappears from the running list. States `admitted` and
-`started` permanently mark it admitted; later `reserved` does not clear that flag. This prevents
+`started` permanently mark it admitted; later `reserved` does not clear that flag. Both can move the job's
+[deadline](#placement-deadlines-and-metering). Send a job as `admitted` with `elapsed_ms` 0 until its command starts. Admission prevents
 lease re-request and replace, but not reattach.
 
 Success is **200**. With `HOST_REVOKE_FENCE` off, when the host's stored latest snapshot after this heartbeat is draining, the
@@ -1659,7 +1685,7 @@ these effective figures. An entry is removed on any of these events (the 1024-en
   for another host still suppresses refresh as before.
 
 Absence release does not revoke a run token: the tenant object can still issue tokens for the stored
-placement. If extending a hold fails, a lease re-request instead gets retryable `no_capacity`; the
+placement, until the job is released. If extending a hold fails, a lease re-request instead gets retryable `no_capacity`; the
 client retries with the same `job_id`. The host's own admission checks are the safety boundary.
 A token without a ledger hold may incur a host-side refusal, but cannot bypass host admission.
 
@@ -1838,9 +1864,24 @@ admission nor any wire shape.
 Every issued registered-host run token, including a lease re-request or replacement, keeps the
 host-lost deadline at least `token_expires_at_ms + max_s × 1000 + 600000`. The deadline is stored
 with the token's expiry before the reply is returned, and the alarm is re-armed: a host can admit
-until token expiry, run for the full limit, then report within the ten-minute grace. The deadline
-never moves backward. Reattach issues only an attach token and does not move it. Neither the run
-limit nor the reservation increases. When due, the alarm settles
+until token expiry, run for the full limit, then report within the ten-minute grace.
+
+A host can take a job long before its command starts, because the upload, a wait for its checkout or for a
+machine come in between. So while the job's host lists it in its heartbeats, the deadline is kept at least at:
+
+- `started`: `start + max_s × 1000 + 600000`, where `start` is the broker's receive time of the first heartbeat
+  that says `started`, less its `elapsed_ms`. That heartbeat fixes the deadline. No later one moves it, however long
+  the host goes on listing the job: `elapsed_ms` stops at the job's limit, so a start computed anew would
+  move along with the clock.
+- `admitted`, before any `started`: `received + max_s × 1000 + 600000`, with the receive time of the latest
+  heartbeat. The broker moves the deadline in steps of at least 300000 ms, so it can be up to that much earlier.
+
+Neither moves it past `token_expires_at_ms + max_s × 1000 + 7200000`, with the job's last run token: an
+upload can take about two hours before it costs the build a part of its time. `elapsed_ms` counts as at most
+`max_s × 1000` here. `reserved` moves nothing. A job that its host no longer lists keeps the deadline it has.
+
+The deadline never moves backward, and the alarm follows it. Reattach issues only an attach token and does not move it. Neither the run
+limit nor the reservation increases, and both stay reserved until the job is settled. When due, the alarm settles
 `min(vcpus × last_elapsed_ms, reserved_vcpu_ms)`, zero without
 proved elapsed time, and releases the rest. Usage and alarm settlement serialize; the first
 transition wins. Usage after host-lost settlement is 409 `job_settled` and changes no totals.
@@ -1881,7 +1922,8 @@ section applies.
 
 Two kinds of reserved jobs don't count, because they can no longer start: a job
 [released](#post-v1leasesjob_idrelease) before a host admitted it, and a job no host has admitted
-60 seconds after its newest run token expired. If a host reports such a job as admitted after all, it
+60 seconds after its newest run token expired. Ten minutes after its booking a job of the second kind that its host has never listed is
+[released as well](#unused-place). If a host reports such a job as admitted after all, it
 counts again.
 
 A job that already has its reservation or its Boat provisioning record is not checked again when its
@@ -1986,9 +2028,9 @@ build whose Boat sandbox failed to start is a new build and is checked like one.
 
 A build that is reserved on a host can still start with the run token it has. But until a host has admitted
 it, every new run token needs credit, even while the last token is still valid. Otherwise an account could
-reserve many builds while it has credit, keep renewing them, and run them long after. Without credit,
+reserve many builds while it has credit, keep renewing them, and run them after it has ended. Without credit,
 repeating the lease is refused like a new build. The reservation stays as it was, and repeating the lease
-works once there is credit again. [Moving](#post-v1leasesjob_idreplace) such a build needs credit too, and
+works once there is credit again, unless the build has been [released](#unused-place) by then. [Moving](#post-v1leasesjob_idreplace) such a build needs credit too, and
 answers 503 `no_capacity` without it. [Reattach](#post-v1leasesjob_idreattach) needs none, because its token
 can't start a build.
 

@@ -124,7 +124,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "1e86148e09831e68a5931f5c020d1a65a43a44447cf436be9acd846e6f3716a9",
+            "6d9370728471e75bdbf8237da4b0b4d9fc6ef2b32724a97336604eaa892e3567",
         ),
         (
             "wait-s-lease.json",
