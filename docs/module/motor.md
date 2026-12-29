@@ -192,9 +192,11 @@ You can go on working meanwhile. If you change or create that file while the job
 
 AFT also keeps a file you edited while the build ran. For a stopped command, it leaves an existing local file alone without writing a second copy.
 
-**If the server reports a full disk, check returned files before using them.** A partial file can replace an unchanged local file. The transfer checks that the bytes match the file on the server, not that the build finished writing it.
+**If the server reports a full disk, check returned files before using them.** A transfer can match the file on the server even if the build stopped writing it halfway through.
 
-If the command exited with 0 but a requested file did not reach its intended path, `ck motor run` and streaming `ck motor attach` exit with 205 and say what went wrong. If a copy was saved beside a local edit, the message names it.
+After this warning, `ck motor run` and `ck motor attach` keep an existing local file even if you did not edit it. If the returned file differs, they save it beside yours, for example as `Cargo.lock.returned-1a2b3c4d`. They never overwrite an earlier copy at that name. If the local file already matches the returned file, they leave it alone. If there is no local file, they use the requested name.
+
+If the command exited with 0 but a requested file did not reach its intended path, `ck motor run` and streaming `ck motor attach` exit with 205 and say what went wrong. If a copy was saved beside a local file, the message names it.
 
 Agents name files to return with `return_paths`, relative to the command's working folder.
 

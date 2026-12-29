@@ -1245,7 +1245,13 @@ nonzero exit, signal, cancellation or timeout keeps its usual status. The
 terminal record, `--record-file` and `attach --status` keep the command's
 actual outcome. Reattaching cannot recover output the runner never saved.
 
-A file saved beside a local edit counts as incomplete delivery. The message
+When the server reports `rule=disk_full;`, the client does not replace an
+existing file. If the contents and executable mode already match, delivery is
+complete. Otherwise the client tries to save the returned file beside the
+original, using the same name as for a local edit. A missing destination can
+still receive the file. Neither write may replace a file created concurrently.
+
+A file saved beside a local file counts as incomplete delivery. The message
 names the copy. If the destination folder was moved, put it back and use
 `ck motor attach` while the server still has the files. A successful delivery
 on that attempt returns the command's original exit code. Tests:
