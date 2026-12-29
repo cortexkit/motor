@@ -42,6 +42,7 @@ pub(super) struct Request {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Advisory {
     LocalUnavailable,
+    PrivateProject,
     RejectedName,
     MissingOrConflictingSum,
     UnsupportedGraph,
@@ -64,12 +65,12 @@ enum Reach {
 
 impl Reach {
     fn children(self, go: Option<GoVersion>) -> Option<Self> {
-        if self == Self::Full || !go.is_some_and(GoVersion::supports_pruning) {
-            Some(Self::Full)
-        } else if self == Self::Root {
-            Some(Self::Leaf)
-        } else {
+        if self == Self::Leaf {
             None
+        } else if self == Self::Full || !go.is_some_and(GoVersion::supports_pruning) {
+            Some(Self::Full)
+        } else {
+            Some(Self::Leaf)
         }
     }
 }
@@ -82,6 +83,7 @@ enum Metadata {
 }
 
 struct Node {
+    aliases: BTreeSet<String>,
     reach: Reach,
     metadata: Metadata,
     verification_only: bool,
@@ -112,6 +114,7 @@ pub(super) struct Planner<'a> {
     reader: Reader<'a>,
     mode: Mode,
     policy: Policy,
+    roots: BTreeMap<String, String>,
     sums: Sums,
     locals: BTreeMap<PathBuf, Reach>,
     nodes: BTreeMap<ModuleVersion, Node>,
@@ -136,6 +139,7 @@ impl<'a> Planner<'a> {
             reader,
             mode: Mode::Explicit,
             policy: Policy::default(),
+            roots: BTreeMap::new(),
             sums: Sums::default(),
             locals: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -163,12 +167,28 @@ impl<'a> Planner<'a> {
             if selected.unavailable_local {
                 planner.advisories.insert(Advisory::LocalUnavailable);
             }
-            let reach = if planner.mode == Mode::Unpruned {
-                Reach::Full
-            } else {
-                Reach::Root
-            };
+            // Index roots before following any replacements. A later member
+            // can make a dependency of an earlier one a root of the workspace.
+            for module in &selected.modules {
+                for pin in &module.manifest.requires {
+                    control.check()?;
+                    if !planner.policy.excludes.contains(pin) {
+                        let high = planner
+                            .roots
+                            .entry(pin.path.clone())
+                            .or_insert_with(|| pin.version.clone());
+                        if name::compare_versions(&pin.version, high).is_gt() {
+                            high.clone_from(&pin.version);
+                        }
+                    }
+                }
+            }
             for module in selected.modules {
+                let reach = if module.manifest.go.is_some_and(GoVersion::supports_pruning) {
+                    Reach::Root
+                } else {
+                    Reach::Full
+                };
                 planner.follow(&module.manifest.requires, reach)?;
             }
         }
@@ -192,7 +212,7 @@ impl<'a> Planner<'a> {
     /// planning is finished. ZIPs wait until all metadata completions settle.
     pub(super) fn next_request(&mut self) -> Result<Option<Request>, InputError> {
         self.control.check()?;
-        if self.capped || self.flight.len() == COMPLETION_WINDOW {
+        if (self.capped && self.graph_mode()) || self.flight.len() == COMPLETION_WINDOW {
             return Ok(None);
         }
         if self.pending.is_empty() && self.flight.is_empty() && !self.zips_queued {
@@ -278,6 +298,15 @@ impl<'a> Planner<'a> {
 
         match manifest::parse(bytes, Kind::RequirementsOnly, self.control) {
             Ok(manifest) => {
+                // A fork can retain the original module declaration or use
+                // its replacement path, but cannot introduce a third identity.
+                if !manifest.module.as_ref().is_some_and(|path| {
+                    path == &work.pin.path || self.nodes[&work.pin].aliases.contains(path)
+                }) {
+                    self.nodes.get_mut(&work.pin).unwrap().metadata = Metadata::Failed;
+                    self.advisories.insert(Advisory::UnsupportedGraph);
+                    return Ok(());
+                }
                 // A modern standalone module lists everything needed to build.
                 // `go mod verify` also reads the unpruned graph below legacy
                 // dependencies. Follow those edges for metadata, never ZIPs.
@@ -328,7 +357,17 @@ impl<'a> Planner<'a> {
                 Err(InputError::Limit) if !self.initial => {
                     self.advisories.insert(Advisory::PlanningLimit);
                     self.capped = true;
-                    self.pending.clear();
+                    // A standalone build already knows its archive set. Only
+                    // optional verification history was truncated. A workspace
+                    // still choosing versions cannot safely make that assumption.
+                    if self.graph_mode() {
+                        self.pending.clear();
+                    } else {
+                        self.pending.retain(|work| {
+                            !self.nodes[&work.pin].verification_only
+                                && work.kind == RequestKind::Mod
+                        });
+                    }
                 }
                 Err(InputError::Syntax | InputError::Snapshot) if !self.initial => {
                     self.advisories.insert(Advisory::UnsupportedGraph);
@@ -345,13 +384,33 @@ impl<'a> Planner<'a> {
         reach: Reach,
         locals: &mut VecDeque<(Arc<LocatedManifest>, Reach)>,
     ) -> Result<(), InputError> {
-        if self.skip(logical) || self.policy.excludes.contains(logical) {
+        if self.policy.excludes.contains(logical) {
+            return Ok(());
+        }
+        if self.skip(logical) {
+            if reach == Reach::Full && !self.initial && self.policy.members.contains(&logical.path)
+            {
+                self.advisories.insert(Advisory::PrivateProject);
+            }
             return Ok(());
         }
         if !name::module_path(&logical.path) {
             self.advisories.insert(Advisory::RejectedName);
             return Ok(());
         }
+        let root_order = self
+            .roots
+            .get(&logical.path)
+            .map(|version| name::compare_versions(&logical.version, version));
+        let lower = root_order.is_some_and(|order| order.is_lt());
+        if lower && self.mode == Mode::Explicit && reach != Reach::Full {
+            return Ok(());
+        }
+        let reach = if reach == Reach::Leaf && root_order.is_some_and(|order| order.is_gt()) {
+            Reach::Root
+        } else {
+            reach
+        };
         let effective = match self.policy.replace(logical).cloned() {
             Some(Destination::Local(local)) => {
                 self.choose(logical, None);
@@ -365,17 +424,28 @@ impl<'a> Planner<'a> {
             Some(Destination::Remote(remote)) => remote,
             None => logical.clone(),
         };
+        let verification_only = self.mode == Mode::Explicit
+            && (!self.initial
+                || lower
+                || (reach == Reach::Full
+                    && !self
+                        .sums
+                        .get(&effective)
+                        .is_some_and(|pair| pair.zip.usable())));
         let usable = if self.skip(&effective) {
+            if self.policy.members.contains(&effective.path) {
+                self.advisories.insert(Advisory::PrivateProject);
+            }
             false
         } else if !name::public_path(&effective.path) {
             self.advisories.insert(Advisory::RejectedName);
             false
         } else {
-            self.authorized(&effective)
+            self.authorized(&effective, reach, verification_only)
         };
         self.choose(logical, usable.then(|| effective.clone()));
         if usable {
-            self.admit(effective, reach)?;
+            self.admit(effective, reach, logical, verification_only)?;
         }
         Ok(())
     }
@@ -399,7 +469,7 @@ impl<'a> Planner<'a> {
             return;
         }
         let children = if self.initial && reach == Reach::Root {
-            if self.graph_mode() && !module.manifest.go.is_some_and(GoVersion::supports_pruning) {
+            if !module.manifest.go.is_some_and(GoVersion::supports_pruning) {
                 Some(Reach::Full)
             } else {
                 Some(Reach::Root)
@@ -419,12 +489,17 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn authorized(&mut self, effective: &ModuleVersion) -> bool {
+    fn authorized(
+        &mut self,
+        effective: &ModuleVersion,
+        reach: Reach,
+        verification_only: bool,
+    ) -> bool {
         let pair = self.sums.get(effective);
         let metadata = pair.is_some_and(|pair| pair.metadata.usable());
         let zip = pair.is_some_and(|pair| pair.zip.usable());
-        let needs_zip = self.initial && !self.graph_mode();
-        if !metadata || needs_zip && !zip {
+        let needs_zip = !verification_only && !self.graph_mode();
+        if !metadata && (reach != Reach::Leaf || pair.is_some()) || needs_zip && !zip {
             self.advisories.insert(Advisory::MissingOrConflictingSum);
         }
         metadata && (!needs_zip || zip)
@@ -455,12 +530,21 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn admit(&mut self, pin: ModuleVersion, reach: Reach) -> Result<(), InputError> {
+    fn admit(
+        &mut self,
+        pin: ModuleVersion,
+        reach: Reach,
+        logical: &ModuleVersion,
+        verification_only: bool,
+    ) -> Result<(), InputError> {
         if let Some(node) = self.nodes.get_mut(&pin) {
+            if logical.path != pin.path {
+                node.aliases.insert(logical.path.clone());
+            }
+            node.verification_only &= verification_only;
             if reach > node.reach {
                 node.reach = reach;
                 if matches!(node.metadata, Metadata::Ready(old) if reach > old) {
-                    debug_assert!(reach == Reach::Full);
                     node.metadata = Metadata::Pending;
                     self.pending.push_back(Work {
                         kind: RequestKind::ReplayMod,
@@ -475,9 +559,13 @@ impl<'a> Planner<'a> {
             self.nodes.insert(
                 pin.clone(),
                 Node {
+                    aliases: (logical.path != pin.path)
+                        .then(|| logical.path.clone())
+                        .into_iter()
+                        .collect(),
                     reach,
                     metadata: Metadata::Pending,
-                    verification_only: !self.initial && !self.graph_mode(),
+                    verification_only,
                 },
             );
             self.pending.push_back(Work {
@@ -502,7 +590,15 @@ impl<'a> Planner<'a> {
         };
         for pin in candidates {
             self.control.check()?;
-            if !self.sums.get(pin).is_some_and(|pair| pair.zip.usable()) {
+            let Some(pair) = self.sums.get(pin) else {
+                continue;
+            };
+            if matches!(pair.zip, sums::Sum::Missing) {
+                // A tidy graph can pin only the manifest of a module that
+                // supplies no imported packages.
+                continue;
+            }
+            if !pair.zip.usable() {
                 self.advisories.insert(Advisory::MissingOrConflictingSum);
             } else if matches!(self.nodes[pin].metadata, Metadata::Ready(_)) {
                 self.pending.push_back(Work {

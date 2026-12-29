@@ -368,6 +368,9 @@ fn input_warning(control: &Control<'_>, error: InputError) -> io::Result<&'stati
 fn advisory_label(advisory: Advisory) -> &'static str {
     match advisory {
         Advisory::LocalUnavailable => "unavailable local module",
+        Advisory::PrivateProject => {
+            "not requesting an older version of this project from the public proxy"
+        }
         Advisory::RejectedName => "rejected module name",
         Advisory::MissingOrConflictingSum => "missing or conflicting checksum",
         Advisory::UnsupportedGraph => "unsupported remote manifest",
