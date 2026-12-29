@@ -200,7 +200,7 @@ fn staged_go_download_checks_the_shared_cancellation() {
         .state
         .join("jobs")
         .join(request.job_id.to_string())
-        .join("cargo-home/go-proxy")
+        .join("cargo-home")
         .exists());
 }
 
@@ -225,7 +225,7 @@ fn cancellation_after_go_preparation_discards_the_unshared_proxy() {
         .state
         .join("jobs")
         .join(request.job_id.to_string())
-        .join("cargo-home/go-proxy")
+        .join("cargo-home")
         .exists());
 }
 
@@ -249,6 +249,13 @@ fn unsafe_go_proxy_destination_fails_platform_preparation() {
         .unwrap()
         .to_string()
         .contains("unsafe Go proxy staging"));
+    assert!(!f
+        .staging
+        .state
+        .join("jobs")
+        .join(request.job_id.to_string())
+        .join("cargo-home")
+        .exists());
     assert!(!f.staging.state.join("prep.lock").exists());
     assert_eq!(
         host::read_to_string(target.join("marker")).unwrap(),

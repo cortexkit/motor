@@ -20,6 +20,7 @@ const ALLOWLIST: &[&str] = &[
     "macos/source_seal.rs",
     "macos/source_seal_tests.rs",
     "macos/tests.rs",
+    "macos/tests/go_proxy.rs",
     "tenant_agent.rs",
 ];
 

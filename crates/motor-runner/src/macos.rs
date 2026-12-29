@@ -302,14 +302,15 @@ pub struct Prepared {
     pub source_files: Vec<PathBuf>,
 }
 
-/// A verified proxy becomes shareable only if the rest of staging succeeds.
-struct UnsharedGoProxy(Option<Dir>);
+/// Go needs the job's Cargo home before the other installers have been checked.
+/// If staging fails, discard that entire home, even if Go wrote nothing.
+struct UnsharedCargoHome(Option<Dir>);
 
-impl Drop for UnsharedGoProxy {
+impl Drop for UnsharedCargoHome {
     fn drop(&mut self) {
         if let Some(parent) = &self.0 {
-            if let Err(error) = parent.remove("go-proxy".as_ref()) {
-                tracing::warn!(kind = ?error.kind(), "could not discard the staged Go proxy");
+            if let Err(error) = parent.remove("cargo-home".as_ref()) {
+                tracing::warn!(kind = ?error.kind(), "could not discard the staged Cargo home");
             }
         }
     }
@@ -485,9 +486,10 @@ impl Staging {
         steps.done("preflight");
 
         let job_cargo = job.join("cargo-home");
-        let job_cargo_dir = Dir::open(&job_cargo, true)?;
+        let job_dir = Dir::open(&job, false)?;
+        let job_cargo_dir = job_dir.child("cargo-home".as_ref(), true)?;
+        let mut unshared = UnsharedCargoHome(Some(job_dir));
         let mut warnings = String::new();
-        let mut go_proxy = UnsharedGoProxy(None);
         if request.network.is_none() {
             // The workspace prefix was validated case-insensitively. Keep the
             // suffix's spelling for lookups in the case-sensitive Git tree.
@@ -509,7 +511,8 @@ impl Staging {
                 )
             })?;
             if outcome.populated {
-                go_proxy.0 = Some(job_cargo_dir);
+                // Confirm the proxy is under the directory we will share with the guest.
+                job_cargo_dir.child("go-proxy".as_ref(), false)?;
             }
             if let Some(advisory) = outcome.advisory {
                 writeln!(warnings, "warning: {advisory}").unwrap();
@@ -805,7 +808,7 @@ impl Staging {
             source_files,
             tree: job,
         };
-        go_proxy.0 = None;
+        unshared.0 = None;
         Ok(prepared)
     }
 
