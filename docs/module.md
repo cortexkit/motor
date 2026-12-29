@@ -1250,6 +1250,9 @@ existing file. If the contents and executable mode already match, delivery is
 complete. Otherwise the client tries to save the returned file beside the
 original, using the same name as for a local edit. A missing destination can
 still receive the file. Neither write may replace a file created concurrently.
+Tests: `disk_full_keeps_existing_files_and_delivers_to_missing_paths`,
+`disk_full_replay_reuses_identical_files_without_replacing_them`,
+`create_only_install_keeps_a_file_created_during_the_staging_copy`.
 
 A file saved beside a local file counts as incomplete delivery. The message
 names the copy. If the destination folder was moved, put it back and use
