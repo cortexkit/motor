@@ -592,57 +592,95 @@ pub(crate) fn check_untracked_content<'a>(
     paths: impl Iterator<Item = &'a Path>,
     spool: &Path,
 ) -> Result<(), Failure> {
-    let inventory = (|| -> io::Result<_> {
-        let mut untracked = Untracked::default();
-        for (i, path) in paths.enumerate() {
-            let index = Index(spool.join(format!("untracked-index-{i}")));
-            let head = git(path, &["rev-parse", "HEAD"])?;
-            output(
-                command(path)
-                    .env("GIT_INDEX_FILE", &index.0)
-                    .args(["read-tree", &head]),
-            )?;
-            // Match the snapshot's HEAD-based index, not the caller's staged index.
-            // Inspect logical sizes without reading contents or following symlinks.
-            let listed = command(path)
+    let mut untracked = Untracked::default();
+    for (i, path) in paths.enumerate() {
+        let index = Index(spool.join(format!("untracked-index-{i}")));
+        let head = git(path, &["rev-parse", "HEAD"])
+            .map_err(|error| untracked_head_failure(i, path, error))?;
+        let initialized = output(
+            command(path)
                 .env("GIT_INDEX_FILE", &index.0)
-                .args(["ls-files", "--others", "--exclude-standard", "-z"])
-                .output()?;
-            if !listed.status.success() {
-                return Err(io::Error::other(
-                    "cannot enumerate untracked snapshot files",
-                ));
+                .args(["read-tree", &head]),
+        );
+        if let Err(error) = initialized {
+            // Without a revision, rev-parse can echo a worktree file named HEAD.
+            return Err(if head == "HEAD" {
+                untracked_head_failure(i, path, error)
+            } else {
+                untracked_inspection_failure(error)
+            });
+        }
+        // Match the snapshot's HEAD-based index, not the caller's staged index.
+        // Inspect logical sizes without reading contents or following symlinks.
+        let listed = command(path)
+            .env("GIT_INDEX_FILE", &index.0)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .output()
+            .map_err(untracked_inspection_failure)?;
+        if !listed.status.success() {
+            return Err(untracked_inspection_failure(
+                "cannot enumerate untracked snapshot files",
+            ));
+        }
+        for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            if runner_owned(name) {
+                continue;
             }
-            for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-                if runner_owned(name) {
-                    continue;
+            let relative = from_git(name);
+            let metadata = fs::symlink_metadata(path.join(&relative)).map_err(|error| {
+                let shown = shown_name(&relative.to_string_lossy());
+                // Git listed the file a moment ago, so a missing one was
+                // removed or renamed while the snapshot was being taken.
+                if error.kind() == io::ErrorKind::NotFound {
+                    untracked_inspection_failure(format!(
+                        "untracked {shown} disappeared while the snapshot was taken; \
+                         resubmit once nothing is changing the checkout"
+                    ))
+                } else {
+                    untracked_inspection_failure(format!("untracked {shown}: {error}"))
                 }
-                let relative = from_git(name);
-                let metadata = fs::symlink_metadata(path.join(&relative)).map_err(|error| {
-                    let shown = shown_name(&relative.to_string_lossy());
-                    // Git listed the file a moment ago, so a missing one was
-                    // removed or renamed while the snapshot was being taken.
-                    if error.kind() == io::ErrorKind::NotFound {
-                        io::Error::other(format!(
-                            "untracked {shown} disappeared while the snapshot was taken; \
-                             resubmit once nothing is changing the checkout"
-                        ))
-                    } else {
-                        io::Error::other(format!("untracked {shown}: {error}"))
-                    }
-                })?;
-                if metadata.is_file() || metadata.is_symlink() {
-                    untracked.add(metadata.len(), path, i > 0, &relative);
-                }
+            })?;
+            if metadata.is_file() || metadata.is_symlink() {
+                untracked.add(metadata.len(), path, i > 0, &relative);
             }
         }
-        Ok(untracked)
-    })()
-    .map_err(|error| Failure {
+    }
+    untracked.check(None)
+}
+
+fn untracked_inspection_failure(error: impl std::fmt::Display) -> Failure {
+    Failure {
         tree_hash: None,
         check: format!("cannot inspect untracked snapshot files: {error}"),
-    })?;
-    inventory.check(None)
+    }
+}
+
+fn untracked_head_failure(index: usize, checkout: &Path, error: io::Error) -> Failure {
+    if !head_names_missing_branch(checkout) {
+        return untracked_inspection_failure(error);
+    }
+    let kind = checkout_kind(index);
+    let name = checkout_basename(checkout, 160);
+    Failure {
+        tree_hash: None,
+        check: format!(
+            "{kind} {name}: this branch has no commits. Make a first commit before starting a remote build."
+        ),
+    }
+}
+
+fn head_names_missing_branch(checkout: &Path) -> bool {
+    let Ok(branch) = output_bytes(command(checkout).args(["symbolic-ref", "--quiet", "HEAD"]))
+    else {
+        return false;
+    };
+    let branch = branch.trim_ascii_end();
+    branch.starts_with(b"refs/heads/")
+        && command(checkout)
+            .args(["show-ref", "--verify", "--quiet", "--"])
+            .arg(from_git(branch).as_os_str())
+            .output()
+            .is_ok_and(|result| result.status.code() == Some(1))
 }
 
 fn prune(path: &Path) -> io::Result<()> {
@@ -2036,22 +2074,10 @@ impl LocalGitSource {
         // Hosted terminals can prefix this detail with a placement label and a refusal code.
         const DETAIL_MAX: usize = REFUSAL_DETAIL_MAX_BYTES - 64;
 
-        let kind = if index == 0 {
-            "main checkout".into()
-        } else {
-            format!("sibling checkout #{index}")
-        };
+        let kind = checkout_kind(index);
         let label_max =
             (DETAIL_MAX - PREFIX.len() - ADVICE.len() - kind.len() - 1 - LOCKFILE.len()) / 4;
-        // The detail is also logged. Identify the checkout by its basename and
-        // position in the request, without including its absolute path.
-        let name = refusal_path(
-            checkout
-                .file_name()
-                .map(Path::new)
-                .unwrap_or(Path::new(".")),
-        );
-        let name = shorten_refusal_part(name, label_max, "…");
+        let name = checkout_basename(checkout, label_max);
         let package = shorten_refusal_part(self.package.escape_debug().collect(), label_max, "…");
         let detail = format!("{PREFIX}{package}{ADVICE}{kind} {name}{LOCKFILE}");
         let lockfile = shorten_refusal_part(
@@ -2061,6 +2087,23 @@ impl LocalGitSource {
         );
         detail + &lockfile
     }
+}
+
+fn checkout_kind(index: usize) -> String {
+    if index == 0 {
+        "main checkout".into()
+    } else {
+        format!("sibling checkout #{index}")
+    }
+}
+
+fn checkout_basename(checkout: &Path, max_bytes: usize) -> String {
+    // Refusal details are also logged, so do not include the absolute checkout path.
+    let basename = checkout
+        .file_name()
+        .map(Path::new)
+        .unwrap_or(Path::new("."));
+    shorten_refusal_part(refusal_path(basename), max_bytes, "…")
 }
 
 fn shorten_refusal_part(mut text: String, max_bytes: usize, suffix: &str) -> String {
@@ -2669,6 +2712,8 @@ impl Drop for Refs {
 
 #[cfg(test)]
 mod cargo_cache_tests;
+#[cfg(test)]
+mod preflight_tests;
 #[cfg(test)]
 mod validate_tests;
 
