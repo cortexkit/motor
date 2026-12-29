@@ -82,6 +82,19 @@ class ModulePageTests(unittest.TestCase):
         self.assertEqual(self.linux_list['rust_default'].split('-', 1)[0],
                          self.macos_list['rust_default'].split('-', 1)[0])
 
+    def test_go_version_matches_the_job_images(self):
+        version = self.linux_list['windows_tools']['go']['version']
+        self.assertEqual(self.linux_list['tools']['go']['version'],
+                         f'go version go{version} linux/amd64')
+        self.assertIn(version, self.lines['Go'])
+        self.assertIn(f'Go {version}', self.windows)
+        if 'go' in self.macos_list['tools']:
+            self.assertEqual(self.macos_list['tools']['go']['version'],
+                             f'go version go{version} darwin/arm64')
+            self.assertIn(f'Go {version}', self.macos)
+        else:
+            self.assertIn('does not include Go', self.macos)
+
     def test_tool_versions_are_the_installed_ones(self):
         tools = self.linux_list['tools']
         crates = {crate['crate']: crate['version'] for crate in self.linux_list['cargo_installs']
@@ -525,6 +538,36 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], ['true', '--version'])
         self.assertEqual(run.call_args.kwargs['executable'], '/usr/bin/gnutrue')
 
+    def test_go_inventory_version_never_uses_caller_directory_or_go_configuration(self):
+        version = 'go version go1.27.5 linux/amd64'
+        completed = subprocess.CompletedProcess([], 0, version, '')
+        with patch.object(parity.subprocess, 'run', return_value=completed) as run:
+            observed = parity.binary_version('/usr/local/bin/go', {'PATH': '/usr/local/bin',
+                                                                  'GOTOOLCHAIN': 'auto', 'GOFLAGS': '-x'})
+        self.assertEqual({'version': version, 'exit_code': 0}, observed)
+        self.assertEqual(['/usr/local/bin/go', 'version'], run.call_args.args[0])
+        self.assertEqual('/', run.call_args.kwargs['cwd'])
+        env = run.call_args.kwargs['env']
+        self.assertNotIn('GOFLAGS', env)
+        self.assertEqual(('local', 'off', 'off'), (env['GOTOOLCHAIN'], env['GOENV'], env['GOWORK']))
+
+    def test_capture_runs_the_go_fixture_in_real_job_mode(self):
+        manifest = json.loads(parity.MANIFEST.read_text())
+        job_paths = parity.role_manifest(manifest, 'boat', True)
+        report = {'passed': False, 'error': 'missing job cache'}
+        with patch.object(parity, 'output', return_value='stub'), \
+             patch.object(parity.Path, 'iterdir', return_value=iter(())), \
+             patch.object(parity.Path, 'glob', return_value=iter(())), \
+             patch.object(parity.shutil, 'which', return_value=None), \
+             patch.object(parity, 'runtime_capture', return_value={}), \
+             patch.object(parity.syscall_surface, 'capture', return_value={}), \
+             patch.object(parity.seed, 'capture', return_value={}), \
+             patch.object(parity.llvm_mingw, 'probe', return_value={}), \
+             patch.object(parity.go_toolchain, 'probe', return_value=report) as verify:
+            observed = parity.capture(job_paths, job=True, role='boat')
+            verify.assert_called_once_with(job_paths, job=True, role='boat')
+            self.assertEqual(report, observed['go_probe'])
+
     def test_capture_reads_live_installed_target_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -578,6 +621,36 @@ class ParityTests(unittest.TestCase):
     def setUp(self):
         self.manifest = json.loads(parity.MANIFEST.read_text())
 
+    def test_go_is_pinned_only_for_linux_job_images(self):
+        version = 'go version go1.27.5 linux/amd64'
+        url = 'https://go.dev/dl/go1.27.5.linux-amd64.tar.gz'
+        sha256 = '174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91'
+        self.assertNotIn('go', parity.role_manifest(self.manifest, 'build-server')['tools'])
+        self.assertNotIn('gofmt', parity.role_manifest(self.manifest, 'build-server')['tools'])
+        for role in ('boat', 'tenant'):
+            with self.subTest(role=role):
+                tools = parity.role_manifest(self.manifest, role, job=True)['tools']
+                self.assertIn('go', tools)
+                self.assertEqual(version, tools['go']['version'])
+                self.assertEqual(url, tools['go']['source']['url'])
+                self.assertEqual(sha256, tools['go']['source']['sha256'])
+                for name in ('go', 'gofmt'):
+                    self.assertEqual(f'/usr/local/bin/{name}', parity.tool_path(tools[name], role, job=True))
+                    self.assertEqual(f'/usr/local/go/bin/{name}', tools[name]['realpath'])
+
+    def test_go_job_parity_rejects_wrong_realpath_and_failed_build(self):
+        for role in ('boat', 'tenant'):
+            with self.subTest(role=role):
+                actual = self.observed(role, job=True)
+                actual['compile_wrapper'].update(resolved=None, sccache_path=None)
+                self.assertTrue(self.report(actual, role=role, job=True)['passed'])
+                actual['tools']['gofmt']['realpath'] = '/opt/rogue/usr/local/go/bin/gofmt'
+                actual['go_probe'] = {'passed': False, 'error': 'build failed'}
+                errors = self.report(actual, role=role, job=True)['errors']
+                self.assertEqual(2, len(errors), errors)
+                self.assertTrue(any(error.startswith('gofmt resolved executable path:') for error in errors))
+                self.assertTrue(any(error.startswith('Go format/build/test probe:') for error in errors))
+
     def registry(self):
         checksum = 'a' * 64
         path = 'registry/cache/index.crates.io-fixture/cortexkit-cow-0.1.0.crate'
@@ -597,8 +670,8 @@ class ParityTests(unittest.TestCase):
             if 'matches' in expected:
                 bins[name]['sha256'] = bins[expected['matches']]['sha256']
         tools = {name: {'path': parity.tool_path(spec, role, job),
-                        'realpath': spec['path'] + spec.get('realpath_suffix',
-                                                             spec.get('realpath_suffix_by_role', {}).get(role, '')),
+                        'realpath': spec.get('realpath', spec['path'] + spec.get(
+                            'realpath_suffix', spec.get('realpath_suffix_by_role', {}).get(role, ''))),
                         'version': spec.get('version', spec.get('observed_build_server_version')), 'exit_code': 0}
                  for name, spec in manifest['tools'].items()}
         if 'musl-gcc' in tools:
@@ -645,7 +718,8 @@ class ParityTests(unittest.TestCase):
                 'mountinfo': '1 0 0:0 / ' + manifest['rustup_home'] + ' ro - ext4 /dev/example rw',
                 'cargo_registry': self.registry(),
                 'llvm_mingw': {'passed': True} if 'llvm-mingw' in tools else None,
-                'android_sdk': {'passed': True} if 'android-sdk' in tools else None}
+                'android_sdk': {'passed': True} if 'android-sdk' in tools else None,
+                'go_probe': {'passed': True} if 'go' in tools else None}
 
     def observed_host(self, role):
         actual = self.observed(role)
@@ -1848,6 +1922,300 @@ class ParityTests(unittest.TestCase):
                 manifest['tools']['git'].update(change)
                 with self.assertRaisesRegex(ValueError, 'git'):
                     parity.validate(manifest)
+
+
+class GoToolchainTests(unittest.TestCase):
+    def setUp(self):
+        self.manifest = json.loads(parity.MANIFEST.read_text())
+        self.go = parity.go_toolchain
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / 'usr/local/bin').mkdir(parents=True)
+        self.local = self.root / 'usr/local'
+
+    @contextlib.contextmanager
+    def installer(self, downloaded=None, *, unowned=None):
+        archive = self.archive()
+        self.manifest['tools']['go']['source']['sha256'] = hashlib.sha256(archive).hexdigest()
+        lstat = Path.lstat
+
+        def image_metadata(path):
+            info = list(lstat(path))
+            info[4:6] = (123, 123) if path == unowned else (0, 0)
+            return os.stat_result(info)
+
+        with patch.object(self.go.os, 'geteuid', return_value=0), \
+             patch.object(Path, 'lstat', image_metadata), \
+             patch.object(self.go.urllib.request, 'urlopen',
+                          side_effect=lambda *a, **k: io.BytesIO(archive if downloaded is None else downloaded)) as download:
+            yield download
+
+    def archive(self):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w:gz') as bundle:
+            for name in ('go', 'go/bin'):
+                entry = tarfile.TarInfo(name)
+                entry.type, entry.mode, entry.uid, entry.gid = tarfile.DIRTYPE, 0o775, 123, 123
+                bundle.addfile(entry)
+            for name in ('go', 'gofmt'):
+                entry = tarfile.TarInfo('go/bin/' + name)
+                entry.mode, entry.uid, entry.gid, entry.size = 0o6755, 123, 123, len(name)
+                bundle.addfile(entry, io.BytesIO(name.encode()))
+            link = tarfile.TarInfo('go/compiler')
+            link.type, link.linkname = tarfile.SYMTYPE, 'bin/go'
+            bundle.addfile(link)
+        return stream.getvalue()
+
+    def test_bad_go_checksum_stops_before_opening_the_archive(self):
+        with self.installer(downloaded=b'tampered'), patch.object(self.go.tarfile, 'open') as extract:
+            with self.assertRaisesRegex(ValueError, 'Go archive SHA-256 mismatch'):
+                self.go.install(self.manifest, self.root)
+        extract.assert_not_called()
+        self.assertEqual(['bin'], sorted(path.name for path in (self.root / 'usr/local').iterdir()))
+
+    def test_verified_go_archive_installs_a_fresh_nonwritable_tree_and_exact_aliases(self):
+        with self.installer() as download:
+            self.go.install(self.manifest, self.root)
+            with self.assertRaisesRegex(FileExistsError, 'refusing to overlay'):
+                self.go.install(self.manifest, self.root)
+        download.assert_called_once_with('https://go.dev/dl/go1.27.5.linux-amd64.tar.gz', timeout=60)
+        for name in ('go', 'gofmt'):
+            self.assertEqual(f'/usr/local/go/bin/{name}', os.readlink(self.local / 'bin' / name))
+            path = self.local / 'go/bin' / name
+            self.assertEqual(name, path.read_text())
+            self.assertEqual(os.getuid(), path.stat().st_uid)
+            self.assertEqual(0o755, path.stat().st_mode & 0o7777)
+        self.assertEqual(0, (self.local / 'go').stat().st_mode & 0o022)
+
+    def test_boat_reuses_the_complete_verified_tree_without_replacing_it(self):
+        with self.installer() as download:
+            self.go.install(self.manifest, self.root, reuse_verified=True)
+            paths = [self.local / name for name in ('go', 'go/bin/go', 'go/compiler', 'bin/go', 'bin/gofmt')]
+            original = [path.lstat().st_ino for path in paths]
+            self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertEqual(original, [path.lstat().st_ino for path in paths])
+        self.assertEqual(2, download.call_count)
+        self.assertEqual(['bin', 'go'], sorted(path.name for path in self.local.iterdir()))
+
+    def test_boat_reuse_rejects_different_unsafe_or_partial_installations_without_repair(self):
+        tree, binary, link, alias = [self.local / name for name in ('go', 'go/bin/go', 'go/compiler', 'bin/go')]
+        with self.installer():
+            self.go.install(self.manifest, self.root)
+
+        with self.installer(downloaded=b'tampered'):
+            with self.assertRaisesRegex(ValueError, 'Go archive SHA-256 mismatch'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+        with self.installer(unowned=binary):
+            with self.assertRaisesRegex(ValueError, 'unsafe ownership or permissions'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+
+        with self.installer():
+            binary.chmod(0o775)
+            with self.assertRaisesRegex(ValueError, 'unsafe ownership or permissions'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertEqual(0o775, binary.stat().st_mode & 0o7777)
+            binary.chmod(0o700)
+            with self.assertRaisesRegex(ValueError, 'type or mode'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            binary.chmod(0o755)
+
+            binary.write_text('xx')
+            with self.assertRaisesRegex(ValueError, 'contents differ'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertEqual('xx', binary.read_text())
+            binary.write_text('go')
+
+            extra = tree / 'unexpected'
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, 'different entries'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertTrue(extra.exists())
+            extra.unlink()
+
+            link.unlink()
+            link.write_text('go')
+            with self.assertRaisesRegex(ValueError, 'type or mode'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            link.unlink()
+            link.symlink_to('bin/gofmt')
+            with self.assertRaisesRegex(ValueError, 'symlink target differs'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertEqual('bin/gofmt', os.readlink(link))
+            link.unlink()
+            link.symlink_to('bin/go')
+
+            alias.unlink()
+            with self.assertRaises(FileNotFoundError):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertFalse(os.path.lexists(alias))
+            alias.symlink_to('/usr/local/go/bin/gofmt')
+            with self.assertRaisesRegex(ValueError, 'alias differs'):
+                self.go.install(self.manifest, self.root, reuse_verified=True)
+            self.assertEqual('/usr/local/go/bin/gofmt', os.readlink(alias))
+        self.assertEqual(['bin', 'go'], sorted(path.name for path in self.local.iterdir()))
+
+    def test_probe_uses_offline_private_scratch_and_formats_builds_and_tests_as_job_user(self):
+        def resolve(path):
+            return Path('/usr/local/go/bin') / path.name
+
+        def run(args, cwd, env, **kwargs):
+            temporary = Path(env['TMPDIR'])
+            self.assertNotEqual(cwd, temporary, 'Go ignores go.mod at the system temp root')
+            self.assertEqual(temporary, cwd.parent)
+            self.assertEqual(self.root, temporary.parent)
+            self.assertEqual(temporary, Path(env['HOME']))
+            self.assertFalse((temporary / 'go.mod').exists())
+            for name in ('GOPATH', 'GOMODCACHE', 'GOCACHE'):
+                self.assertEqual(temporary, Path(env[name]).parent)
+                self.assertNotEqual(cwd, Path(env[name]))
+            self.assertNotIn('GOROOT', env)
+            self.assertEqual('local', env['GOTOOLCHAIN'])
+            self.assertEqual('off', env['GOPROXY'])
+            self.assertEqual('off', env['GOSUMDB'])
+            self.assertEqual('off', env['GOWORK'])
+            self.assertEqual('off', env['GOENV'])
+            self.assertEqual('3', env['GOMAXPROCS'])
+            if args == ('gofmt', '-w', 'main.go', 'main_test.go'):
+                self.assertTrue((cwd / 'main_test.go').is_file())
+                self.assertEqual('module example.invalid/imagecheck\n\ngo 1.27.5\n', (cwd / 'go.mod').read_text())
+                source = cwd / 'main.go'
+                source.write_text(source.read_text().replace('{return strings.ToUpper(s)}', '{ return strings.ToUpper(s) }'))
+            outputs = {('go', 'version'): 'go version go1.27.5 linux/amd64',
+                       ('go', 'env', 'GOROOT'): '/usr/local/go'}
+            return subprocess.CompletedProcess(args, 0, stdout=outputs.get(args, ''))
+
+        with patch.dict(os.environ, {'TMPDIR': str(self.root), 'PATH': '/usr/local/bin:/usr/bin', 'GOMAXPROCS': '3',
+                                     'GOTOOLCHAIN': 'auto', 'GOROOT': '/other', 'GOCACHE': '/shared'}), \
+             patch.object(self.go.os, 'geteuid', return_value=999), \
+             patch.object(self.go.shutil, 'which', side_effect=lambda name, **_: '/usr/local/bin/' + name), \
+             patch.object(Path, 'resolve', resolve), patch.object(self.go.subprocess, 'run', side_effect=run) as execute:
+            self.assertEqual({'passed': True, 'version': 'go version go1.27.5 linux/amd64'}, self.go.probe(self.manifest))
+        self.assertEqual([('go', 'version'), ('go', 'env', 'GOROOT'), ('gofmt', '-w', 'main.go', 'main_test.go'),
+                          ('go', 'build', '-o', 'imagecheck', '.'), ('go', 'test', '-count=1', '.')],
+                         [call.args[0] for call in execute.call_args_list])
+        self.assertEqual(['usr'], sorted(path.name for path in self.root.iterdir()))
+
+    def test_probe_refuses_to_build_as_root_or_with_shadow_go(self):
+        with patch.object(self.go.subprocess, 'run') as run:
+            with patch.object(self.go.os, 'geteuid', return_value=0):
+                self.assertIn('unprivileged job user', self.go.probe(self.manifest)['error'])
+            with patch.object(self.go.os, 'geteuid', return_value=999), \
+                 patch.object(self.go.shutil, 'which', return_value='/home/ubuntu/.bun/bin/go'):
+                self.assertIn('pinned Go tool on the job PATH', self.go.probe(self.manifest)['error'])
+        run.assert_not_called()
+
+    def job_layout(self, *, fixed=False):
+        checkout = self.root / 'checkout'
+        (checkout / 'target').mkdir(parents=True)
+        (checkout / '.git').mkdir()
+        (checkout / 'subdir').mkdir()
+        tool_root, bin_dir = self.local / 'go', self.local / 'bin'
+        (tool_root / 'bin').mkdir(parents=True)
+        self.manifest['tools']['go']['source']['install_dir'] = str(tool_root)
+        for name in ('go', 'gofmt'):
+            executable = tool_root / 'bin' / name
+            executable.touch(mode=0o755)
+            (bin_dir / name).symlink_to(executable)
+            self.manifest['tools'][name].update(path=str(bin_dir / name), realpath=str(executable))
+        environment = {'PATH': str(bin_dir), 'TMPDIR': str(self.root), 'GOTOOLCHAIN': 'local', 'GOMAXPROCS': '2'}
+        if fixed:
+            # A second path to the same checkout and target models the runner's
+            # caller-path bind without needing a privileged mount in the test.
+            alias = self.root / 'caller'
+            alias.symlink_to(checkout, target_is_directory=True)
+            environment['MOTOR_CALLER_WORKSPACE'] = str(alias)
+        else:
+            alias = checkout
+        go = alias / 'target/.go'
+        environment.update(GOPATH=str(go), GOCACHE=str(go / 'build'), GOMODCACHE=str(go / 'pkg/mod'))
+        return checkout / 'subdir', tool_root, bin_dir, environment
+
+    @contextlib.contextmanager
+    def job_process(self, layout, *, denied=None, granted=None):
+        cwd, tool_root, bin_dir, environment = layout
+        access = os.access
+
+        def image_access(path, mode, **kwargs):
+            if Path(path).is_relative_to(self.local):
+                self.assertTrue(kwargs.get('effective_ids'))
+                return path == granted if mode == os.W_OK else path != denied
+            return access(path, mode, **kwargs)
+
+        with patch.dict(os.environ, environment, clear=True), patch.object(Path, 'cwd', return_value=cwd), \
+             patch.object(self.go, 'ROOT', tool_root), patch.object(self.go, 'BIN', bin_dir), \
+             patch.object(self.go.os, 'geteuid', return_value=999), \
+             patch.object(self.go.os, 'sched_getaffinity', return_value={1, 3}), \
+             patch.object(self.go.os, 'sysconf', return_value=2), \
+             patch.object(self.go.shutil, 'which', side_effect=lambda name, **_: str(bin_dir / name)), \
+             patch.object(self.go.os, 'access', side_effect=image_access):
+            yield
+
+    def test_real_boat_probe_builds_and_tests_with_the_actual_fixed_checkout_caches(self):
+        layout = self.job_layout(fixed=True)
+        source, tool_root, _, job_env = layout
+        (source / 'go.mod').write_text('not a valid Go module')
+        (source / 'main.go').write_text('not part of the fixture')
+
+        def run(args, cwd, env, **kwargs):
+            self.assertNotEqual(source, cwd)
+            self.assertEqual(Path(env['TMPDIR']), cwd.parent)
+            for name in ('GOPATH', 'GOCACHE', 'GOMODCACHE', 'GOMAXPROCS', 'GOTOOLCHAIN'):
+                self.assertEqual(job_env[name], env[name], name)
+            for name in ('GOPROXY', 'GOSUMDB', 'GOENV', 'GOWORK'):
+                self.assertEqual('off', env[name], name)
+            self.assertNotIn('GOFLAGS', env)
+            if args[0] == 'gofmt':
+                self.assertIn('module example.invalid/imagecheck', (cwd / 'go.mod').read_text())
+                main = cwd / 'main.go'
+                main.write_text(main.read_text().replace('{return strings.ToUpper(s)}', '{ return strings.ToUpper(s) }'))
+            outputs = {('go', 'version'): self.manifest['tools']['go']['version'],
+                       ('go', 'env', 'GOROOT'): str(tool_root)}
+            return subprocess.CompletedProcess(args, 0, stdout=outputs.get(args, ''))
+
+        with self.job_process(layout), patch.dict(os.environ, {'GOFLAGS': '-x', 'CARGO_BUILD_JOBS': '1'}), \
+             patch.object(self.go.subprocess, 'run', side_effect=run) as execute:
+            self.assertEqual({'passed': True, 'version': self.manifest['tools']['go']['version']},
+                             self.go.probe(self.manifest, job=True, role='boat'))
+        self.assertEqual([('go', 'version'), ('go', 'env', 'GOROOT'), ('gofmt', '-w', 'main.go', 'main_test.go'),
+                          ('go', 'build', '-o', 'imagecheck', '.'), ('go', 'test', '-count=1', '.')],
+                         [call.args[0] for call in execute.call_args_list])
+
+    def test_real_job_probe_rejects_bad_cache_paths_toolchain_selection_and_concurrency(self):
+        layout = self.job_layout()
+        _, _, _, environment = layout
+        with self.job_process(layout), patch.object(self.go.subprocess, 'run') as execute:
+            self.assertEqual(environment['GOPATH'], self.go.job_environment('tenant')['GOPATH'])
+            alternatives = {'GOTOOLCHAIN': 'auto', 'GOPATH': '/run/motor/target/.go',
+                            'GOCACHE': environment['GOPATH'] + '/other', 'GOMODCACHE': '/shared/pkg/mod',
+                            'GOMAXPROCS': '1'}
+            for name, value in alternatives.items():
+                for actual in (value, ''):
+                    with self.subTest(variable=name, value=actual), patch.dict(os.environ, {name: actual}):
+                        report = self.go.probe(self.manifest, job=True, role='tenant')
+                        self.assertFalse(report['passed'])
+                        self.assertIn(name, report['error'])
+            with patch.object(self.go.os, 'sysconf', return_value=4):
+                report = self.go.probe(self.manifest, job=True, role='boat')
+                self.assertIn('expected 4 CPUs, affinity has 2', report['error'])
+            Path(environment['GOPATH']).symlink_to(self.root, target_is_directory=True)
+            self.assertIn('not a real directory', self.go.probe(self.manifest, job=True, role='tenant')['error'])
+        execute.assert_not_called()
+
+    def test_real_job_probe_refuses_unreadable_unsearchable_or_writable_go_tree(self):
+        layout = self.job_layout()
+        _, tree, _, _ = layout
+        data = tree / 'src/example.go'
+        data.parent.mkdir()
+        data.touch()
+        with patch.object(self.go.subprocess, 'run') as execute:
+            for overrides, error in (({'denied': data}, 'not readable/searchable'),
+                                     ({'denied': data.parent}, 'not readable/searchable'),
+                                     ({'granted': data}, 'writable by the job'),
+                                     ({'granted': tree}, 'writable by the job')):
+                with self.subTest(overrides=overrides), self.job_process(layout, **overrides):
+                    self.assertIn(error, self.go.probe(self.manifest, job=True, role='tenant')['error'])
+        execute.assert_not_called()
 
 
 class AndroidSdkTests(unittest.TestCase):

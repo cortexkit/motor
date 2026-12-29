@@ -52,6 +52,12 @@ if 'android_sdk' not in globals():
         raise ImportError('cannot load Android SDK probe')
     android_sdk = importlib.util.module_from_spec(android_sdk_spec)
     android_sdk_spec.loader.exec_module(android_sdk)
+if 'go_toolchain' not in globals():
+    go_spec = importlib.util.spec_from_file_location('go_toolchain', HERE / 'go-toolchain.py')
+    if go_spec is None or go_spec.loader is None:
+        raise ImportError('cannot load Go toolchain probe')
+    go_toolchain = importlib.util.module_from_spec(go_spec)
+    go_spec.loader.exec_module(go_toolchain)
 # Tools installed outside PATH; jobs reach them by their manifest path.
 PRIVATE_TOOLS = ('llvm-mingw', 'android-sdk')
 
@@ -103,7 +109,11 @@ def binary_version(path, env):
         name = Path(path).name
         # true and false recognize --version only under their own names.
         argv0 = name[3:] if name.startswith("gnu") else str(path)
-        result = subprocess.run([argv0, "--version"], executable=str(path), env=env,
+        version_flag = "version" if name == "go" else "--version"
+        if name == "go":
+            env = go_toolchain.offline_environment(env["PATH"])
+        # Host inventory must not run Go in the caller's checkout.
+        result = subprocess.run([argv0, version_flag], executable=str(path), env=env, cwd="/" if name == "go" else None,
                                 text=True, capture_output=True, timeout=30)
         return {"version": (result.stdout + result.stderr).strip(), "exit_code": result.returncode}
     except subprocess.TimeoutExpired:
@@ -315,9 +325,14 @@ def capture(manifest=None, job=False, role="build-server", remote_cache_on=False
             owner = "" if job else subprocess.run(
                 ["dpkg-query", "-S", str(Path(path).resolve())], text=True,
                 capture_output=True, timeout=30).stdout.strip()
-            version = tool_version(path, env, tools,
-                                   paths.get("tools", {}).get(name, {}).get("version_from"))
-            tools[name] = {"path": path, "realpath": str(Path(path).resolve()),
+            spec = specs.get(name, {})
+            realpath = str(Path(path).resolve())
+            # Do not execute a PATH shadow of one of the pinned Go tools during host inventory.
+            if name in go_toolchain.NAMES and (path != spec.get('path') or realpath != spec.get('realpath')):
+                version = {"version": None, "error": "not-probed: unexpected Go executable path"}
+            else:
+                version = tool_version(path, env, tools, spec.get("version_from"))
+            tools[name] = {"path": path, "realpath": realpath,
                            **version, "package": owner}
             if name == 'gnutest':
                 tools[name]['sha256'] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -378,6 +393,7 @@ def capture(manifest=None, job=False, role="build-server", remote_cache_on=False
         "cargo_registry": seed.capture(os.environ.get('CARGO_HOME', cargo_home) if job else cargo_home, strict=False),
         "llvm_mingw": llvm_mingw.probe(paths, job) if 'llvm-mingw' in specs else None,
         "android_sdk": android_sdk.probe(paths, job) if 'android-sdk' in specs else None,
+        "go_probe": go_toolchain.probe(paths, job=True, role=role) if job and 'go' in specs else None,
     }
 
 
@@ -409,6 +425,7 @@ def validate(manifest, role="build-server"):
         raise ValueError("invalid parity schema or default toolchain")
     llvm_mingw.validate(manifest)
     android_sdk.validate(manifest)
+    go_toolchain.validate(manifest)
     host_files = manifest.get("host_files")
     if not isinstance(host_files, dict) or not host_files:
         raise ValueError("missing host file contract")
@@ -730,10 +747,14 @@ def differences(manifest, actual, role="build-server", job=False, gnu_test_sha25
         realpath_suffix = expected.get("realpath_suffix_by_role", {}).get(role, expected.get("realpath_suffix"))
         if realpath_suffix and not observed.get("realpath", "").endswith(realpath_suffix):
             errors.append(name + ": wrong resolved executable path")
+        if "realpath" in expected:
+            equal(name + " resolved executable path", expected["realpath"], observed.get("realpath"))
     if 'llvm-mingw' in manifest['tools'] and (actual.get('llvm_mingw') or {}).get('passed') is not True:
         errors.append('llvm-mingw C compile/archive/link probe: ' + repr(actual.get('llvm_mingw')))
     if 'android-sdk' in manifest['tools'] and (actual.get('android_sdk') or {}).get('passed') is not True:
         errors.append('Android SDK build probe: ' + repr(actual.get('android_sdk')))
+    if job and 'go' in manifest['tools'] and (actual.get('go_probe') or {}).get('passed') is not True:
+        errors.append('Go format/build/test probe: ' + repr(actual.get('go_probe')))
     # The remote cache's job variables are exactly the ones its switch state
     # adds, on every host type. A role that keeps one in the other state is not
     # in the state it claims, and the failure names the variable.
@@ -943,7 +964,8 @@ def main():
     modes.add_argument("--from-capture", type=Path, help="refresh measured manifest fields from captured JSON to stdout")
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--role", choices=("build-server", "boat", "tenant", "macos"), default="build-server")
-    parser.add_argument("--job", action="store_true", help="check inside a real Rust job, including PATH and read-only rustup")
+    parser.add_argument("--job", action="store_true", help="check inside a real job, including PATH and read-only rustup; "
+                        "for Go, run inside the checkout with an allocation that fits the job's CPU affinity")
     parser.add_argument("--remote-cache", choices=("on", "off"), default="off",
                         help="with --job: this role's job environment with the remote compile cache switched on or off; every role qualifies in both states")
     parser.add_argument('--gnu-test-sha256', help='for --job: hash of gnutest from the fresh package-qualified host check')

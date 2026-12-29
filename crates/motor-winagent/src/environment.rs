@@ -100,10 +100,11 @@ pub fn bash_launch(
     profile: &str,
     base: BTreeMap<String, String>,
     git_bin: &str,
+    processors: u32,
     parallelism: u32,
     record_pipestatus: bool,
 ) -> io::Result<(&'static str, Vec<u16>)> {
-    let mut env = command.environment(profile, base, git_bin, parallelism)?;
+    let mut env = command.environment(profile, base, git_bin, processors, parallelism)?;
     env.insert("MOTOR_JOB_COMMAND".into(), command.command.clone());
     Ok((
         if record_pipestatus {
@@ -137,6 +138,7 @@ pub fn job_path(base: &str, git_bin: &str) -> String {
         git_bin,
         "C:\\Program Files\\Git\\usr\\bin",
         "C:\\Program Files\\PowerShell\\7",
+        "C:\\Go\\bin",
     ]
     .into_iter()
     .chain(base.split(';'))
@@ -188,13 +190,26 @@ mod tests {
             env: BTreeMap::from([
                 ("motor_job_command".into(), "caller override".into()),
                 (crate::pipestatus::REQUEST_ENV.into(), "1".into()),
+                ("Cargo_Target_Dir".into(), r"C:\custom-target".into()),
+                ("CARGO_BUILD_JOBS".into(), "2".into()),
+                ("goToolchain".into(), "auto".into()),
+                ("gopath".into(), r"C:\custom-go".into()),
+                ("GoModCache".into(), r"C:\custom-go\pkg\mod".into()),
+                ("GoMaxProcs".into(), "1".into()),
+                ("goProxy".into(), "direct".into()),
             ]),
         };
         let (line, block) = bash_launch(
             &job,
             r"C:\Users\motor-job",
-            BTreeMap::from([("Motor_Job_Command".into(), "profile override".into())]),
+            BTreeMap::from([
+                ("Motor_Job_Command".into(), "profile override".into()),
+                ("GoCache".into(), r"C:\Users\motor-job\go-build".into()),
+                ("GoProxy".into(), "https://proxy.invalid".into()),
+                ("Path".into(), r"C:\Users\motor-job\bin".into()),
+            ]),
             r"C:\Program Files\Git\mingw64\bin",
+            8,
             4,
             record,
         )
@@ -208,6 +223,29 @@ mod tests {
         let (line, env) = launch(command);
         assert_eq!(env["MOTOR_JOB_COMMAND"], command);
         assert_eq!(line, r#"bash.exe -c 'eval -- "$MOTOR_JOB_COMMAND"'"#);
+    }
+
+    #[test]
+    fn bash_launch_gives_go_the_vm_cache_and_guest_processors() {
+        let (_, env) = launch("go version");
+        for (key, value) in [
+            ("GOTOOLCHAIN", "local"),
+            ("GOPROXY", "off"),
+            ("GOPATH", r"C:\t\.go"),
+            ("GOCACHE", r"C:\t\.go\build"),
+            ("GOMODCACHE", r"C:\t\.go\pkg\mod"),
+            ("GOMAXPROCS", "8"),
+            ("CARGO_TARGET_DIR", r"C:\custom-target"),
+            ("CARGO_BUILD_JOBS", "2"),
+            ("NEXTEST_TEST_THREADS", "4"),
+        ] {
+            assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        let mut path = env["PATH"].split(';');
+        assert!(path.any(|entry| entry == r"C:\Go\bin"));
+        assert!(path.any(|entry| entry == r"C:\Users\motor-job\bin"));
+        assert!(!env.contains_key("GOSUMDB"));
+        assert!(!env.contains_key("GONOSUMDB"));
     }
 
     #[cfg(unix)]
@@ -414,12 +452,12 @@ mod tests {
     #[test]
     fn managed_paths_win_and_windows_machine_then_user_paths_survive() {
         let path = job_path(
-            "c:/RUST/cargo/bin/;C:\\Windows\\System32;C:\\Windows;C:\\Users\\motor-job\\bin;c:\\windows\\system32\\;C:;C:\\;;",
+            "c:/RUST/cargo/bin/;C:\\Windows\\System32;C:\\Windows;C:\\Users\\motor-job\\bin;c:/go/bin/;c:\\windows\\system32\\;C:;C:\\;;",
             "C:\\Program Files\\Git\\mingw64\\bin",
         );
         assert_eq!(
             path,
-            "C:\\rust\\cargo\\bin;C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\mingw64\\bin;C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\PowerShell\\7;C:\\Windows\\System32;C:\\Windows;C:\\Users\\motor-job\\bin;C:;C:\\"
+            "C:\\rust\\cargo\\bin;C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\mingw64\\bin;C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\PowerShell\\7;C:\\Go\\bin;C:\\Windows\\System32;C:\\Windows;C:\\Users\\motor-job\\bin;C:;C:\\"
         );
     }
 

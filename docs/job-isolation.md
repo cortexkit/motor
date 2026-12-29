@@ -106,6 +106,16 @@ The complete mount list is not covered by one test; the
 properties.
 
 Boat sandboxes and Linux job VMs use the workspace-local build output.
+Go uses `target/.go` as `GOPATH`, with `build` as `GOCACHE` and `pkg/mod` as
+`GOMODCACHE` under it. The job creates its own caches, including for nested
+modules. Its Git ignore file excludes `/target/.go/` so Go's version stamp
+does not report a source change just because the cache was populated.
+The runner sets `GOMAXPROCS` to the job's processor count, or all processors on an
+overflow machine. `GOTOOLCHAIN=local` selects the installed compiler.
+Tests: `go_caches_stay_in_the_checkout_build_folder_even_without_a_root_manifest`,
+`a_boat_job_defaults_to_every_core_of_its_machine`, and
+`git_ignores_the_go_cache_but_not_other_untracked_files`.
+
 A Rust job builds in the fixed `CARGO_TARGET_DIR=/run/motor/target`, bound to
 the workspace target folder. Ordinary jobs can use the configured remote
 compile cache; see [compile-cache.md](compile-cache.md).

@@ -1,5 +1,5 @@
 use super::*;
-use crate::setup_control;
+use crate::{caller_path, go_modules, setup_control};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(super) mod cargo_selection;
+mod go_proxy;
 pub(super) mod local_registry_retry;
 pub(super) mod registry_lock;
 
@@ -74,7 +75,24 @@ pub(super) fn prepare(
     setup: &Setup,
     staging: &Path,
 ) -> io::Result<PreparedTree> {
+    prepare_with_go(config, trees, setup, staging, go_modules::prepare)
+}
+
+fn prepare_with_go(
+    config: &Config,
+    trees: &Trees,
+    setup: &Setup,
+    staging: &Path,
+    prepare_go: impl FnOnce(
+        &go_modules::Control<'_>,
+        caller_path::HostPath<'_>,
+        &str,
+        &Path,
+        caller_path::HostPath<'_>,
+    ) -> io::Result<go_modules::Outcome>,
+) -> io::Result<PreparedTree> {
     setup_control::check()?;
+    let enclosing_deadline = std::time::Instant::now() + config.setup_limits.total;
     #[cfg(windows)]
     super::ensure_parent_guard(config)?;
     let request = &setup.request;
@@ -84,20 +102,17 @@ pub(super) fn prepare(
             .text(),
     )?;
     mapped(crate::caller_path::run(request).caller_cwd.text())?;
-    if !crate::caller_path::run(request)
+    let run_paths = caller_path::run(request);
+    let cwd = run_paths
         .host_cwd
         .as_path()
-        .starts_with(
-            crate::caller_path::request(request)
-                .caller_workspace_key
-                .text(),
-        )
-    {
-        return Err(invalid(format!(
-            "cwd outside snapshot: {}",
-            crate::caller_path::run(request).caller_cwd.text()
-        )));
-    }
+        .strip_prefix(caller_path::request(request).caller_workspace_key.text())
+        .map_err(|_| {
+            invalid(format!(
+                "cwd outside snapshot: {}",
+                run_paths.caller_cwd.text()
+            ))
+        })?;
     let mirror = trees.mirror(
         crate::caller_path::request(request)
             .caller_repository_root
@@ -135,7 +150,7 @@ pub(super) fn prepare(
         .values()
         .map(|path| trees.dependency_lock(path))
         .collect();
-    let _guards = locks
+    let guards = locks
         .iter()
         .map(|lock| setup_control::lock(lock))
         .collect::<io::Result<Vec<_>>>()?;
@@ -188,6 +203,7 @@ pub(super) fn prepare(
     execute_with_registry(&plan_path, |job_staging, strict, optional, routes| {
         super::trusted_prep::prepare_local_registry(config, job_staging, strict, optional, routes)
     })?;
+    drop(guards);
     let checkouts = plan
         .snapshots
         .iter()
@@ -233,6 +249,21 @@ pub(super) fn prepare(
         },
         std::time::SystemTime::now(),
     )?;
+    if request.network != Some(motor_protocol::Network::Outbound) {
+        let _step = setup_control::enter("prepare Go dependencies");
+        let stop = setup_control::stop_check();
+        let control = go_modules::Control::new(&stop, enclosing_deadline);
+        let cargo_home = staging.join("cargo-home");
+        go_proxy::check_cargo_home(&cargo_home)?;
+        let outcome = prepare_go(
+            &control,
+            caller_path::host(&mirror),
+            &plan.tree_hash,
+            cwd,
+            caller_path::host(&cargo_home),
+        )?;
+        go_proxy::check_transport(&cargo_home, outcome, &mut warnings)?;
+    }
     // Everything the job receives is staged now. This is the only time the
     // files are packed and checked here; the guest checks what it unpacks.
     super::prep_error::step("build job archive", staging, || {
@@ -1033,6 +1064,7 @@ pub(crate) fn build_tar_with_times(
         "registry/cache",
         "git/db",
         "git/checkouts",
+        go_proxy::DIR,
     ] {
         let path = staging.join("cargo-home").join(name);
         if path.exists() {

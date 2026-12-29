@@ -3,7 +3,12 @@
 //! The scheduler must keep the job Queued until `Staging::prepare` returns. This
 //! module owns no VM slots and exposes only per-job trees to its caller. Mirrors
 //! must already contain the validated snapshot and dependency bundles.
-use crate::{storage::invalid, workspace::Trees};
+use crate::{
+    caller_path::{host, HostPath},
+    go_modules, setup_log,
+    storage::invalid,
+    workspace::Trees,
+};
 use motor_protocol::Run;
 use sha2::{Digest, Sha256};
 use std::{
@@ -290,13 +295,26 @@ pub struct Prepared {
     pub siblings: Vec<(String, PathBuf)>,
     pub cargo_home: PathBuf,
     pub prepared_javascript_directories: Vec<PathBuf>,
-    /// Failed nested Cargo fetches and JavaScript installs, one line each. The
-    /// job's error output starts with them.
+    /// Dependency preparation advisories. The job's error output starts with them.
     warnings: String,
     /// Regular files enumerated from the requested workspace commit in the
     /// trusted mirror, before preparation. Siblings use read-only VM shares.
     pub source_files: Vec<PathBuf>,
 }
+
+/// A verified proxy becomes shareable only if the rest of staging succeeds.
+struct UnsharedGoProxy(Option<Dir>);
+
+impl Drop for UnsharedGoProxy {
+    fn drop(&mut self) {
+        if let Some(parent) = &self.0 {
+            if let Err(error) = parent.remove("go-proxy".as_ref()) {
+                tracing::warn!(kind = ?error.kind(), "could not discard the staged Go proxy");
+            }
+        }
+    }
+}
+
 impl Staging {
     /// `state` holds staging's own prep folders. `tree_state` must be the
     /// engine's state directory: the engine imports uploaded Git dependency
@@ -343,7 +361,7 @@ impl Staging {
         Ok(())
     }
     pub fn prepare(&self, request: &Run, cancel: Cancellation) -> io::Result<Prepared> {
-        self.prepare_with_timeout(request, cancel, PREP_TIMEOUT)
+        self.prepare_with_timeout(request, cancel, PREP_TIMEOUT, go_modules::prepare)
     }
     /// Delete host-only caches without racing fetch or cargo-home publication.
     pub fn evict_prep(&self, cancel: Cancellation) -> io::Result<()> {
@@ -373,6 +391,13 @@ impl Staging {
         request: &Run,
         cancel: Cancellation,
         timeout: Duration,
+        prepare_go: impl FnOnce(
+            &go_modules::Control<'_>,
+            HostPath<'_>,
+            &str,
+            &Path,
+            HostPath<'_>,
+        ) -> io::Result<go_modules::Outcome>,
     ) -> io::Result<Prepared> {
         validate_paths(request)?;
         let control = Control {
@@ -458,6 +483,40 @@ impl Staging {
             &control,
         )?;
         steps.done("preflight");
+
+        let job_cargo = job.join("cargo-home");
+        let job_cargo_dir = Dir::open(&job_cargo, true)?;
+        let mut warnings = String::new();
+        let mut go_proxy = UnsharedGoProxy(None);
+        if request.network.is_none() {
+            // The workspace prefix was validated case-insensitively. Keep the
+            // suffix's spelling for lookups in the case-sensitive Git tree.
+            let paths = crate::caller_path::request(request);
+            let cwd = crate::caller_path::run(request).caller_cwd.text();
+            let cwd =
+                Path::new(cwd[paths.caller_workspace_key.text().len()..].trim_start_matches('/'));
+            let outcome = setup_log::phase("prepare Go dependencies", || {
+                let check_setup = crate::setup_control::stop_check();
+                let stop = || check_setup().and_then(|()| control.check());
+                let download = go_modules::Control::new(&stop, control.deadline);
+                prepare_go(
+                    &download,
+                    host(&self.trees.mirror(paths.caller_repository_root.text())),
+                    // The checkout already listed this validated commit for source sealing.
+                    &request.snapshot_commit,
+                    cwd,
+                    host(&job_cargo),
+                )
+            })?;
+            if outcome.populated {
+                go_proxy.0 = Some(job_cargo_dir);
+            }
+            if let Some(advisory) = outcome.advisory {
+                writeln!(warnings, "warning: {advisory}").unwrap();
+            }
+            steps.done("go_dependencies");
+        }
+
         let _lock = control.lock(&self.state.join("prep.lock"))?;
         steps.done("prep_lock_wait");
         let locks: Vec<_> = routes
@@ -515,7 +574,6 @@ impl Staging {
             }
         }
         steps.done("cargo_fetch");
-        let mut warnings = String::new();
         // Quote untrusted folder names so even embedded newlines stay on one line.
         let mut warn_nested = |problem: &str, directory: &Path| {
             let folder = Path::new("/").join(directory.strip_prefix(&prep).map_err(invalid)?);
@@ -701,8 +759,6 @@ impl Staging {
             }
         }
         steps.done("javascript_publish");
-        let job_cargo = job.join("cargo-home");
-        Dir::open(&job_cargo, true)?;
         let whole = [
             "registry/index",
             "registry/cache",
@@ -731,7 +787,7 @@ impl Staging {
         }
         steps.done("cargo_home_clone");
         control.check()?;
-        Ok(Prepared {
+        let prepared = Prepared {
             workspace: job.join(mapped(&request.workspace_key)?),
             siblings: request
                 .siblings
@@ -748,7 +804,9 @@ impl Staging {
             warnings,
             source_files,
             tree: job,
-        })
+        };
+        go_proxy.0 = None;
+        Ok(prepared)
     }
 
     fn command(&self, tool: &Path, cwd: &Path, home: &Path, cargo: &Path, bun: &Path) -> Command {

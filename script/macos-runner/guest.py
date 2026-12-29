@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 import parity
@@ -75,6 +76,29 @@ def install_cmake(archive, scratch):
         (PREFIX / "bin" / name).symlink_to("../cmake/bin/" + name)
 
 
+def install_go(archive):
+    install = PREFIX / "go"
+    links = [PREFIX / "bin" / name for name in parity.GO_TOOLS]
+    if any(os.path.lexists(path) for path in [install, *links]):
+        raise ValueError("Go installation paths must be fresh")
+    # Check and extract the same bytes. The uploaded input lives in the build
+    # account's scratch directory; only root can change this private copy.
+    with tempfile.TemporaryDirectory(prefix=".go-install-", dir=PREFIX) as directory:
+        stage = Path(directory)
+        verified = stage / "go.tar.gz"
+        shutil.copyfile(archive, verified)
+        if parity.digest(verified) != parity.GO_SOURCE["sha256"]:
+            raise ValueError("source SHA-256 differs: go")
+        root = unpack(verified, stage / "unpacked", include=["go"]) / "go"
+        for name in parity.GO_TOOLS:
+            binary = root / "bin" / name
+            if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+                raise ValueError("missing executable in Go archive: " + name)
+        root.rename(install)
+    for link in links:
+        link.symlink_to("../go/bin/" + link.name)
+
+
 def make_readonly():
     for path in [PREFIX, *PREFIX.rglob("*")]:
         if not path.is_symlink():
@@ -119,8 +143,9 @@ def install_numbered_rust(manifest, rustup, env):
 
 
 def provision(manifest, scratch, measure):
+    parity.validate_go(manifest, required=True)
     if not measure:
-        pinlock.require_ready(manifest)
+        pinlock.require_ready(manifest, require_go=True)
     clt = clt_verify()
     if not measure and clt != manifest["clt"]["version"]:
         raise ValueError("Command Line Tools version differs")
@@ -237,6 +262,8 @@ def provision(manifest, scratch, measure):
     (PREFIX / "toolchain.json").write_text(json.dumps(manifest, indent=2) + "\n")
     configure_automount()
     guest_services.apply(PREFIX)
+    # Keep Go out of the tool search path until the image's own builds finish.
+    install_go(archives / "go")
     make_readonly()
     actual = parity.capture(manifest)
     result = pinlock.candidate(manifest, actual, sources, agent_sha, tool_sha)
@@ -280,7 +307,7 @@ def drop_build_access(build_user, home, sudoers=Path("/etc/sudoers.d/motorbuild"
 
 def seal(manifest, build_user, scratch):
     import pwd
-    pinlock.require_ready(manifest)
+    pinlock.require_ready(manifest, require_go=True)
     manifest_sha = parity.digest(HERE / "toolchain.json")
     clt_verify()
     (PREFIX / "toolchain.json").write_text(json.dumps(manifest, indent=2) + "\n")

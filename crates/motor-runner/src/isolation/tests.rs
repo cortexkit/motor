@@ -133,6 +133,37 @@ fn job_units_raise_nofile_soft_limit_and_keep_the_hard_limit() {
 }
 
 #[test]
+fn go_proxy_environment_matches_sandbox_command() {
+    let f = Fixture::new();
+    for proxy in [Some("off"), Some("file:///motor-home/go-proxy"), None] {
+        let mut sandbox = f.command_sandbox();
+        sandbox.go_proxy = proxy.map(str::to_owned);
+        let caller = [("GOPROXY".into(), "https://caller.invalid".into())];
+        let command = sandbox
+            .command("true", &f.workspace, &caller, false, &[], 1)
+            .unwrap();
+        let launch_proxy: Vec<_> = command
+            .get_args()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("--setenv=GOPROXY="))
+            .collect();
+        assert_eq!(launch_proxy, proxy.into_iter().collect::<Vec<_>>());
+
+        let prepared = crate::backend::Prepared {
+            host_cwd: f.workspace.clone(),
+            target: f.scratch.join("target"),
+            wrapper: None,
+            sandbox: Some(Box::new(sandbox)),
+            vm: None,
+        };
+        let mut reported = BTreeMap::from(caller);
+        prepared.apply_go_proxy(&mut reported);
+        assert_eq!(reported.get("GOPROXY").map(String::as_str), proxy);
+        assert!(!reported.contains_key("GOSUMDB"));
+        assert!(!reported.contains_key("GONOSUMDB"));
+    }
+}
+
+#[test]
 fn memory_max_scales_per_vcpu_with_a_sixteen_gib_floor() {
     for vcpus in 1..=4 {
         assert_eq!(crate::backend::memory_max(vcpus, None), 17_179_869_184);
@@ -700,6 +731,7 @@ fn with_prepared_boat_sandbox(inspect: impl FnOnce(&Fixture, Sandbox)) {
                 false,
                 None,
                 &[],
+                None,
             )
             .map(|sandbox| sandbox.with_boat_profile(true, true, Some(14 << 30)))
             .unwrap()
@@ -979,6 +1011,7 @@ impl Fixture {
             )),
             retain_failed: false,
             network: false,
+            go_proxy: None,
             tenant_vm: false,
             private_pids: true,
             boat_profile: false,
@@ -1163,6 +1196,7 @@ fn systemd_job_command_preserves_shell_source_and_forces_private_tmp() {
         )),
         retain_failed: false,
         network: false,
+        go_proxy: None,
         tenant_vm: false,
         private_pids: true,
         boat_profile: false,
@@ -1806,6 +1840,7 @@ fn measure_isolated_launch_and_warm_cargo_check() {
                 runtime: sandbox.runtime.clone(),
                 retain_failed: false,
                 network: false,
+                go_proxy: sandbox.go_proxy.clone(),
                 tenant_vm: false,
                 private_pids: true,
                 boat_profile: false,
@@ -1866,6 +1901,7 @@ fn measure_isolated_launch_and_warm_cargo_check() {
                 runtime: sandbox.runtime.clone(),
                 retain_failed: false,
                 network: false,
+                go_proxy: sandbox.go_proxy.clone(),
                 tenant_vm: false,
                 private_pids: true,
                 boat_profile: false,
@@ -2342,6 +2378,7 @@ fn durable_cache_drivers_preserve_raw_shell_comments_heredocs_and_exit_codes() {
         )),
         retain_failed: false,
         network: false,
+        go_proxy: None,
         tenant_vm: false,
         private_pids: true,
         boat_profile: false,
@@ -3109,6 +3146,7 @@ fn isolated_tenant_prepare_reads_snapshot_lockfile_before_dissociating_checkout(
         true,
         None,
         &[],
+        None,
     )
     .expect("tenant preparation must read the snapshot before removing mirror alternates");
     assert!(!alternates.exists());
@@ -3786,6 +3824,39 @@ fn mapped_sibling_mounts_refuse_missing_snapshots() {
             PathBuf::from("/home/caller/worktrees/commons")
         )
     );
+}
+
+#[test]
+fn git_ignores_the_go_cache_but_not_other_untracked_files() {
+    let f = Fixture::new();
+    let home = f.scratch.join("go-home");
+    ignore_go_cache(&home).unwrap();
+    workspace::git(&f.workspace, &["init", "-q"]).unwrap();
+    let target = f.workspace.join("target");
+    fs::create_dir_all(target.join(".go/build")).unwrap();
+    fs::write(target.join(".go/build/output"), "cached").unwrap();
+    let status = || {
+        let output = Command::new("git")
+            .current_dir(&f.workspace)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                "target",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(status(), "");
+    fs::write(target.join("other"), "not cached").unwrap();
+    assert_eq!(status(), "?? target/other\n");
 }
 
 /// The job's Git config names the workspace and every place a sibling is

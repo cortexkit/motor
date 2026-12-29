@@ -314,6 +314,72 @@ def require_gate_success(terminal):
 
 
 BUN_VERSION_CHECK = "bun_version=$(bun --version) && test \"${bun_version%$'\\r'}\" = \"1.4.4\""
+GO_PROTECTION_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+foreach ($tool in @('go.exe', 'gofmt.exe')) {
+    $actual = (Get-Command $tool -CommandType Application -ErrorAction Stop).Source
+    if ($actual -ine "C:\Go\bin\$tool") { throw "$tool resolves outside the protected installation: $actual" }
+}
+foreach ($directory in @('C:\Go', 'C:\Go\bin', 'C:\Go\src')) {
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw "Go install directory is missing: $directory" }
+    $marker = Join-Path $directory ('motor-go-probe-' + [Guid]::NewGuid() + '.tmp')
+    # CreateNew never opens an existing file; only an open that succeeds needs cleanup.
+    try { $file = [IO.File]::Open($marker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) }
+    catch {
+        if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { continue }
+        throw
+    }
+    try { $file.Dispose() } finally { [IO.File]::Delete($marker) }
+    throw "Go install directory is writable: $directory"
+}
+foreach ($path in @('C:\Go\bin\go.exe', 'C:\Go\bin\gofmt.exe', 'C:\Go\pkg\tool\windows_amd64\compile.exe', 'C:\Go\src\fmt\print.go')) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Go install file is missing: $path" }
+    # Request a write handle without changing the existing file.
+    try { $file = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) }
+    catch {
+        if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { continue }
+        throw
+    }
+    $file.Dispose()
+    throw "Go install file is writable: $path"
+}
+Write-Output 'Go and gofmt resolve under C:\Go\bin; job writes to Go directories and files are denied'
+"""
+GO_PROTECTION_CHECK = "pwsh -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(GO_PROTECTION_SCRIPT.encode("utf-16le")).decode("ascii")
+# Exercise the compiler and test runner without requiring any external modules.
+GO_CHECK = r"""(
+test "$GOTOOLCHAIN" = local || exit 1
+""" + GO_PROTECTION_CHECK + r""" || exit $?
+go_version=$(go version) || exit $?
+printf '%s\n' "$go_version"
+test "${go_version%$'\r'}" = 'go version go1.27.5 windows/amd64' || exit 1
+go_env=$(go env GOROOT GOPATH GOCACHE GOMODCACHE GOTOOLCHAIN) || exit $?
+go_env=${go_env//$'\r'/}
+# Scope case-insensitive matching to the report, including on Bash 3.2.
+(shopt -s nocasematch || exit $?
+case "$go_env" in
+'c:\go
+c:\t\.go
+c:\t\.go\build
+c:\t\.go\pkg\mod
+local') ;;
+*) printf 'unexpected go env (GOROOT, GOPATH, GOCACHE, GOMODCACHE, GOTOOLCHAIN):\n%s\n' "$go_env" >&2; exit 1 ;;
+esac) || exit $?
+
+probe=$(mktemp -d "$PWD/.motor-go.XXXXXX") || exit $?
+cd "$probe" || exit $?
+trap 'cd .. && rm -rf -- "$probe"' EXIT
+printf '%s\n' 'module motor.invalid/qualification' '' 'go 1.27.5' > go.mod &&
+printf '%s\n' 'package main' 'import "fmt"' 'import "strings"' \
+  'func greeting()string{return strings.ToUpper("motor")}' 'func main(){fmt.Println(greeting())}' > main.go &&
+printf '%s\n' 'package main' 'import "testing"' \
+  'func TestGreeting(t *testing.T){if greeting() != "MOTOR" {t.Fatal(greeting())}}' > main_test.go &&
+gofmt -w main.go main_test.go &&
+grep -Fq 'func greeting() string {' main.go &&
+go build -o motor-go-probe.exe . &&
+greeting=$(./motor-go-probe.exe) && test "${greeting%$'\r'}" = 'MOTOR' &&
+go test -count=1 .
+)"""
 JQ_VERSION_CHECK = "jq_version=$(jq --version) && printf '%s\\n' \"$jq_version\" && test \"${jq_version%$'\\r'}\" = 'jq-1.8.2'"
 # Run the alias and native lookup probes inside the standard user's logon
 # session; an elevated provisioning shell cannot prove that jobs see the drive.
@@ -376,8 +442,8 @@ PINNED_TOOLCHAIN_CHECK = (
 
 
 def parallelism_check(vm_processors, vm_memory_mib):
-    """Check that the guest has the configured processors and that a job which
-    names no count runs one task per processor, at most one per 1,536 MiB."""
+    """Go gets all configured processors; Cargo and tests get at most one
+    task per processor and per 1,536 MiB when a job names no count."""
     tasks = max(1, min(vm_processors, vm_memory_mib // 1536))
     names = ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS")
     return (
@@ -386,6 +452,7 @@ def parallelism_check(vm_processors, vm_memory_mib):
         + "".join(f"printf '{name}=%s\\n' \"${name}\" && " for name in names)
         + f"test \"$guest_processors\" = {vm_processors} && "
         + " && ".join(f"test \"${name}\" = {tasks}" for name in names)
+        + f' && test "$GOMAXPROCS" = {vm_processors}'
     )
 
 
@@ -631,7 +698,7 @@ def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
         job = str(uuid.uuid4())
         channel = Channel(runner, root, evidence / f"bridge-{iteration}.log")
         try:
-            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
+            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + GO_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
             request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key="/qualification/workspace", repository_root="/qualification/workspace", cwd="/qualification/workspace", command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository="/qualification/workspace", length=len(data), sha256=hashlib.sha256(data).hexdigest())])
             channel.send(request)
             channel.until("accepted")

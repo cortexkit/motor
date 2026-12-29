@@ -27,6 +27,13 @@ finally:
 
 
 class RunnerHostTests(unittest.TestCase):
+    def test_recipe_command_reapplies_only_when_starting_from_a_prepared_image(self):
+        command = 'sudo -n /usr/bin/python3 /srv/build/source/script/boat-image/install.py --revision abc'
+        seed = ' --cargo-seed-sha256 123'
+        self.assertEqual(command + seed, host.image_install_command('abc', None, seed))
+        self.assertEqual(command + ' --reapply-prepared-image' + seed,
+                         host.image_install_command('abc', 'a-prepared-image', seed))
+
     def test_operator_client_build_enables_only_the_direct_probe_feature(self):
         seed = b'operator Cargo seed'
         probe = Mock(data={}, cargo_seed_sha256=hashlib.sha256(seed).hexdigest())

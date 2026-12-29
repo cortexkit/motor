@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 HOST = "aarch64-apple-darwin"
 PREFIX = "/opt/motor"
@@ -22,6 +23,21 @@ CMAKE_SOURCE = {
     "url": "https://github.com/Kitware/CMake/releases/download/v4.2.3/cmake-4.2.3-macos-universal.tar.gz",
     "sha256": "c2302d3e9c48daabee5ea7c4db4b2b93b989bcc89dae8b760880e00120641b5b",
 }
+GO_SOURCE = {
+    "version": "1.27.5",
+    "url": "https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz",
+    "sha256": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
+}
+GO_VERSION = "go version go" + GO_SOURCE["version"] + " darwin/arm64"
+GO_TOOLS = ("go", "gofmt")
+BUILD_MOUNT = "/private/var/motor/build"
+GO_ENVIRONMENT = {
+    "GOTOOLCHAIN": "local",
+    "GOPATH": BUILD_MOUNT + "/.go",
+    "GOCACHE": BUILD_MOUNT + "/.go/build",
+    "GOMODCACHE": BUILD_MOUNT + "/.go/pkg/mod",
+    "GOMAXPROCS": {"guest_processors": True},
+}
 ENVIRONMENT = {
     "HOME": "/Users/motorjob",
     "TMPDIR": {"per_job_directory": True},
@@ -30,6 +46,27 @@ ENVIRONMENT = {
     "CARGO_HOME": "/opt/motor/job/cargo-home",
     "CARGO_TARGET_DIR": None,
 }
+
+
+def rebuild_environment():
+    return dict(ENVIRONMENT, CARGO_TARGET_DIR=BUILD_MOUNT, **GO_ENVIRONMENT)
+
+
+def validate_go(manifest, *, required=False):
+    tools = manifest.get("tools", {})
+    sources = manifest.get("sources", {})
+    if not (required or "go" in sources or any(name in tools for name in GO_TOOLS)):
+        return False
+    if sources.get("go") != GO_SOURCE:
+        raise ValueError("missing or invalid official Go archive pin")
+    for name in GO_TOOLS:
+        spec = tools.get(name, {})
+        if (spec.get("path") != PREFIX + "/bin/" + name
+                or spec.get("version") != (GO_VERSION if name == "go" else None)):
+            raise ValueError("missing or invalid Go tool pin: " + name)
+    if manifest.get("job_environment_by_role", {}).get("macos") != rebuild_environment():
+        raise ValueError("invalid pinned macOS Go job environment")
+    return True
 
 
 def build_account_lock_problem(user, name="motorbuild"):
@@ -67,9 +104,9 @@ def manifest_digest(manifest):
     return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def output(*args, env=None):
-    return subprocess.run(args, env=env, text=True, capture_output=True,
-                          check=True, timeout=30).stdout.strip()
+def output(*args, env=None, cwd=None, timeout=30):
+    return subprocess.run(args, env=env, cwd=cwd, text=True, capture_output=True,
+                          check=True, timeout=timeout).stdout.strip()
 
 
 def sha256(value):
@@ -178,7 +215,8 @@ def validate(manifest, server, *, require_rune=False):
         raise ValueError("stable must be copied from the pinned numbered release")
     if manifest.get("cargo_home") != PREFIX + "/cargo" or manifest.get("rustup_home") != PREFIX + "/rustup":
         raise ValueError("invalid macOS Rust installation paths")
-    if manifest.get("job_environment_by_role", {}).get("macos") != ENVIRONMENT:
+    with_go = validate_go(manifest)
+    if not with_go and manifest.get("job_environment_by_role", {}).get("macos") != ENVIRONMENT:
         raise ValueError("invalid pinned macOS job environment")
     expected_bins = {name for name in server["cargo_binaries"] if not name.startswith("sccache")}
     if set(manifest["cargo_binaries"]) != expected_bins:
@@ -199,6 +237,10 @@ def validate(manifest, server, *, require_rune=False):
             if spec.get("matches") != server["cargo_binaries"][name].get("matches"):
                 raise ValueError("macOS cargo-bin variant differs from build-server: " + name)
     tool_names = {"bun", "git", "bash"} | ({"cmake"} if rebuild else set())
+    if with_go:
+        if server["tools"]["go"]["version"] != "go version go" + GO_SOURCE["version"] + " linux/amd64":
+            raise ValueError("macOS Go version differs from build-server")
+        tool_names.update(GO_TOOLS)
     if set(manifest["tools"]) != tool_names:
         raise ValueError("invalid macOS tool set")
     if rebuild:
@@ -210,7 +252,8 @@ def validate(manifest, server, *, require_rune=False):
             raise ValueError("macOS CMake version differs from build-server")
     for name in tool_names:
         spec = manifest["tools"][name]
-        if not sha256(spec.get("sha256")) or not spec.get("version"):
+        # gofmt has no version switch; its executable has an independent hash.
+        if not sha256(spec.get("sha256")) or (name != "gofmt" and not spec.get("version")):
             raise ValueError("missing macOS tool pin: " + name)
         if (name in ("bun", "git") and spec["version"] != server["tools"][name]["version"]
                 and (name, spec["version"]) not in PENDING_MACOS_TOOL_VERSIONS):
@@ -220,6 +263,35 @@ def validate(manifest, server, *, require_rune=False):
     clt = manifest["clt"]
     if not clt.get("version") or clt.get("package_id") != "com.apple.pkg.CLTools_Executables":
         raise ValueError("missing Command Line Tools pin")
+
+
+def go_job_smoke(tools, env):
+    # Build only this fixture, not anything from the checkout or a module proxy.
+    smoke_env = {name: env[name] for name in ("HOME", "PATH", "TMPDIR", *GO_ENVIRONMENT)}
+    smoke_env.update(GOENV="off", GOPROXY="off", GOSUMDB="off", GOWORK="off")
+    with tempfile.TemporaryDirectory(prefix="go-image-check-", dir=smoke_env["TMPDIR"]) as tmp:
+        root = Path(tmp)
+        (root / "go.mod").write_text(f"module example.invalid/motor-image-check\n\ngo {GO_SOURCE['version']}\n")
+        source = 'package main\nimport "strings"\nfunc answer() string {return strings.ToUpper("go")}\nfunc main(){println(answer())}\n'
+        test = 'package main\nimport "testing"\nfunc TestAnswer(t *testing.T){if answer() != "GO" {t.Fatal(answer())}}\n'
+        (root / "main.go").write_text(source)
+        (root / "main_test.go").write_text(test)
+        go, gofmt = (tools[name]["path"] for name in GO_TOOLS)
+        output(gofmt, "-w", "main.go", "main_test.go", env=smoke_env, cwd=root)
+        if (root / "main.go").read_text() == source:
+            raise ValueError("gofmt did not format the Go fixture")
+        output(go, "build", "-o", "image-check", ".", env=smoke_env, cwd=root, timeout=120)
+        output(go, "test", "-count=1", ".", env=smoke_env, cwd=root, timeout=120)
+
+
+def job_value(expected):
+    return str(os.cpu_count()) if expected == {"guest_processors": True} else expected
+
+
+def writable_tree(directory):
+    return os.access(directory, os.W_OK) or any(
+        os.access(root, os.W_OK) or any(os.access(Path(root) / name, os.W_OK) for name in [*dirs, *files])
+        for root, dirs, files in os.walk(directory, onerror=raise_walk_error))
 
 
 def capture(manifest, job=False):
@@ -257,8 +329,25 @@ def capture(manifest, job=False):
     tools = {}
     for name in manifest["tools"]:
         path = shutil.which(name, path=env["PATH"])
-        tools[name] = ({"path": path, "sha256": digest(path),
-                        "version": output(path, "--version", env=env).splitlines()[0]} if path else None)
+        if path is not None and name in GO_TOOLS:
+            # Measurement can run as root. Check the link before reading or
+            # running the tool, not just when comparing the finished inventory.
+            prefix = Path(PREFIX)
+            link = prefix / "bin" / name
+            if (path != str(link) or not link.is_symlink() or os.readlink(link) != "../go/bin/" + name
+                    or link.resolve(strict=True) != prefix.resolve() / "go/bin" / name):
+                raise ValueError("unexpected Go executable path: " + name)
+        row = tools[name] = {"path": path, "sha256": digest(path)} if path else None
+        if row is None:
+            continue
+        if name in GO_TOOLS:
+            row["symlink"] = os.readlink(path) if Path(path).is_symlink() else None
+        if name == "go":
+            # Measurement and sealing may run as root. Ask only for the bundled
+            # version; do not read user settings or select a project toolchain.
+            row["version"] = output(path, "version", env={"GOENV": "off", "GOTOOLCHAIN": "local", "GOWORK": "off"})
+        elif name != "gofmt":
+            row["version"] = output(path, "--version", env=env).splitlines()[0]
     stable = rustup_home / "toolchains" / ("stable-" + HOST)
     source = rustup_home / "toolchains" / manifest["stable_copy_from"]
     # Stable's cargo and rustc must be byte-identical to the pinned numbered release.
@@ -266,19 +355,33 @@ def capture(manifest, job=False):
         digest(stable / "bin" / name) == digest(source / "bin" / name) for name in ("cargo", "rustc"))
     receipt = output("/usr/sbin/pkgutil", "--pkg-info-plist", manifest["clt"]["package_id"])
     clt = plistlib.loads(receipt.encode())["pkg-version"]
-    return {
+    role_env = manifest["job_environment_by_role"]["macos"]
+    result = {
         "rustup": output(rustup, "--version", env=env).split()[1],
         "rust_default": output(rustup, "default", env=env).split()[0],
         "rust_profile": output(rustup, "show", "profile", env=env),
         "rust_toolchains": toolchains, "rust_target_payloads": payloads,
         "cargo_binaries": binaries, "tools": tools, "clt": clt,
         "stable_copied": stable_copied,
-        "rustup_writable": os.access(rustup_home, os.W_OK) or any(
-            os.access(root, os.W_OK) or any(os.access(Path(root) / name, os.W_OK) for name in [*dirs, *files])
-            for root, dirs, files in os.walk(rustup_home, onerror=raise_walk_error)),
-        "job_environment": {name: os.environ.get(name) for name in ENVIRONMENT},
+        "rustup_writable": writable_tree(rustup_home),
+        "job_environment": {name: os.environ.get(name) for name in role_env},
         "installed_manifest_sha256": manifest_digest(json.loads(Path(PREFIX + "/toolchain.json").read_text())),
     }
+    if job and "go" in manifest["tools"]:
+        root = Path(PREFIX) / "go"
+        result["go_writable"] = writable_tree(root) if root.is_dir() and not root.is_symlink() else None
+        if (result["go_writable"] is False and all(tools.get(name) for name in GO_TOOLS)
+                and tools["go"]["version"] == GO_VERSION
+                and all(name in env for name in ("HOME", "TMPDIR"))
+                and all(env.get(name) == job_value(expected) for name, expected in GO_ENVIRONMENT.items())):
+            try:
+                go_job_smoke(tools, env)
+                result["go_smoke"] = "passed"
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                result["go_smoke"] = str(error)
+                if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                    result["go_smoke"] += ": " + error.stderr.strip()
+    return result
 
 
 def raise_walk_error(error):
@@ -312,16 +415,25 @@ def differences(manifest, actual, job=False):
     for name, spec in manifest["tools"].items():
         row = actual.get("tools", {}).get(name) or {}
         for key in ("path", "version", "sha256"):
-            equal(name + " " + key, spec[key], row.get(key))
+            equal(name + " " + key, spec.get(key), row.get(key))
+        if name in GO_TOOLS:
+            equal(name + " symlink", "../go/bin/" + name, row.get("symlink"))
     equal("Command Line Tools", manifest["clt"]["version"], actual.get("clt"))
     if job:
         for name, expected in manifest["job_environment_by_role"]["macos"].items():
             observed = actual.get("job_environment", {}).get(name)
+            # The agent sets the build mount even when the sealed manifest
+            # records no Cargo target. Keep the manifest intact for its digest check.
+            if name == "CARGO_TARGET_DIR":
+                expected = BUILD_MOUNT
             if isinstance(expected, dict) and expected.get("per_job_directory"):
                 if (not observed or not Path(observed).is_absolute() or not Path(observed).is_dir()
                         or not Path(observed).name.startswith("motor-job-")):
                     errors.append("job TMPDIR is not an existing absolute per-job directory")
             else:
-                equal("job " + name, expected, observed)
+                equal("job " + name, job_value(expected), observed)
         equal("job rustup home writable", False, actual.get("rustup_writable"))
+        if "go" in manifest["tools"]:
+            equal("job Go installation writable", False, actual.get("go_writable"))
+            equal("job Go smoke (gofmt, build, test)", "passed", actual.get("go_smoke"))
     return errors

@@ -920,20 +920,25 @@ def prepared_image_digest(revision, inventory):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',',':')).encode()).hexdigest()
 
 
+def image_install_command(revision, source_image, seed_args):
+    reapply = ' --reapply-prepared-image' if source_image else ''
+    return f"sudo -n /usr/bin/python3 /srv/build/source/script/boat-image/install.py --revision {revision}{reapply}{seed_args}"
+
+
 def parity_source(job=False, gnu_test_sha256=None, cargo_seed_sha256=None):
     # Run the operator checkout's checker, not an image's possibly stale checker
     # or its build-time inventory. Every phase measures the current filesystem.
     #
     # The files travel compressed: the whole program is one argument of
     # `python3 -c`, and Linux refuses a single argument over MAX_ARG_STRLEN
-    # (128 KiB) with E2BIG. Inline, the checker and manifest outgrew that limit.
+    # (128 KiB). Base85 leaves more room before the argument gets too long.
     files = {name: (PARITY_DIR / name).read_text() for name in PARITY_FILES}
-    packed = base64.b64encode(zlib.compress(json.dumps(files).encode(), 9)).decode()
+    packed = base64.b85encode(zlib.compress(json.dumps(files).encode(), 9)).decode()
     return ("import base64, importlib.util, json, tempfile, zlib\n"
             "from pathlib import Path\n"
             "with tempfile.TemporaryDirectory() as directory:\n"
             "    root = Path(directory)\n"
-            f"    for name, content in json.loads(zlib.decompress(base64.b64decode({packed!r}))).items():\n"
+            f"    for name, content in json.loads(zlib.decompress(base64.b85decode({packed!r}))).items():\n"
             "        (root / name).write_text(content)\n"
             "    spec = importlib.util.spec_from_file_location('toolchain_parity', root / 'toolchain-parity.py')\n"
             "    parity = importlib.util.module_from_spec(spec)\n"
@@ -2436,7 +2441,8 @@ class RunnerHost:
                          ' --cargo-seed-sha256 ' + shlex.quote(self.probe.cargo_seed_sha256)
                          + ' --acknowledge-tenant-one-private-cache'
                          + self.upload_git_seed(sid, argv))
-            self.data["install"] = self.execute(sid, f"sudo -n /usr/bin/python3 /srv/build/source/script/boat-image/install.py --revision {revision}" + seed_args, timeout=max(1, int(self.probe.deadline-time.monotonic())-120))
+            self.data["install"] = self.execute(sid, image_install_command(revision, source_image, seed_args),
+                                                timeout=max(1, int(self.probe.deadline-time.monotonic())-120))
             self.execute(sid, 'rm -rf /home/user/cargo-seed.tar.gz /home/user/cargo-seed.json '
                               '/home/user/git-seed.json /home/user/git-seed')
             self.data["install_seconds"] = time.monotonic() - started

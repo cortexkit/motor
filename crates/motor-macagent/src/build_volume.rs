@@ -1326,8 +1326,9 @@ mod native {
                 self.gid,
             )?;
             check_target_link(&workspace)?;
-            let (_, cargo_home) =
+            let (share, cargo_home) =
                 open_share(&root_directory, &self.cargo_home, self.uid, self.gid)?;
+            crate::go_proxy::claim(&share, self.uid, self.gid)?;
             let parent = mount_point(&root_directory, &self.mount, self.uid, self.gid)?;
             let (disk, raw) = find_disk(self.gid)?;
             let mut steps = Steps {

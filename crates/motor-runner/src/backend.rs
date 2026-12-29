@@ -146,6 +146,13 @@ impl Prepared {
             remote: self.sandbox.as_ref().and_then(|s| s.cache_generation()),
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply_go_proxy(&self, env: &mut BTreeMap<String, String>) {
+        if let Some(sandbox) = &self.sandbox {
+            crate::isolation::set_go_proxy(env, sandbox.go_proxy());
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -182,6 +189,10 @@ pub(crate) trait IsolationLauncher: Send + Sync {
     )> {
         None
     }
+    #[cfg(target_os = "linux")]
+    fn go_proxy(&self) -> Option<&str> {
+        None
+    }
     fn launch(
         &self,
         command: &str,
@@ -205,6 +216,9 @@ impl IsolationLauncher for crate::isolation::Sandbox {
         &[crate::remote_cache::transport::Forwarder],
     )> {
         self.cache_generation()
+    }
+    fn go_proxy(&self) -> Option<&str> {
+        self.go_proxy()
     }
     fn launch(
         &self,
@@ -962,6 +976,19 @@ impl Backend for HostBackend {
                         .iter()
                         .filter_map(|path| crate::return_paths::relative(r, path).ok())
                         .collect();
+                    let mirror = trees.mirror(paths::request(r).caller_repository_root.text());
+                    let go = if network {
+                        None
+                    } else {
+                        let relative_cwd = Path::new(paths::run(r).caller_cwd.text())
+                            .strip_prefix(paths::caller_checkout(r))
+                            .map_err(|_| invalid("cwd outside caller workspace"))?;
+                        Some(crate::isolation::GoSnapshot::new(
+                            paths::host(&mirror),
+                            relative_cwd,
+                            std::time::Instant::now() + config.setup_limits.total,
+                        ))
+                    };
                     crate::isolation::Sandbox::prepare_with_dependencies(
                         s.id,
                         &trees.state,
@@ -984,6 +1011,7 @@ impl Backend for HostBackend {
                         network,
                         config.cargo_home.as_deref(),
                         &returned_paths,
+                        go,
                     )
                     // When a job ends, the engine checks whether systemd stopped its
                     // unit for exceeding the memory limit (Result=oom-kill), then
@@ -1117,6 +1145,12 @@ impl Backend for HostBackend {
             }
         }
         let env = job_environment(config, trees, s, &prepared.environment_inputs(), weight)?;
+        #[cfg(target_os = "linux")]
+        let env = {
+            let mut env = env;
+            prepared.apply_go_proxy(&mut env);
+            env
+        };
         #[cfg(target_os = "linux")]
         let fixed = paths::fixed_paths(config, r).ok().flatten();
         let job_path = |host: &std::path::Path| {
@@ -1410,6 +1444,19 @@ pub(crate) fn job_environment(
     // Sandbox::command enforces these even when the local compiler cache is off.
     #[cfg(target_os = "linux")]
     if config.isolate_jobs {
+        // A Go module may be nested or selected by go.work. Give every job the
+        // paths, but let Go itself create files as the job account. The fixed
+        // Rust target mount need not exist in a Go-only checkout.
+        let go = job_path(prepared.target).join(".go");
+        for (name, path) in [
+            ("GOCACHE", go.join("build")),
+            ("GOMODCACHE", go.join("pkg/mod")),
+            ("GOPATH", go),
+        ] {
+            env.insert(name.into(), path.to_string_lossy().into_owned());
+        }
+        env.insert("GOTOOLCHAIN".into(), "local".into());
+        env.insert("GOMAXPROCS".into(), concurrency.to_string());
         env.insert("CARGO_HOME".into(), crate::compile_cache::CARGO_HOME.into());
         crate::isolation::cargo_offline_environment(&mut env, r.network == Some(Network::Outbound));
         // The launch adds these too; keep this map the environment the job

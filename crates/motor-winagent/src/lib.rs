@@ -803,16 +803,18 @@ impl Command {
 
     /// Overlay the loaded user's Windows environment without inheriting service variables.
     /// Agent-owned values still take precedence over accepted request values.
-    /// `parallelism` fills the job and thread counts that nobody set.
+    /// Go gets the guest's processor count; `parallelism` fills unset Cargo and test counts.
     pub fn environment(
         &self,
         profile: &str,
         base: BTreeMap<String, String>,
         git_bin: &str,
+        processors: u32,
         parallelism: u32,
     ) -> io::Result<BTreeMap<String, String>> {
         self.validate()?;
         let cargo_home = format!("{profile}\\.cargo");
+        let go_home = format!("{CACHE_MOUNT}.go");
         let mut env: BTreeMap<_, _> = base
             .into_iter()
             .map(|(key, value)| (key.to_uppercase(), value))
@@ -830,6 +832,12 @@ impl Command {
             ("TEMP", format!("{profile}\\AppData\\Local\\Temp")),
             ("CARGO_NET_OFFLINE", "true".into()),
             ("BUN_INSTALL_CACHE_DIR", bun::CACHE_DIR.into()),
+            ("GOTOOLCHAIN", "local".into()),
+            ("GOPROXY", go_proxy(std::path::Path::new(&cargo_home))?),
+            ("GOCACHE", format!("{go_home}\\build")),
+            ("GOMODCACHE", format!("{go_home}\\pkg\\mod")),
+            ("GOPATH", go_home),
+            ("GOMAXPROCS", processors.to_string()),
             ("CARGO_NET_GIT_FETCH_WITH_CLI", "true".into()),
             ("GIT_CONFIG_GLOBAL", format!("{cargo_home}\\gitconfig")),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
@@ -901,21 +909,29 @@ struct GitRewrite {
     mirror: String,
 }
 
-#[cfg(any(windows, test))]
-fn local_git_file_url(path: &std::path::Path) -> io::Result<String> {
+fn go_proxy(cargo_home: &std::path::Path) -> io::Result<String> {
+    let proxy = cargo_home.join("go-proxy");
+    if std::fs::symlink_metadata(&proxy).is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta)) {
+        local_file_url(&proxy)
+    } else {
+        Ok("off".into())
+    }
+}
+
+fn local_file_url(path: &std::path::Path) -> io::Result<String> {
     let path = path
         .to_str()
-        .ok_or_else(|| invalid("Git mirror path is not UTF-8"))?
+        .ok_or_else(|| invalid("file URL path is not UTF-8"))?
         .replace('\\', "/");
     if path.starts_with("//") {
-        return Err(invalid("UNC Git mirror path is not supported"));
+        return Err(invalid("UNC file URL path is not supported"));
     }
     let absolute = if path.starts_with('/') {
         path
-    } else if path.as_bytes().get(1) == Some(&b':') {
+    } else if matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
         format!("/{path}")
     } else {
-        return Err(invalid("Git mirror path is not absolute"));
+        return Err(invalid("file URL path is not absolute"));
     };
     let mut encoded = String::with_capacity(absolute.len());
     for byte in absolute.bytes() {
@@ -1034,7 +1050,7 @@ fn git_rewrite_environment(cargo_home: &std::path::Path) -> io::Result<BTreeMap<
                 )));
             }
         }
-        let local = local_git_file_url(&mirror)?;
+        let local = local_file_url(&mirror)?;
         env.insert(
             format!("GIT_CONFIG_KEY_{index}"),
             format!("url.{local}.insteadOf"),
@@ -1579,6 +1595,67 @@ mod macos_profile_tests;
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn go_proxy_file_url_uses_absolute_drive_and_escapes_separators_in_goproxy() {
+        use std::path::Path;
+        assert_eq!(
+            local_file_url(Path::new(r"D:\Go café,#%;!\user\.cargo\go-proxy")).unwrap(),
+            "file:///D:/Go%20caf%C3%A9%2C%23%25%3B%21/user/.cargo/go-proxy"
+        );
+        assert!(local_file_url(Path::new(r"D:relative\go-proxy")).is_err());
+        assert!(local_file_url(Path::new(r"\\remote\share\go-proxy")).is_err());
+    }
+
+    #[test]
+    fn go_proxy_uses_only_a_real_directory() {
+        use std::fs;
+        let scratch = Scratch::new();
+        let cargo_home = scratch.0.join("profile #1/.cargo");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let proxy = cargo_home.join("go-proxy");
+        assert_eq!(go_proxy(&cargo_home).unwrap(), "off");
+        fs::write(&proxy, b"not a directory").unwrap();
+        assert_eq!(go_proxy(&cargo_home).unwrap(), "off");
+        fs::remove_file(&proxy).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&scratch.0, &proxy).unwrap();
+            assert_eq!(go_proxy(&cargo_home).unwrap(), "off");
+            fs::remove_file(&proxy).unwrap();
+        }
+        fs::create_dir(&proxy).unwrap();
+        let proxy_url = go_proxy(&cargo_home).unwrap();
+        assert!(proxy_url.ends_with("/profile%20%231/.cargo/go-proxy"));
+        assert_eq!(
+            url::Url::parse(&proxy_url).unwrap().to_file_path().unwrap(),
+            proxy
+        );
+        #[cfg(windows)]
+        {
+            let command = Command {
+                command: "go build ./...".into(),
+                cwd: "/workspace".into(),
+                workspace: "/workspace".into(),
+                source_commit: String::new(),
+                env: BTreeMap::from([("GoProxy".into(), "direct".into())]),
+            };
+            let (_, block) = environment::bash_launch(
+                &command,
+                cargo_home.parent().unwrap().to_str().unwrap(),
+                BTreeMap::new(),
+                r"C:\Program Files\Git\mingw64\bin",
+                4,
+                4,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                environment::parse_block(&block).unwrap()["GOPROXY"],
+                proxy_url
+            );
+        }
+    }
 
     #[test]
     fn non_cargo_workspace_needs_no_local_registry_config() {
@@ -2308,6 +2385,7 @@ mod tests {
                 base.clone(),
                 "C:\\Program Files\\Git\\ucrt64\\bin",
                 4,
+                4,
             )
             .unwrap();
         for (key, value) in base {
@@ -2340,6 +2418,7 @@ mod tests {
                 base,
                 "C:\\Program Files\\Git\\ucrt64\\bin",
                 4,
+                4,
             )
             .unwrap();
         assert_eq!(env["RUST_TEST_THREADS"], "2");
@@ -2359,6 +2438,7 @@ mod tests {
                 base,
                 "C:\\Program Files\\Git\\ucrt64\\bin",
                 8,
+                8,
             )
             .unwrap();
         assert_eq!(env["CARGO_BUILD_JOBS"], "3");
@@ -2374,6 +2454,7 @@ mod tests {
                     "C:\\Users\\motor-job",
                     base_environment(),
                     "C:\\Program Files\\Git\\ucrt64\\bin",
+                    4,
                     4,
                 )
                 .is_err()
@@ -2393,6 +2474,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
+                4,
                 4,
             )
             .unwrap();
@@ -2422,6 +2504,7 @@ mod tests {
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
                 4,
+                4,
             )
             .unwrap();
         let paths: Vec<_> = env["PATH"].split(';').collect();
@@ -2444,6 +2527,7 @@ mod tests {
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
                 4,
+                4,
             )
             .unwrap();
         assert_eq!(
@@ -2462,6 +2546,7 @@ mod tests {
                     base_environment(),
                     "C:\\Program Files\\Git\\mingw64\\bin",
                     4,
+                    4,
                 )
                 .unwrap()
                 .get("CARGO_TARGET_DIR")
@@ -2475,6 +2560,7 @@ mod tests {
                     "C:\\Users\\motor-job",
                     base_environment(),
                     "C:\\Program Files\\Git\\mingw64\\bin",
+                    4,
                     4,
                 )
                 .unwrap();

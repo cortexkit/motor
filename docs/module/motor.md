@@ -91,7 +91,9 @@ To keep jobs offline unless they request access, turn off only `/linux_jobs_onli
 ck motor run --net -- cargo fetch
 ```
 
-Turn off `/network_routing` to block all internet access. Remote Builds then refuses jobs that request it. Leaving out `--net` uses your settings. There is no flag to take a single job offline. Windows and macOS jobs are always offline.
+Turn off `/network_routing` to block internet access for build commands. Remote Builds then refuses jobs that request it. Leaving out `--net` uses your settings. There is no flag to take a single job offline. Windows and macOS commands are always offline.
+
+**Offline applies to the command.** Before it starts, the server can still download dependencies. See [Go projects](#go-projects) and [JavaScript projects](#javascript-projects).
 
 ### Tools that a build finds
 
@@ -100,13 +102,14 @@ A build can't install programs on the server: there is no `sudo` and no `apt`, a
 On Linux:
 
 - **Rust:** 1.91.0, 1.92.0, 1.96.0, 1.99.0, 1.99.1 and 1.100.0, which is the default, and `stable`, which is 1.99.0. 1.92.0 and `stable` have no Clippy and no rustfmt. Also cargo-nextest 0.9.152, wasm-bindgen 0.2.126, worker-build 0.8.7 and wasm-opt.
+- **Go:** 1.27.5, including `gofmt`.
 - **JavaScript:** Node.js 24.21.0, npm 11.19.0, pnpm 11.1.2 and Bun 1.4.4.
 - **C and C++:** GCC, Clang, LLD, CMake, GDB, pkg-config, musl and MinGW-w64 for Windows programs.
 - **Android:** OpenJDK 21, the Android SDK with platform 37.2 and build tools 37.0.0, and NDK 29.0.14206865. Overflow machines have none of these; see [Linux](#linux).
 - **Libraries with headers:** among others `libssl-dev`, `libsqlite3-dev`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libwayland-dev`, `libfontconfig-dev`, `libasound2-dev`, `libncurses-dev`, `libxml2-dev`, `liblzma-dev` and `libuv1-dev`.
 - **Others:** Git, Python 3, `ripgrep`, `rsync`, `curl`, `wget`, `zip`, `unzip`, `zstd`, `sqlite3`, `strace` and `xvfb`.
 
-On Windows: Rust 1.99.0, which is the default and `stable`, and 1.100.0. On macOS: the same Rust versions as on Linux.
+On Windows: Rust 1.99.0, which is the default and `stable`, and 1.100.0. New Windows images also include Go 1.27.5 and `gofmt`. On macOS: the same Rust versions as on Linux. The current macOS image does not include Go.
 
 If your project has a `rust-toolchain.toml`, write one of these versions there, with all three numbers:
 
@@ -118,6 +121,27 @@ channel = "1.100.0"
 `1.100` without the last number, `nightly` or a target that isn't installed can't be used: the build tries to download it and fails.
 
 If a Linux build needs a tool of your own, run it with network access, unpack the tool below `target/` and call it by its path. `target/` stays with the checkout for the next builds. For something that only this build needs, `$TMPDIR` does as well.
+
+### Go projects
+
+On images with Go, run the usual commands from the module directory:
+
+```sh
+ck motor run -- go build ./...
+ck motor run -- go test ./...
+```
+
+The build uses the installed compiler (`GOTOOLCHAIN=local`). If `go.mod` or `go.work` requires a newer version, Go reports that requirement instead of downloading a compiler.
+
+For an offline command, the server prepares public modules from the `go.mod` that applies to the starting directory, or from the modules listed in `go.work`. Start the build in that directory rather than changing directories inside the command. The server checks each module archive and its `go.mod` against the project's `go.sum` or `go.work.sum`. It makes the verified files available through a local `GOPROXY`. It does not edit your project.
+
+**Module names and versions can reach `proxy.golang.org`.** The server requests pinned requirements, including indirect ones, not every entry in `go.sum`. For workspaces and older dependencies, it also follows requirements in verified `go.mod` files. For example, `go mod verify` can need an older version's `go.mod` even when the build does not need its source archive. The server fetches that file only if the project has its checksum.
+
+The server cannot tell from a name alone whether a repository is private. It does not receive your computer's `GOPRIVATE` or `GONOPROXY` settings. To avoid these requests, include the required source and `vendor/modules.txt` beside the active `go.mod` or, for a workspace, beside `go.work`. The server does not sign in to private registries.
+
+If the server cannot verify a dependency, it leaves it out and shows a warning. A build that needs it can still use a cached copy. If the cache is empty, check the module and checksum files on your computer and include any missing entries before you submit the build again.
+
+Go keeps compiled packages and downloaded modules under `target/.go` on the build machine. Another build can reuse them if it gets the same checkout copy. A different machine or a cleared build folder can start with an empty cache. To see the paths in a build, run `go env GOCACHE GOMODCACHE`.
 
 ### JavaScript projects
 

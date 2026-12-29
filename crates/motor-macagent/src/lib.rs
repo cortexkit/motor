@@ -5,6 +5,8 @@ use std::io::{self, Read};
 #[cfg(unix)]
 pub mod build_volume;
 #[cfg(unix)]
+mod go_proxy;
+#[cfg(unix)]
 pub mod mounts;
 
 pub const VSOCK_PORT: u32 = 5000;
@@ -160,8 +162,22 @@ mod execution {
         command: &motor_winagent::Command,
         tmpdir: &Path,
         cargo_home: &Path,
-    ) -> BTreeMap<String, String> {
+    ) -> io::Result<BTreeMap<String, String>> {
         let mut env = job_environment(&command.env, tmpdir, cargo_home);
+        // Keep Go's writable state on the attached private build volume, and
+        // use the installed toolchain rather than downloading a replacement.
+        let go = format!("{}/.go", motor_macvm::BUILD_MOUNT);
+        env.extend([
+            ("GOTOOLCHAIN".into(), "local".into()),
+            ("GOPROXY".into(), crate::go_proxy::value(cargo_home).into()),
+            ("GOCACHE".into(), format!("{go}/build")),
+            ("GOMODCACHE".into(), format!("{go}/pkg/mod")),
+            ("GOPATH".into(), go),
+            (
+                "GOMAXPROCS".into(),
+                std::thread::available_parallelism()?.get().to_string(),
+            ),
+        ]);
         env.insert(
             "CK_REMOTE_SOURCE_COMMIT".into(),
             command.source_commit.clone(),
@@ -174,7 +190,7 @@ mod execution {
         {
             env.insert("CK_REMOTE_SOURCE_CLEAN".into(), clean.clone());
         }
-        env
+        Ok(env)
     }
 
     #[derive(Clone, Copy)]
@@ -964,7 +980,7 @@ mod execution {
                 &command,
                 tmpdir.path(),
                 &settings.cargo_home,
-            ))
+            )?)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1367,6 +1383,20 @@ mod execution {
             env: BTreeMap<String, String>,
             build: impl FnOnce(&Path) -> Option<Box<dyn crate::build_volume::BuildVolume>>,
         ) -> Fixture {
+            launch_with_cargo_home(command, suppress_kill, fail_notes, env, build, |_| {
+                CARGO_HOME.into()
+            })
+            .await
+        }
+
+        async fn launch_with_cargo_home(
+            command: &str,
+            suppress_kill: bool,
+            fail_notes: bool,
+            env: BTreeMap<String, String>,
+            build: impl FnOnce(&Path) -> Option<Box<dyn crate::build_volume::BuildVolume>>,
+            cargo_home: impl FnOnce(&Path) -> PathBuf,
+        ) -> Fixture {
             let root = cortexkit_test_support::scratch_root();
             std::fs::create_dir_all(&root).unwrap();
             let directory = tempfile::tempdir_in(root).unwrap();
@@ -1377,7 +1407,7 @@ mod execution {
             });
             let settings = Settings {
                 shell: "/bin/bash".into(),
-                cargo_home: CARGO_HOME.into(),
+                cargo_home: cargo_home(directory.path()),
                 temporary_root: directory.path().into(),
                 scope: scope.clone(),
                 build: build(directory.path()),
@@ -1510,7 +1540,8 @@ mod execution {
                     &command,
                     Path::new("/fresh/job/tmp"),
                     Path::new(CARGO_HOME),
-                );
+                )
+                .unwrap();
                 assert_eq!(env["CK_REMOTE_SOURCE_COMMIT"], command.source_commit);
                 assert_eq!(
                     env.get("CK_REMOTE_SOURCE_CLEAN").map(String::as_str),
@@ -1520,8 +1551,91 @@ mod execution {
             }
             command.env.remove("CK_REMOTE_SOURCE_CLEAN");
             let env =
-                command_environment(&command, Path::new("/fresh/job/tmp"), Path::new(CARGO_HOME));
+                command_environment(&command, Path::new("/fresh/job/tmp"), Path::new(CARGO_HOME))
+                    .unwrap();
             assert!(!env.contains_key("CK_REMOTE_SOURCE_CLEAN"));
+        }
+
+        #[tokio::test]
+        async fn job_command_pins_go_toolchain_cache_paths_and_guest_processors() {
+            let mut fixture = launch_with(
+                r#"printf '%s\n' "$GOTOOLCHAIN" "$GOPATH" "$GOCACHE" "$GOMODCACHE" "$GOMAXPROCS""#,
+                false,
+                false,
+                [
+                    "GOTOOLCHAIN",
+                    "GOPATH",
+                    "GOCACHE",
+                    "GOMODCACHE",
+                    "GOMAXPROCS",
+                ]
+                .into_iter()
+                .map(|name| (name.into(), "caller-value".into()))
+                .collect(),
+                |_| None,
+            )
+            .await;
+            assert_eq!(
+                host_receive(&mut fixture.host).await.unwrap(),
+                Some(Frame::Started {})
+            );
+            let (stdout, _, status) = collect(&mut fixture).await;
+            assert_eq!(status, Frame::exit(0));
+            let processors = std::thread::available_parallelism().unwrap().get();
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                format!(
+                    "local\n/private/var/motor/build/.go\n/private/var/motor/build/.go/build\n/private/var/motor/build/.go/pkg/mod\n{processors}\n"
+                )
+            );
+        }
+
+        #[tokio::test]
+        async fn job_command_uses_only_a_real_go_proxy_directory_and_default_sum_verification() {
+            use std::{fs, os::unix::fs::symlink};
+
+            for kind in ["directory", "absent", "link", "file"] {
+                let mut fixture = launch_with_cargo_home(
+                    r#"printf '%s\n' "$GOPROXY" "${GOSUMDB-unset}" "${GONOSUMDB-unset}" "${GOPRIVATE-unset}" "${GOAUTH-unset}""#,
+                    false,
+                    false,
+                    ["GOPROXY", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOAUTH"]
+                        .into_iter()
+                        .map(|name| (name.into(), "caller-value".into()))
+                        .collect(),
+                    |_| None,
+                    |root| {
+                        let cargo_home = root.join("cargo-home");
+                        fs::create_dir(&cargo_home).unwrap();
+                        let proxy = cargo_home.join("go-proxy");
+                        match kind {
+                            "directory" => fs::create_dir(proxy).unwrap(),
+                            "link" => symlink(root, proxy).unwrap(),
+                            "file" => fs::write(proxy, b"not a directory").unwrap(),
+                            "absent" => {}
+                            _ => unreachable!(),
+                        }
+                        cargo_home
+                    },
+                )
+                .await;
+                assert_eq!(
+                    host_receive(&mut fixture.host).await.unwrap(),
+                    Some(Frame::Started {})
+                );
+                let (stdout, stderr, status) = collect(&mut fixture).await;
+                let expected = if kind == "directory" {
+                    "file:///opt/motor/job/cargo-home/go-proxy"
+                } else {
+                    "off"
+                };
+                assert_eq!(
+                    stdout,
+                    format!("{expected}\nunset\nunset\nunset\nunset\n").as_bytes()
+                );
+                assert!(stderr.is_empty());
+                assert_eq!(status, Frame::exit(0));
+            }
         }
 
         #[tokio::test]
