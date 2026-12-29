@@ -1,6 +1,6 @@
 use super::{
     placement::{Finish, FinishReply},
-    Client, Error,
+    AdmissionBinding, AdmissionRelease, Client, Error,
 };
 use crate::storage::Storage;
 use motor_protocol::{TerminalRecord, Uuid};
@@ -12,35 +12,51 @@ enum Reply {
     Lost,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReleaseStatus {
-    UnconfirmedRefusal,
-    RecordedRefusal,
-    FollowCurrent,
-}
-
 impl Client {
     pub(crate) async fn release_stored(&self, id: Uuid, storage: &Storage) -> Result<(), Error> {
-        self.release_stored_inner(id, storage, false, None)
-            .await
-            .map(|_| ())
+        self.release_stored_inner(id, storage, false).await
     }
 
     /// Recovery has ended the submission, so successful release can publish a terminal.
     pub(crate) async fn release_unused(&self, id: Uuid, storage: &Storage) -> Result<(), Error> {
-        self.release_stored_inner(id, storage, true, None)
-            .await
-            .map(|_| ())
+        self.release_stored_inner(id, storage, true).await
     }
 
     pub(crate) async fn release_refused_run(
         &self,
+        binding: &AdmissionBinding,
         terminal: &TerminalRecord,
         code: &str,
         storage: &Storage,
-    ) -> Result<ReleaseStatus, Error> {
-        self.release_stored_inner(terminal.job_id, storage, false, Some((terminal, code)))
-            .await
+    ) -> std::io::Result<bool> {
+        let id = terminal.job_id;
+        let _finish = storage.lock_finish(id).await;
+        let Some(job) = storage.job(id) else {
+            return Ok(false);
+        };
+        let Some(current) = job
+            .hosted_route_ref()
+            .filter(|route| binding.matches(id, route))
+        else {
+            return Ok(false);
+        };
+        let release = if current.finish_done || job.admission_refusal_conflicts(current) {
+            AdmissionRelease::Unconfirmed
+        } else {
+            let result = self.release(id).await;
+            tracing::info!(job_id = %id, result = result.err().map_or("released", |e| e.code()),
+                run_sent = true, "hosted release");
+            match result {
+                Ok(()) => AdmissionRelease::Confirmed,
+                // An already-ended response settles the booking without proving
+                // that the broker released it in response to us.
+                Err(Error::Released | Error::Finished) => AdmissionRelease::AlreadyEnded,
+                Err(Error::Admitted) => AdmissionRelease::Admitted,
+                Err(_) => AdmissionRelease::Unconfirmed,
+            }
+        };
+        // A terminal or a new binding may have arrived while release was in flight.
+        storage.record_admission_refusal(binding, release, terminal, code)
     }
 
     async fn release_stored_inner(
@@ -48,24 +64,16 @@ impl Client {
         id: Uuid,
         storage: &Storage,
         retire_unstarted: bool,
-        refusal: Option<(&TerminalRecord, &str)>,
-    ) -> Result<ReleaseStatus, Error> {
+    ) -> Result<(), Error> {
         let _finish = storage.lock_finish(id).await;
         if storage
             .job(id)
             .and_then(|j| j.hosted)
             .is_some_and(|s| s.finish_done)
         {
-            return Ok(ReleaseStatus::UnconfirmedRefusal);
+            return Ok(());
         }
         let result = self.release(id).await;
-        // An already-ended response allows ordinary settlement, but does not
-        // confirm that the broker released this booking in response to us.
-        if let Some((terminal, code)) = refusal.filter(|_| result.is_ok()) {
-            return storage
-                .record_released_refusal(&self.route, terminal, code)
-                .map_err(|_| Error::Broker);
-        }
         if result.is_ok() || matches!(result, Err(Error::Released | Error::Finished)) {
             storage
                 .hosted_settlement_update(id, retire_unstarted, |s| {
@@ -79,7 +87,7 @@ impl Client {
                 .confirm_hosted_ended_before_run(id)
                 .map_err(|_| Error::Broker)?;
         }
-        result.map(|()| ReleaseStatus::UnconfirmedRefusal)
+        result
     }
 
     pub(crate) async fn finish(

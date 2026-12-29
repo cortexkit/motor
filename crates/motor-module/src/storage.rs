@@ -336,10 +336,29 @@ impl Job {
     }
 
     fn record_placement_terminal(&mut self, terminal: TerminalRecord) {
+        self.record_local_terminal(terminal);
+        self.pending_cancel = false;
+    }
+
+    fn record_local_terminal(&mut self, terminal: TerminalRecord) {
         self.resume = None;
         self.local_terminal = Some(terminal);
-        self.pending_cancel = false;
         self.terminal_observed_at_ms.get_or_insert_with(now_ms);
+    }
+
+    pub(crate) fn admission_refusal_conflicts(
+        &self,
+        hosted: &crate::hosted::HostedJobState,
+    ) -> bool {
+        hosted.has_real_terminal()
+            || hosted.started_at_ms.is_some()
+            || hosted.pending_finish.is_some()
+            || self.local_terminal.is_some()
+            || self.remote_terminal.is_some()
+            || self
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.accepted.is_some())
     }
     /// A job resubmitted to the build server retains its old hosted booking for
     /// cleanup. Pending cancellation belongs to the replacement command, not
@@ -833,57 +852,62 @@ impl Storage {
         })
     }
 
-    pub(crate) fn record_released_refusal(
+    pub(crate) fn record_admission_refusal(
         &self,
-        released: &crate::hosted::HostedJobState,
+        binding: &crate::hosted::AdmissionBinding,
+        release: crate::hosted::AdmissionRelease,
         terminal: &TerminalRecord,
         code: &str,
-    ) -> io::Result<crate::hosted::ReleaseStatus> {
-        use crate::hosted::ReleaseStatus;
+    ) -> io::Result<bool> {
+        use crate::hosted::AdmissionRelease;
         let id = terminal.job_id;
-        let mut status = ReleaseStatus::FollowCurrent;
+        let mut recorded = false;
         self.update(|s| {
             let Some(job) = s.jobs.get_mut(&id) else {
                 return;
             };
-            let Some(hosted) = job.hosted_route_ref().filter(|hosted| {
-                hosted.runner_id(id) == released.runner_id(id)
-                    && hosted.placement == released.placement
-                    && hosted.endpoint == released.endpoint
-                    && hosted.endpoint_spki_sha256 == released.endpoint_spki_sha256
-                    && hosted.placement.as_ref().is_some_and(|p| !p.is_overflow())
-                    && hosted.run_sent()
-            }) else {
+            let Some(hosted) = job
+                .hosted_route_ref()
+                .filter(|route| binding.matches(id, route))
+            else {
                 return;
             };
-            if hosted.finish_done {
-                status = ReleaseStatus::UnconfirmedRefusal;
+            let conflicts = job.admission_refusal_conflicts(hosted)
+                || matches!(release, AdmissionRelease::Admitted);
+            let confirmed = !hosted.finish_done && matches!(release, AdmissionRelease::Confirmed);
+            let finish = !hosted.finish_done
+                && matches!(
+                    release,
+                    AdmissionRelease::Confirmed | AdmissionRelease::AlreadyEnded
+                );
+            if conflicts && !finish {
                 return;
             }
-            let can_record = !hosted.has_real_terminal()
-                && hosted.started_at_ms.is_none()
-                && hosted.pending_finish.is_none()
-                && job.local_terminal.is_none()
-                && job.remote_terminal.is_none();
             let job = Arc::make_mut(job);
             let hosted = job.hosted.as_mut().unwrap();
-            hosted.finish_done = true;
-            if !can_record {
+            if finish {
+                hosted.finish_done = true;
+            }
+            if conflicts {
                 return;
             }
-            // The matching Run was refused before admission, so there is no
-            // output to replay or usage to wait for after confirmed release.
-            hosted.terminal = Some(terminal.clone());
-            hosted.replay_end_seq = Some(0);
             hosted.hosted_no_fallback = true;
             hosted.hosted_code = Some(code.to_owned());
-            if hosted.billing == crate::BillingStatus::Pending {
-                hosted.billing = crate::BillingStatus::Unavailable;
+            if confirmed {
+                // The matching Run was refused before admission, so there is no
+                // output to replay or usage to wait for after confirmed release.
+                hosted.terminal = Some(terminal.clone());
+                hosted.replay_end_seq = Some(0);
+                if hosted.billing == crate::BillingStatus::Pending {
+                    hosted.billing = crate::BillingStatus::Unavailable;
+                }
+                job.record_placement_terminal(terminal.clone());
+            } else {
+                job.record_local_terminal(terminal.clone());
             }
-            job.record_placement_terminal(terminal.clone());
-            status = ReleaseStatus::RecordedRefusal;
+            recorded = true;
         })?;
-        Ok(status)
+        Ok(recorded)
     }
 
     pub(crate) fn record_hosted_settlement_terminal(&self, id: Uuid) -> io::Result<()> {
@@ -1675,9 +1699,7 @@ impl Storage {
         let id = t.job_id;
         self.update(|s| {
             let job = Arc::make_mut(s.jobs.entry(id).or_default());
-            job.local_terminal = Some(t);
-            job.resume = None;
-            job.terminal_observed_at_ms.get_or_insert(now_ms());
+            job.record_local_terminal(t);
         })
     }
     pub(crate) fn remote_terminal(&self, terminal: TerminalRecord) -> io::Result<()> {

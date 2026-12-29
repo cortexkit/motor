@@ -3,6 +3,7 @@ use crate::hosted::RunDelivery;
 
 #[test]
 fn released_refusal_is_one_journal_write_for_the_current_booking_only() {
+    use crate::hosted::{AdmissionBinding, AdmissionRelease};
     use std::sync::atomic::Ordering;
 
     let scratch = cortexkit_test_support::ScratchDir::new("released-run-refusal");
@@ -34,19 +35,30 @@ fn released_refusal_is_one_journal_write_for_the_current_booking_only() {
         )
         .with_ran(Ran::None)
     };
+    let record = |id, release| {
+        storage
+            .record_admission_refusal(
+                &AdmissionBinding {
+                    runner_id: id,
+                    placement: route.placement.clone().unwrap(),
+                    endpoint: None,
+                    endpoint_spki_sha256: None,
+                },
+                release,
+                &refuse(id),
+                "runner_draining",
+            )
+            .unwrap()
+    };
     let refused = refuse(create());
     let before = storage.write_count.load(Ordering::SeqCst);
-    storage
-        .record_released_refusal(&route, &refused, "runner_draining")
-        .unwrap();
+    assert!(record(refused.job_id, AdmissionRelease::Confirmed));
     assert_eq!(storage.write_count.load(Ordering::SeqCst), before + 1);
 
     let ended = create();
     let observed = TerminalRecord::new(ended, Outcome::Exit { code: 23 }, 0, 0, 0);
     storage.hosted_terminal(ended, observed.clone()).unwrap();
-    storage
-        .record_released_refusal(&route, &refuse(ended), "runner_draining")
-        .unwrap();
+    assert!(!record(ended, AdmissionRelease::Confirmed));
 
     let moved = create();
     storage
@@ -54,9 +66,22 @@ fn released_refusal_is_one_journal_write_for_the_current_booking_only() {
             hosted.placement.as_mut().unwrap().host = "next-runner".into();
         })
         .unwrap();
+    assert!(!record(moved, AdmissionRelease::AlreadyEnded));
+
+    let admitted = create();
     storage
-        .record_released_refusal(&route, &refuse(moved), "runner_draining")
+        .record_submission(
+            admitted,
+            crate::motor::submission_key::KeyRecord {
+                principal: "reserved:test".into(),
+                key: "caller:admission-0001".into(),
+                digest: "digest".into(),
+                run_sent: true,
+                accepted: Some(motor_protocol::Accepted::new(admitted, 0)),
+            },
+        )
         .unwrap();
+    assert!(!record(admitted, AdmissionRelease::Unconfirmed));
     drop(storage);
 
     let reopened = Storage::open(&scratch).unwrap();
@@ -78,6 +103,11 @@ fn released_refusal_is_one_journal_write_for_the_current_booking_only() {
     let hosted = job.hosted_route().unwrap();
     assert!(!hosted.finish_done);
     assert!(hosted.terminal.is_none());
+
+    let job = reopened.job(admitted).unwrap();
+    assert!(job.local_terminal.is_none());
+    assert!(job.hosted_route().unwrap().terminal.is_none());
+    assert!(job.submission.unwrap().accepted.is_some());
 }
 
 #[test]

@@ -5,7 +5,6 @@ pub(crate) mod check;
 mod client_info;
 pub(crate) mod fence_probe;
 mod finish;
-pub(crate) use finish::ReleaseStatus;
 pub(crate) mod first;
 mod lease_wait;
 pub(crate) mod outage;
@@ -147,6 +146,47 @@ impl RunDelivery {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bool(self.is_sent())
     }
+}
+
+pub(crate) struct AdmissionBinding {
+    pub(crate) runner_id: Uuid,
+    pub(crate) placement: Placement,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) endpoint_spki_sha256: Option<String>,
+}
+
+pub(crate) enum AdmissionRelease {
+    Confirmed,
+    AlreadyEnded,
+    Unconfirmed,
+    Admitted,
+}
+
+impl AdmissionBinding {
+    pub(crate) fn from_lease(runner_id: Uuid, lease: &Lease) -> Self {
+        Self {
+            runner_id,
+            placement: lease.placement.clone(),
+            endpoint: Some(lease_endpoint(lease).to_owned()),
+            endpoint_spki_sha256: Some(lease.endpoint_spki_sha256.clone()),
+        }
+    }
+
+    pub(crate) fn matches(&self, id: Uuid, route: &HostedJobState) -> bool {
+        !self.placement.is_overflow()
+            && route.run_sent()
+            && route.runner_id(id) == self.runner_id
+            && route.placement.as_ref() == Some(&self.placement)
+            && route.endpoint == self.endpoint
+            && route.endpoint_spki_sha256 == self.endpoint_spki_sha256
+    }
+}
+
+fn lease_endpoint(lease: &Lease) -> &str {
+    lease
+        .ssh
+        .as_ref()
+        .map_or(&lease.endpoint, |ssh| &ssh.endpoint)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,12 +598,7 @@ impl HostedJobState {
     }
     pub(crate) fn lease(&mut self, lease: &Lease) {
         self.placement = Some(lease.placement.clone());
-        self.endpoint = Some(
-            lease
-                .ssh
-                .as_ref()
-                .map_or_else(|| lease.endpoint.clone(), |ssh| ssh.endpoint.clone()),
-        );
+        self.endpoint = Some(lease_endpoint(lease).to_owned());
         self.endpoint_spki_sha256 = Some(lease.endpoint_spki_sha256.clone());
         self.max_runtime_s = Some(lease.max_s);
     }

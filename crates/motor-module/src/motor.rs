@@ -948,7 +948,7 @@ impl Motor {
         &self,
         mut terminal: TerminalRecord,
         runner_code: Option<String>,
-        admission_binding: Option<(Uuid, motor_lease::Placement)>,
+        admission_binding: Option<crate::hosted::AdmissionBinding>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
     ) -> io::Result<()> {
         let id = terminal.job_id;
@@ -958,19 +958,26 @@ impl Motor {
             tracing::warn!(job_id = %id, step = "refused_before_start", ?reason,
                 cause = detail.as_deref().unwrap_or("no refusal detail"), "hosted job stopped");
         }
+        if let (Some(binding), Some(code)) = (admission_binding, runner_code.as_deref()) {
+            terminal.refusal_detail = detail.map(bounded_detail);
+            if let Some(state) = self
+                .hosted_state(id)
+                .filter(|route| binding.matches(id, route))
+            {
+                if self
+                    .hosted_client(state)
+                    .release_refused_run(&binding, &terminal, code, &self.storage)
+                    .await?
+                {
+                    return emit(tx, StreamRecord::Terminal(terminal)).await;
+                }
+            }
+            let (_, wake) = watch::channel(false);
+            return self.follow(id, 0, None, tx, wake).await;
+        }
         let runner_refusal = runner_code.is_some();
         let detail = if self.hosted_state(id).is_some() {
             if let Some(state) = self.hosted_state(id).filter(|s| s.booked_or_attempted()) {
-                if admission_binding
-                    .as_ref()
-                    .is_some_and(|(runner, placement)| {
-                        *runner != state.runner_id(id)
-                            || state.placement.as_ref() != Some(placement)
-                    })
-                {
-                    let (_, wake) = watch::channel(false);
-                    return self.follow(id, 0, None, tx, wake).await;
-                }
                 let boat = state.placement.as_ref().is_some_and(|p| p.is_overflow());
                 // This refuses a hosted job before or after its Run frame. Before
                 // the Run frame reaches a runner the job cannot have started, so
@@ -986,32 +993,12 @@ impl Motor {
                     return self.lost_sandbox(id, tx).await;
                 }
                 if !boat {
-                    use crate::hosted::ReleaseStatus;
-                    let client = self.hosted_client(state.clone());
-                    let mut refused = terminal.clone();
-                    let released = if let Some(code) = runner_code
-                        .as_deref()
-                        .filter(|_| admission_binding.is_some())
-                    {
-                        refused.refusal_detail = detail.clone().map(bounded_detail);
-                        client
-                            .release_refused_run(&refused, code, &self.storage)
-                            .await
-                    } else {
-                        client
-                            .release_stored(id, &self.storage)
-                            .await
-                            .map(|()| ReleaseStatus::UnconfirmedRefusal)
-                    };
+                    let released = self
+                        .hosted_client(state.clone())
+                        .release_stored(id, &self.storage)
+                        .await;
                     tracing::info!(job_id = %id, result = released.err().map_or("released", |e| e.code()),
                         run_sent = state.run_sent(), "hosted release");
-                    if released == Ok(ReleaseStatus::RecordedRefusal) {
-                        return emit(tx, StreamRecord::Terminal(refused)).await;
-                    }
-                    if released == Ok(ReleaseStatus::FollowCurrent) {
-                        let (_, wake) = watch::channel(false);
-                        return self.follow(id, 0, None, tx, wake).await;
-                    }
                     if released == Err(crate::hosted::Error::Admitted) {
                         if state.run_sent()
                             || (!state.capacity_routed() && state.placement.is_some())
@@ -1348,7 +1335,7 @@ impl Motor {
                     .with_cancellation(id, self.storage.clone(), wake.clone())
             });
             let mut registered_host = false;
-            let mut first_party_placement = None;
+            let mut first_party_binding = None;
             // Without a lease nothing limits the time until Run.
             let mut time_to_wait = Duration::from_secs(60 * 60);
             let mut time_to_run = time_to_wait;
@@ -1372,7 +1359,9 @@ impl Motor {
                         time_to_run = crate::hosted::time_to_run(&lease);
                         registered_host = !lease.is_overflow();
                         if registered_host {
-                            first_party_placement = Some(lease.placement.clone());
+                            first_party_binding = Uuid::parse_str(&lease.job_id)
+                                .ok()
+                                .map(|id| crate::hosted::AdmissionBinding::from_lease(id, &lease));
                         }
                         caller_placement = if self
                             .storage
@@ -1836,12 +1825,11 @@ impl Motor {
                     .map_err(|error| io::Error::other(error.detail()))?;
                 continue;
             }
-            let admission_binding = first_party_placement
-                .filter(|_| {
-                    matches!(&admission, Ok(Incoming::Frame(Frame::Refusal(refusal)))
+            let admission_binding = first_party_binding.filter(|binding| {
+                binding.runner_id == runner_id
+                    && matches!(&admission, Ok(Incoming::Frame(Frame::Refusal(refusal)))
                     if refusal.job_id == Some(runner_id) && refusal.transfer_id.is_none())
-                })
-                .map(|placement| (runner_id, placement));
+            });
             break (admission, channel, upload, admission_binding);
         };
         match admission {

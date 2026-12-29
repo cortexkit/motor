@@ -317,6 +317,70 @@ async fn unconfirmed_release_does_not_publish_macos_admission_refusal_as_hosted_
 }
 
 #[tokio::test]
+async fn admission_refusal_keeps_the_result_recorded_before_the_release_shortcut_or_error() {
+    for in_flight in [false, true] {
+        let h = Harness::new(Behavior::RefuseFirstRun("runner_draining")).await;
+        h.run_gate.send_replace(in_flight);
+        h.release_reply_gate.send_replace(false);
+        h.release_replies.lock().unwrap().push_back((
+            503,
+            serde_json::json!({"error": "internal_failure"}),
+            "",
+        ));
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let stream = motor.run(request(&repo)).unwrap();
+        let id = stream.job_id;
+        let release = format!("/v1/leases/{id}/release");
+        if in_flight {
+            until("the pending release request", || {
+                h.requests.lock().unwrap().contains(&release)
+            })
+            .await;
+        } else {
+            until("the held Run reply", || h.runs.load(Ordering::SeqCst) == 1).await;
+        }
+
+        let result = TerminalRecord::new(id, Outcome::Exit { code: 23 }, 0, 0, 0);
+        motor
+            .storage
+            .hosted_terminal_with_sequence(id, result.clone(), Some(0))
+            .unwrap();
+        motor
+            .storage
+            .hosted_update(id, |route| {
+                route.finish_done = !in_flight;
+                route.billing = crate::BillingStatus::Unavailable;
+            })
+            .unwrap();
+        h.run_gate.send_replace(true);
+        h.release_reply_gate.send_replace(true);
+
+        assert_eq!(
+            terminal(stream).await,
+            result,
+            "release pending: {in_flight}"
+        );
+        let job = motor.storage.job(id).unwrap();
+        assert!(job.local_terminal.is_none());
+        let route = job.hosted_route().unwrap();
+        assert_eq!(route.terminal.as_ref(), Some(&result));
+        assert_eq!(route.hosted_code, None);
+        motor.close().await;
+        let mut expected = vec!["/v1/leases"];
+        if in_flight {
+            expected.push(&release);
+        }
+        assert_eq!(h.requests.lock().unwrap().as_slice(), expected);
+    }
+}
+
+#[tokio::test]
 async fn native_runner_refusal_redacts_both_names_from_stream_and_status() {
     let h = Harness::with_host(
         Behavior::RefuseRun(
