@@ -832,6 +832,60 @@ impl Storage {
             }
         })
     }
+
+    pub(crate) fn record_released_refusal(
+        &self,
+        released: &crate::hosted::HostedJobState,
+        terminal: &TerminalRecord,
+        code: &str,
+    ) -> io::Result<crate::hosted::ReleaseStatus> {
+        use crate::hosted::ReleaseStatus;
+        let id = terminal.job_id;
+        let mut status = ReleaseStatus::FollowCurrent;
+        self.update(|s| {
+            let Some(job) = s.jobs.get_mut(&id) else {
+                return;
+            };
+            let Some(hosted) = job.hosted_route_ref().filter(|hosted| {
+                hosted.runner_id(id) == released.runner_id(id)
+                    && hosted.placement == released.placement
+                    && hosted.endpoint == released.endpoint
+                    && hosted.endpoint_spki_sha256 == released.endpoint_spki_sha256
+                    && hosted.placement.as_ref().is_some_and(|p| !p.is_overflow())
+                    && hosted.run_sent()
+            }) else {
+                return;
+            };
+            if hosted.finish_done {
+                status = ReleaseStatus::UnconfirmedRefusal;
+                return;
+            }
+            let can_record = !hosted.has_real_terminal()
+                && hosted.started_at_ms.is_none()
+                && hosted.pending_finish.is_none()
+                && job.local_terminal.is_none()
+                && job.remote_terminal.is_none();
+            let job = Arc::make_mut(job);
+            let hosted = job.hosted.as_mut().unwrap();
+            hosted.finish_done = true;
+            if !can_record {
+                return;
+            }
+            // The matching Run was refused before admission, so there is no
+            // output to replay or usage to wait for after confirmed release.
+            hosted.terminal = Some(terminal.clone());
+            hosted.replay_end_seq = Some(0);
+            hosted.hosted_no_fallback = true;
+            hosted.hosted_code = Some(code.to_owned());
+            if hosted.billing == crate::BillingStatus::Pending {
+                hosted.billing = crate::BillingStatus::Unavailable;
+            }
+            job.record_placement_terminal(terminal.clone());
+            status = ReleaseStatus::RecordedRefusal;
+        })?;
+        Ok(status)
+    }
+
     pub(crate) fn record_hosted_settlement_terminal(&self, id: Uuid) -> io::Result<()> {
         self.update_when(
             |s| {

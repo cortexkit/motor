@@ -184,6 +184,139 @@ async fn broker_placement_hides_native_host_names_but_preserves_linux() {
 }
 
 #[tokio::test]
+async fn released_macos_admission_refusal_survives_reopen_without_reattach() {
+    let h = Harness::new(Behavior::RefuseRun(
+        "runner_draining",
+        Some("runner is draining for maintenance"),
+        Some(5000),
+    ))
+    .await;
+    h.release_reply_gate.send_replace(false);
+    let (scratch, repo) = committed_repo();
+    let root = scratch.0.join("state");
+    let open = || test_motor(h.config(), &root, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
+    let motor = open();
+    let stream = motor.run(request(&repo)).unwrap();
+    let id = stream.job_id;
+    let release = format!("/v1/leases/{id}/release");
+    until("the broker release request", || {
+        h.requests.lock().unwrap().contains(&release)
+    })
+    .await;
+    let job = motor.storage.job(id).unwrap();
+    assert!(job.local_terminal.is_none());
+    let hosted = job.hosted_route().unwrap();
+    assert!(hosted.run_sent());
+    assert!(!hosted.finish_done);
+    assert!(hosted.terminal.is_none());
+
+    let mut stopped = motor.hosted_result_stopped_for_test(id);
+    h.release_reply_gate.send_replace(true);
+    let refusal = terminal(stream).await;
+    assert_eq!(
+        refusal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::RunnerDraining,
+        }
+    );
+    assert_eq!(refusal.ran, Some(Ran::None));
+    assert_eq!(refusal.retry_after_ms, Some(5000));
+    assert_eq!(
+        refusal.refusal_detail.as_deref(),
+        Some("runner is draining for maintenance")
+    );
+
+    let check_stored = |motor: &Motor| {
+        let job = motor.storage.job(id).unwrap();
+        assert_eq!(job.local_terminal.as_ref(), Some(&refusal));
+        assert!(job.hosted_complete());
+        let hosted = job.hosted_route().unwrap();
+        assert!(hosted.run_sent());
+        assert!(hosted.finish_done);
+        assert_eq!(hosted.terminal.as_ref(), Some(&refusal));
+        assert_eq!(hosted.billing, crate::BillingStatus::Unavailable);
+        assert_eq!(hosted.billed_vcpu_ms, None);
+    };
+    check_stored(&motor);
+    stopped.wait_for(|done| *done).await.unwrap();
+    motor.close().await;
+
+    let motor = open();
+    check_stored(&motor);
+    let status = motor.job_status(id).await.unwrap();
+    assert_eq!(status.state, "terminal");
+    assert_eq!(status.terminal.as_ref(), Some(&refusal));
+    let attached = motor.attach(AttachRequest::new(id, 0)).unwrap();
+    assert_eq!(terminal(attached).await, refusal);
+    motor.close().await;
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.requests.lock().unwrap().as_slice(),
+        ["/v1/leases", &release]
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_release_does_not_publish_macos_admission_refusal_as_hosted_result() {
+    for (http, code, finish_done) in [
+        (409, "job_released", true),
+        (503, "internal_failure", false),
+    ] {
+        let h = Harness::new(Behavior::RefuseRun("runner_draining", None, Some(5000))).await;
+        h.release_replies
+            .lock()
+            .unwrap()
+            .push_back((http, serde_json::json!({"error": code}), ""));
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let id = Uuid::now_v7();
+        motor.storage.create(id, 30, None, None, false).unwrap();
+        motor.storage.hosted_route(id, h.route.clone()).unwrap();
+        let path = repo.to_str().unwrap();
+        let snapshots = Arc::new(
+            Snapshots::build(&motor.config, path, path, &[], &scratch.0, id, None).unwrap(),
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_wake, wake) = watch::channel(false);
+        // Drive Run without the background task that could reattach and change the stored result.
+        assert!(!motor
+            .run_snapshot(
+                id,
+                (request(&repo), crate::ReturnOptions::default()),
+                Vec::new(),
+                30,
+                snapshots,
+                &tx,
+                wake,
+            )
+            .await
+            .unwrap());
+        let StreamRecord::Terminal(refusal) = rx.try_recv().unwrap().unwrap() else {
+            panic!("expected a local runner refusal for release status {http}");
+        };
+        assert_eq!(
+            refusal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RunnerDraining,
+            }
+        );
+        let job = motor.storage.job(id).unwrap();
+        assert_eq!(job.local_terminal.as_ref(), Some(&refusal));
+        assert!(!job.hosted_complete());
+        let hosted = job.hosted_route().unwrap();
+        assert!(hosted.run_sent());
+        assert_eq!(hosted.finish_done, finish_done);
+        assert!(hosted.terminal.is_none());
+        motor.close().await;
+    }
+}
+
+#[tokio::test]
 async fn native_runner_refusal_redacts_both_names_from_stream_and_status() {
     let h = Harness::with_host(
         Behavior::RefuseRun(
@@ -217,12 +350,6 @@ async fn native_runner_refusal_redacts_both_names_from_stream_and_status() {
         stored.refusal_detail.as_deref(),
         Some("maintenance on named-test-host/test-vm")
     );
-    // An admission refusal is saved locally. Also model a refusal retained as
-    // the hosted terminal, so status has the original runner detail to redact.
-    motor
-        .storage
-        .hosted_update(id, |state| state.terminal = Some(stored))
-        .unwrap();
     let subc_client_rs::HandlerOutcome::Response(bytes) =
         crate::module::status_reply(&motor, &serde_json::json!({"job_id": id}))
             .await

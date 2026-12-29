@@ -2,6 +2,85 @@ use super::*;
 use crate::hosted::RunDelivery;
 
 #[test]
+fn released_refusal_is_one_journal_write_for_the_current_booking_only() {
+    use std::sync::atomic::Ordering;
+
+    let scratch = cortexkit_test_support::ScratchDir::new("released-run-refusal");
+    let storage = Storage::open(&scratch).unwrap();
+    let mut route = crate::HostedJobState {
+        placement: Some(motor_lease::Placement {
+            host: "first-runner".into(),
+            vm: None,
+        }),
+        billing: crate::BillingStatus::Pending,
+        ..Default::default()
+    };
+    route.mark_run_sent();
+    let create = || {
+        let id = Uuid::now_v7();
+        storage.create(id, 60, None, None, false).unwrap();
+        storage.hosted_route(id, route.clone()).unwrap();
+        id
+    };
+    let refuse = |id| {
+        TerminalRecord::new(
+            id,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RunnerDraining,
+            },
+            0,
+            0,
+            0,
+        )
+        .with_ran(Ran::None)
+    };
+    let refused = refuse(create());
+    let before = storage.write_count.load(Ordering::SeqCst);
+    storage
+        .record_released_refusal(&route, &refused, "runner_draining")
+        .unwrap();
+    assert_eq!(storage.write_count.load(Ordering::SeqCst), before + 1);
+
+    let ended = create();
+    let observed = TerminalRecord::new(ended, Outcome::Exit { code: 23 }, 0, 0, 0);
+    storage.hosted_terminal(ended, observed.clone()).unwrap();
+    storage
+        .record_released_refusal(&route, &refuse(ended), "runner_draining")
+        .unwrap();
+
+    let moved = create();
+    storage
+        .hosted_update(moved, |hosted| {
+            hosted.placement.as_mut().unwrap().host = "next-runner".into();
+        })
+        .unwrap();
+    storage
+        .record_released_refusal(&route, &refuse(moved), "runner_draining")
+        .unwrap();
+    drop(storage);
+
+    let reopened = Storage::open(&scratch).unwrap();
+    let job = reopened.job(refused.job_id).unwrap();
+    assert_eq!(job.local_terminal.as_ref(), Some(&refused));
+    assert!(job.hosted_complete());
+    let hosted = job.hosted_route().unwrap();
+    assert_eq!(hosted.terminal, Some(refused));
+    assert!(hosted.finish_done);
+
+    let job = reopened.job(ended).unwrap();
+    assert!(job.local_terminal.is_none());
+    let hosted = job.hosted_route().unwrap();
+    assert_eq!(hosted.terminal, Some(observed));
+    assert_eq!(hosted.billing, crate::BillingStatus::Pending);
+
+    let job = reopened.job(moved).unwrap();
+    assert!(job.local_terminal.is_none());
+    let hosted = job.hosted_route().unwrap();
+    assert!(!hosted.finish_done);
+    assert!(hosted.terminal.is_none());
+}
+
+#[test]
 fn recovered_hosted_terminal_relabels_connection_loss_with_restart_evidence() {
     let scratch = cortexkit_test_support::ScratchDir::new("hosted-restart-refusal");
     let old = Storage::open(&scratch).unwrap();

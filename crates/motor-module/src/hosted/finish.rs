@@ -12,14 +12,35 @@ enum Reply {
     Lost,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseStatus {
+    UnconfirmedRefusal,
+    RecordedRefusal,
+    FollowCurrent,
+}
+
 impl Client {
     pub(crate) async fn release_stored(&self, id: Uuid, storage: &Storage) -> Result<(), Error> {
-        self.release_stored_inner(id, storage, false).await
+        self.release_stored_inner(id, storage, false, None)
+            .await
+            .map(|_| ())
     }
 
     /// Recovery has ended the submission, so successful release can publish a terminal.
     pub(crate) async fn release_unused(&self, id: Uuid, storage: &Storage) -> Result<(), Error> {
-        self.release_stored_inner(id, storage, true).await
+        self.release_stored_inner(id, storage, true, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn release_refused_run(
+        &self,
+        terminal: &TerminalRecord,
+        code: &str,
+        storage: &Storage,
+    ) -> Result<ReleaseStatus, Error> {
+        self.release_stored_inner(terminal.job_id, storage, false, Some((terminal, code)))
+            .await
     }
 
     async fn release_stored_inner(
@@ -27,16 +48,24 @@ impl Client {
         id: Uuid,
         storage: &Storage,
         retire_unstarted: bool,
-    ) -> Result<(), Error> {
+        refusal: Option<(&TerminalRecord, &str)>,
+    ) -> Result<ReleaseStatus, Error> {
         let _finish = storage.lock_finish(id).await;
         if storage
             .job(id)
             .and_then(|j| j.hosted)
             .is_some_and(|s| s.finish_done)
         {
-            return Ok(());
+            return Ok(ReleaseStatus::UnconfirmedRefusal);
         }
         let result = self.release(id).await;
+        // An already-ended response allows ordinary settlement, but does not
+        // confirm that the broker released this booking in response to us.
+        if let Some((terminal, code)) = refusal.filter(|_| result.is_ok()) {
+            return storage
+                .record_released_refusal(&self.route, terminal, code)
+                .map_err(|_| Error::Broker);
+        }
         if result.is_ok() || matches!(result, Err(Error::Released | Error::Finished)) {
             storage
                 .hosted_settlement_update(id, retire_unstarted, |s| {
@@ -50,7 +79,7 @@ impl Client {
                 .confirm_hosted_ended_before_run(id)
                 .map_err(|_| Error::Broker)?;
         }
-        result
+        result.map(|()| ReleaseStatus::UnconfirmedRefusal)
     }
 
     pub(crate) async fn finish(

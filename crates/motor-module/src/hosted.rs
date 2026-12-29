@@ -5,6 +5,7 @@ pub(crate) mod check;
 mod client_info;
 pub(crate) mod fence_probe;
 mod finish;
+pub(crate) use finish::ReleaseStatus;
 pub(crate) mod first;
 mod lease_wait;
 pub(crate) mod outage;

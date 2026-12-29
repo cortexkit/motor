@@ -941,13 +941,14 @@ impl Motor {
         }
         // A submission can be refused in many places. Without the box, each takes
         // the size of this future on the stack while the job runs.
-        let refused: JobFuture<'_> = Box::pin(self.refused_terminal(terminal, None, tx));
+        let refused: JobFuture<'_> = Box::pin(self.refused_terminal(terminal, None, None, tx));
         refused.await
     }
     async fn refused_terminal(
         &self,
         mut terminal: TerminalRecord,
         runner_code: Option<String>,
+        admission_binding: Option<(Uuid, motor_lease::Placement)>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
     ) -> io::Result<()> {
         let id = terminal.job_id;
@@ -960,6 +961,16 @@ impl Motor {
         let runner_refusal = runner_code.is_some();
         let detail = if self.hosted_state(id).is_some() {
             if let Some(state) = self.hosted_state(id).filter(|s| s.booked_or_attempted()) {
+                if admission_binding
+                    .as_ref()
+                    .is_some_and(|(runner, placement)| {
+                        *runner != state.runner_id(id)
+                            || state.placement.as_ref() != Some(placement)
+                    })
+                {
+                    let (_, wake) = watch::channel(false);
+                    return self.follow(id, 0, None, tx, wake).await;
+                }
                 let boat = state.placement.as_ref().is_some_and(|p| p.is_overflow());
                 // This refuses a hosted job before or after its Run frame. Before
                 // the Run frame reaches a runner the job cannot have started, so
@@ -975,12 +986,32 @@ impl Motor {
                     return self.lost_sandbox(id, tx).await;
                 }
                 if !boat {
-                    let released = self
-                        .hosted_client(state.clone())
-                        .release_stored(id, &self.storage)
-                        .await;
+                    use crate::hosted::ReleaseStatus;
+                    let client = self.hosted_client(state.clone());
+                    let mut refused = terminal.clone();
+                    let released = if let Some(code) = runner_code
+                        .as_deref()
+                        .filter(|_| admission_binding.is_some())
+                    {
+                        refused.refusal_detail = detail.clone().map(bounded_detail);
+                        client
+                            .release_refused_run(&refused, code, &self.storage)
+                            .await
+                    } else {
+                        client
+                            .release_stored(id, &self.storage)
+                            .await
+                            .map(|()| ReleaseStatus::UnconfirmedRefusal)
+                    };
                     tracing::info!(job_id = %id, result = released.err().map_or("released", |e| e.code()),
                         run_sent = state.run_sent(), "hosted release");
+                    if released == Ok(ReleaseStatus::RecordedRefusal) {
+                        return emit(tx, StreamRecord::Terminal(refused)).await;
+                    }
+                    if released == Ok(ReleaseStatus::FollowCurrent) {
+                        let (_, wake) = watch::channel(false);
+                        return self.follow(id, 0, None, tx, wake).await;
+                    }
                     if released == Err(crate::hosted::Error::Admitted) {
                         if state.run_sent()
                             || (!state.capacity_routed() && state.placement.is_some())
@@ -1307,7 +1338,7 @@ impl Motor {
         // The packed files, with the server's answer that they were packed for.
         let mut packed = None;
         let mut packed_too_long = 0;
-        let (admission, channel, upload) = loop {
+        let (admission, channel, upload, admission_binding) = loop {
             let state = self.hosted_state(id);
             let runner_full_rebook = state.as_ref().is_some_and(|s| s.runner_full_rebook);
             let client = state.map(|state| {
@@ -1317,6 +1348,7 @@ impl Motor {
                     .with_cancellation(id, self.storage.clone(), wake.clone())
             });
             let mut registered_host = false;
+            let mut first_party_placement = None;
             // Without a lease nothing limits the time until Run.
             let mut time_to_wait = Duration::from_secs(60 * 60);
             let mut time_to_run = time_to_wait;
@@ -1339,6 +1371,9 @@ impl Motor {
                         time_to_wait = crate::hosted::time_to_wait(&lease);
                         time_to_run = crate::hosted::time_to_run(&lease);
                         registered_host = !lease.is_overflow();
+                        if registered_host {
+                            first_party_placement = Some(lease.placement.clone());
+                        }
                         caller_placement = if self
                             .storage
                             .job(id)
@@ -1801,7 +1836,13 @@ impl Motor {
                     .map_err(|error| io::Error::other(error.detail()))?;
                 continue;
             }
-            break (admission, channel, upload);
+            let admission_binding = first_party_placement
+                .filter(|_| {
+                    matches!(&admission, Ok(Incoming::Frame(Frame::Refusal(refusal)))
+                    if refusal.job_id == Some(runner_id) && refusal.transfer_id.is_none())
+                })
+                .map(|placement| (runner_id, placement));
+            break (admission, channel, upload, admission_binding);
         };
         match admission {
             Ok(Incoming::Frame(Frame::Accepted(mut accepted))) => {
@@ -1884,7 +1925,7 @@ impl Motor {
                         .retry_after_ms
                         .filter(|_| refusal.reason == RefusalReason::RunnerDraining);
                     return self
-                        .refused_terminal(terminal, Some(code), tx)
+                        .refused_terminal(terminal, Some(code), admission_binding, tx)
                         .await
                         .map(|_| false);
                 }
