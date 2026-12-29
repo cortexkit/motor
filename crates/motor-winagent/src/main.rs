@@ -1251,6 +1251,8 @@ mod guest {
                 .ok_or_else(|| invalid("job profile is not UTF-8"))?;
             let base = read_user_environment(|| UserEnvironment::create(user.token.0))?;
             let git_bin = git_native_bin(|path| Path::new(path).is_dir())?;
+            let processors =
+                u32::try_from(std::thread::available_parallelism()?.get()).unwrap_or(u32::MAX);
             // MSYS can collapse backslashes when it parses the Windows command
             // line. Pass the job text in the environment instead.
             let (line, environment) = bash_launch(
@@ -1258,7 +1260,8 @@ mod guest {
                 profile,
                 base,
                 git_bin,
-                motor_winagent::parallelism::guest_default()?,
+                processors,
+                motor_winagent::parallelism::guest_default(processors)?,
                 record_pipestatus,
             )?;
             let mut line = wide(line);

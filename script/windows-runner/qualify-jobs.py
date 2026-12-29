@@ -314,6 +314,30 @@ def require_gate_success(terminal):
 
 
 BUN_VERSION_CHECK = "bun_version=$(bun --version) && test \"${bun_version%$'\\r'}\" = \"1.4.4\""
+# Exercise the compiler and test runner without requiring any external modules.
+GO_CHECK = r"""(
+test "$GOTOOLCHAIN" = local &&
+test "$GOPATH" = 'C:\t\.go' &&
+test "$GOCACHE" = 'C:\t\.go\build' &&
+test "$GOMODCACHE" = 'C:\t\.go\pkg\mod' || exit 1
+go_version=$(go version) || exit $?
+printf '%s\n' "$go_version"
+test "${go_version%$'\r'}" = 'go version go1.27.5 windows/amd64' || exit 1
+
+probe=$(mktemp -d "$PWD/.motor-go.XXXXXX") || exit $?
+cd "$probe" || exit $?
+trap 'cd .. && rm -rf -- "$probe"' EXIT
+printf '%s\n' 'module motor.invalid/qualification' '' 'go 1.27.5' > go.mod &&
+printf '%s\n' 'package main' 'import "fmt"' 'import "strings"' \
+  'func greeting()string{return strings.ToUpper("motor")}' 'func main(){fmt.Println(greeting())}' > main.go &&
+printf '%s\n' 'package main' 'import "testing"' \
+  'func TestGreeting(t *testing.T){if greeting() != "MOTOR" {t.Fatal(greeting())}}' > main_test.go &&
+gofmt -w main.go main_test.go &&
+grep -Fq 'func greeting() string {' main.go &&
+go build -o motor-go-probe.exe . &&
+greeting=$(./motor-go-probe.exe) && test "${greeting%$'\r'}" = 'MOTOR' &&
+go test -count=1 .
+)"""
 JQ_VERSION_CHECK = "jq_version=$(jq --version) && printf '%s\\n' \"$jq_version\" && test \"${jq_version%$'\\r'}\" = 'jq-1.8.2'"
 # Run the alias and native lookup probes inside the standard user's logon
 # session; an elevated provisioning shell cannot prove that jobs see the drive.
@@ -376,8 +400,8 @@ PINNED_TOOLCHAIN_CHECK = (
 
 
 def parallelism_check(vm_processors, vm_memory_mib):
-    """Check that the guest has the configured processors and that a job which
-    names no count runs one task per processor, at most one per 1,536 MiB."""
+    """Go gets all configured processors; Cargo and tests get at most one
+    task per processor and per 1,536 MiB when a job names no count."""
     tasks = max(1, min(vm_processors, vm_memory_mib // 1536))
     names = ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS")
     return (
@@ -386,6 +410,7 @@ def parallelism_check(vm_processors, vm_memory_mib):
         + "".join(f"printf '{name}=%s\\n' \"${name}\" && " for name in names)
         + f"test \"$guest_processors\" = {vm_processors} && "
         + " && ".join(f"test \"${name}\" = {tasks}" for name in names)
+        + f' && test "$GOMAXPROCS" = {vm_processors}'
     )
 
 
@@ -631,7 +656,7 @@ def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
         job = str(uuid.uuid4())
         channel = Channel(runner, root, evidence / f"bridge-{iteration}.log")
         try:
-            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
+            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + GO_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
             request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key="/qualification/workspace", repository_root="/qualification/workspace", cwd="/qualification/workspace", command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository="/qualification/workspace", length=len(data), sha256=hashlib.sha256(data).hexdigest())])
             channel.send(request)
             channel.until("accepted")

@@ -146,6 +146,40 @@ class BaselineInputsTests(unittest.TestCase):
         provision = (HERE.parent / "hyperv-spike/provision.ps1").read_text()
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide Bun 1\\.4\\.4 with protected user read/execute access')", provision)
 
+    def test_baseline_installs_pinned_go_in_a_fresh_protected_tree(self):
+        source = (HERE / "setup-job-baseline.ps1").read_text()
+        commands = (
+            "$goVersion = '1.27.5'",
+            "$goSha256 = 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847'",
+            "$goArchive = Join-Path $motor 'go1.27.5.windows-amd64.zip'",
+            r"$goInstall = 'C:\Go'",
+            "if (Test-Path -LiteralPath $goInstall) { throw 'Go destination already exists; use a fresh provisioning image' }",
+            "Invoke-WebRequest 'https://go.dev/dl/go1.27.5.windows-amd64.zip' -OutFile $goArchive",
+            "if ((Get-FileHash -LiteralPath $goArchive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $goSha256) {\n"
+            "        throw 'Go archive SHA-256 mismatch'\n    }",
+            "New-Item $goInstall -ItemType Directory | Out-Null",
+            "& icacls $goInstall /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'",
+            "if ($LASTEXITCODE -ne 0) { throw 'Go root ACL setup failed' }",
+            "Expand-Archive -LiteralPath $goArchive -DestinationPath $goInstall",
+            r'Get-ChildItem -LiteralPath "$goInstall\go" -Force | Move-Item -Destination $goInstall',
+            r'& icacls "$goInstall\*" /reset /T /C /L /Q',
+            "if ($LASTEXITCODE -ne 0) { throw 'Go ACL inheritance reset failed' }",
+            "& icacls $goInstall /setowner '*S-1-5-32-544' /T /C /L /Q",
+            "if ($LASTEXITCODE -ne 0) { throw 'Go ownership setup failed' }",
+            "Remove-Item -LiteralPath $goArchive -Force -ErrorAction SilentlyContinue",
+            r'$goBin = "$goInstall\bin"',
+            r'if ((Get-Content -LiteralPath "$goInstall\VERSION" -TotalCount 1) -cne "go$goVersion") {',
+            "foreach ($command in @('go.exe', 'gofmt.exe')) {",
+            '[Environment]::SetEnvironmentVariable(\'Path\', "$goBin;$machinePath", \'Machine\')',
+        )
+        for expected in commands:
+            self.assertTrue(expected in source, f"missing Go provisioning step: {expected}")
+        self.assertEqual(list(map(source.index, commands)), sorted(map(source.index, commands)))
+        go_setup = source.split(commands[0], 1)[1].split("$bytes = ", 1)[0]
+        self.assertNotIn("$HyperVSpike", go_setup)
+        for key in ("GOTOOLCHAIN", "GOPATH", "GOCACHE", "GOMODCACHE", "GOMAXPROCS"):
+            self.assertNotIn(key, source)
+
     def test_baseline_installs_checksum_pinned_cmake_ninja_node_on_path_for_both_images(self):
         source = (HERE / "setup-job-baseline.ps1").read_text()
         tools = json.loads((HERE.parent / "runner/toolchain.json").read_text())["windows_tools"]

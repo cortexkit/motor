@@ -131,6 +131,44 @@ class QualificationReadinessTests(unittest.TestCase):
         source = (HERE / "qualify-jobs.py").read_text()
         self.assertIn('+ BUN_VERSION_CHECK + " || exit $?; " + ', source)
 
+    def test_real_jobs_check_go_even_with_a_custom_gate(self):
+        source = (HERE / "qualify-jobs.py").read_text()
+        self.assertTrue('+ GO_CHECK + " || exit $?; " + ' in source, "the real jobs must require the Go check")
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash Go check")
+    def test_go_check_rejects_wrong_versions_and_failed_smoke_steps(self):
+        stubs = r"""
+go() {
+    test "$FAIL_AT" != "$1" || return 7
+    case "$*" in
+        version) printf '%s\n' "$GO_VERSION" ;;
+        'build -o motor-go-probe.exe .')
+            grep -Fxq 'go 1.27.5' go.mod && grep -Fxq 'import "strings"' main.go &&
+            printf '%s\n' '#!/bin/sh' 'printf "MOTOR\n"' > motor-go-probe.exe && chmod +x motor-go-probe.exe ;;
+        'test -count=1 .') grep -Fq 'func TestGreeting(' main_test.go ;;
+        *) return 99 ;;
+    esac
+}
+gofmt() {
+    test "$FAIL_AT" != gofmt && test "$*" = '-w main.go main_test.go' &&
+    printf '%s\n' 'func greeting() string { return strings.ToUpper("motor") }' >> main.go
+}
+"""
+        version = "go version go1.27.5 windows/amd64"
+        for reported, failure, passes in (
+            (version, "", True), (version + "\r", "", True),
+            (version.replace("1.27.5", "1.27.50"), "", False),
+            (version.replace("windows/amd64", "windows/arm64"), "", False),
+            *((version, step, False) for step in ("version", "gofmt", "build", "test")),
+        ):
+            with self.subTest(reported=reported, failure=failure):
+                environment = dict(os.environ, GO_VERSION=reported, FAIL_AT=failure, GOTOOLCHAIN="local",
+                                   GOPATH=r"C:\t\.go", GOCACHE=r"C:\t\.go\build", GOMODCACHE=r"C:\t\.go\pkg\mod")
+                result = subprocess.run(["bash", "-c", stubs + JOBS.GO_CHECK], cwd=self.root,
+                                        capture_output=True, text=True, env=environment)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+                self.assertEqual(list(self.root.glob(".motor-go.*")), [])
+
     def test_real_jobs_check_the_configured_processors_even_with_a_custom_gate(self):
         source = (HERE / "qualify-jobs.py").read_text()
         self.assertIn('date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + ', source)
@@ -161,9 +199,18 @@ class QualificationReadinessTests(unittest.TestCase):
             with self.subTest(configured=configured, memory=memory, guest=guest, defaults=defaults):
                 environment = dict(os.environ, **dict(zip(
                     ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"), map(str, defaults))))
+                environment["GOMAXPROCS"] = str(configured)
                 command = f"pwsh() {{ printf '%s\n' '{guest}'; }}; " + JOBS.parallelism_check(configured, memory)
                 result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=environment)
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash processor guard")
+    def test_go_processor_check_rejects_the_memory_limited_cargo_count(self):
+        environment = dict(os.environ, CARGO_BUILD_JOBS="5", RUST_TEST_THREADS="5", NEXTEST_TEST_THREADS="5",
+                           GOMAXPROCS="5")
+        command = "pwsh() { printf '8\\n'; }; " + JOBS.parallelism_check(8, 8192)
+        result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash version guard")
     def test_bun_version_check_rejects_wrong_missing_and_failed_bun(self):
