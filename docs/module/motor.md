@@ -102,14 +102,14 @@ A build can't install programs on the server: there is no `sudo` and no `apt`, a
 On Linux:
 
 - **Rust:** 1.91.0, 1.92.0, 1.96.0, 1.99.0, 1.99.1 and 1.100.0, which is the default, and `stable`, which is 1.99.0. 1.92.0 and `stable` have no Clippy and no rustfmt. Also cargo-nextest 0.9.152, wasm-bindgen 0.2.126, worker-build 0.8.7 and wasm-opt.
-- **Go:** 1.27.5, including `gofmt`.
+- **Go:** newly built images include Go 1.27.5 and `gofmt`.
 - **JavaScript:** Node.js 24.21.0, npm 11.19.0, pnpm 11.1.2 and Bun 1.4.4.
 - **C and C++:** GCC, Clang, LLD, CMake, GDB, pkg-config, musl and MinGW-w64 for Windows programs.
 - **Android:** OpenJDK 21, the Android SDK with platform 37.2 and build tools 37.0.0, and NDK 29.0.14206865. Overflow machines have none of these; see [Linux](#linux).
 - **Libraries with headers:** among others `libssl-dev`, `libsqlite3-dev`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libwayland-dev`, `libfontconfig-dev`, `libasound2-dev`, `libncurses-dev`, `libxml2-dev`, `liblzma-dev` and `libuv1-dev`.
 - **Others:** Git, Python 3, `ripgrep`, `rsync`, `curl`, `wget`, `zip`, `unzip`, `zstd`, `sqlite3`, `strace` and `xvfb`.
 
-On Windows: Rust 1.99.0, which is the default and `stable`, and 1.100.0. New Windows images also include Go 1.27.5 and `gofmt`. On macOS: the same Rust versions as on Linux. The current macOS image does not include Go.
+On Windows: Rust 1.99.0 (the default and `stable`), 1.99.1 and 1.100.0. New Windows images also include Go 1.27.5 and `gofmt`. On macOS: the same Rust versions as on Linux. The current macOS image does not include Go.
 
 If your project has a `rust-toolchain.toml`, write one of these versions there, with all three numbers:
 
@@ -137,9 +137,11 @@ For an offline command, the server prepares public modules from the `go.mod` tha
 
 **Module names and versions can reach `proxy.golang.org`.** The server requests pinned requirements, including indirect ones, not every entry in `go.sum`. For workspaces and older dependencies, it also follows requirements in verified `go.mod` files. For example, `go mod verify` can need an older version's `go.mod` even when the build does not need its source archive. The server fetches that file only if the project has its checksum.
 
-The server cannot tell from a name alone whether a repository is private. It does not receive your computer's `GOPRIVATE` or `GONOPROXY` settings. To avoid these requests, include the required source and `vendor/modules.txt` beside the active `go.mod` or, for a workspace, beside `go.work`. The server does not sign in to private registries.
+The server does not request the main module or a workspace member from the public proxy. If a dependency refers back to an older version of your project, setup warns instead. In that case `go mod verify` may fail offline.
 
-If the server cannot verify a dependency, it leaves it out and shows a warning. A build that needs it can still use a cached copy. If the cache is empty, check the module and checksum files on your computer and include any missing entries before you submit the build again.
+For other dependencies, the server cannot tell from a name alone whether a repository is private. It does not receive your computer's `GOPRIVATE` or `GONOPROXY` settings. To avoid these requests, include the required source and `vendor/modules.txt` beside the active `go.mod` or, for a workspace, beside `go.work`. The server does not sign in to private registries.
+
+Setup has a limit of 512 module versions, 512 MiB of downloads and three minutes, or less if the job's setup deadline comes first. If setup reaches a limit or cannot verify a required file, it warns that preparation is incomplete. A build can still use a cached copy. If the cache is empty, check the module and checksum files on your computer and include any missing entries before you submit the build again.
 
 Go keeps compiled packages and downloaded modules under `target/.go` on the build machine. Another build can reuse them if it gets the same checkout copy. A different machine or a cleared build folder can start with an empty cache. To see the paths in a build, run `go env GOCACHE GOMODCACHE`.
 
