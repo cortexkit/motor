@@ -132,6 +132,7 @@ fn run<T: Transport>(
                     control,
                     http,
                     stage,
+                    graph: planner.graph_mode(),
                     budget,
                     expanded: &expanded,
                 };
@@ -181,6 +182,7 @@ struct Worker<'a, 'b, T> {
     control: &'a Control<'b>,
     http: &'a T,
     stage: &'a Stage,
+    graph: bool,
     budget: &'a Budget,
     expanded: &'a ExpandedBudget,
 }
@@ -239,7 +241,7 @@ impl<T: Transport> Worker<'_, '_, T> {
             RequestKind::ReplayMod => {
                 let file = self
                     .stage
-                    .replay_mod(request)
+                    .replay_mod(request, self.graph)
                     .map_err(|_| Problem::Staging)?;
                 verify::verify_mod(self.control, request, file)
                     .map(Artifact::Mod)
@@ -288,7 +290,7 @@ fn accept(
         Ok(Some(Artifact::Mod(bytes))) if request.kind == RequestKind::Mod => {
             stage
                 .ok_or_else(internal_error)?
-                .put_mod(request, &bytes, planner.graph_mode())
+                .put_mod(request, &bytes, planner.keep_metadata(&request.pin))
                 .map_err(staging_error)?;
         }
         Ok(Some(Artifact::Zip(path))) if request.kind == RequestKind::Zip => {

@@ -77,21 +77,28 @@ impl Stage {
         Ok((path, file))
     }
 
-    pub(super) fn replay_mod(&self, request: &Request) -> io::Result<File> {
-        File::open(Self::artifact(&self.root, request, "mod"))
+    pub(super) fn replay_mod(&self, request: &Request, graph: bool) -> io::Result<File> {
+        // Standalone builds can only promote an explicit dependency: its
+        // metadata stays private until the matching ZIP passes verification.
+        let root = if graph { &self.root } else { &self.scratch() };
+        File::open(Self::artifact(root, request, "mod"))
     }
 
     pub(super) fn put_mod(
         &mut self,
         request: &Request,
         bytes: &[u8],
-        graph: bool,
+        keep_metadata: bool,
     ) -> io::Result<()> {
-        let root = if graph { &self.root } else { &self.scratch() };
+        let root = if keep_metadata {
+            &self.root
+        } else {
+            &self.scratch()
+        };
         let path = Self::artifact(root, request, "mod");
         fs::create_dir_all(path.parent().expect("artifact has an @v directory"))?;
         new_file(&path)?.write_all(bytes)?;
-        if graph {
+        if keep_metadata {
             self.put_info(request)?;
             self.populated = true;
         }

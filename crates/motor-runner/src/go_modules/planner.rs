@@ -84,6 +84,7 @@ enum Metadata {
 struct Node {
     reach: Reach,
     metadata: Metadata,
+    verification_only: bool,
 }
 
 struct Work {
@@ -179,6 +180,10 @@ impl<'a> Planner<'a> {
         self.mode != Mode::Explicit
     }
 
+    pub(super) fn keep_metadata(&self, pin: &ModuleVersion) -> bool {
+        self.graph_mode() || self.nodes[pin].verification_only
+    }
+
     pub(super) fn advisories(&self) -> &BTreeSet<Advisory> {
         &self.advisories
     }
@@ -266,14 +271,19 @@ impl<'a> Planner<'a> {
             }
             return Ok(());
         };
-        if self.capped || !self.graph_mode() {
+        if self.capped {
             self.nodes.get_mut(&work.pin).unwrap().metadata = Metadata::Ready(Reach::Full);
             return Ok(());
         }
 
         match manifest::parse(bytes, Kind::RequirementsOnly, self.control) {
             Ok(manifest) => {
-                let children = reach.children(manifest.go);
+                // A modern standalone module lists everything needed to build.
+                // `go mod verify` also reads the unpruned graph below legacy
+                // dependencies. Follow those edges for metadata, never ZIPs.
+                let children = reach
+                    .children(manifest.go)
+                    .filter(|child| self.graph_mode() || *child == Reach::Full);
                 let traversed = if children == Some(Reach::Full) {
                     Reach::Full
                 } else {
@@ -413,10 +423,11 @@ impl<'a> Planner<'a> {
         let pair = self.sums.get(effective);
         let metadata = pair.is_some_and(|pair| pair.metadata.usable());
         let zip = pair.is_some_and(|pair| pair.zip.usable());
-        if !metadata || !self.graph_mode() && !zip {
+        let needs_zip = self.initial && !self.graph_mode();
+        if !metadata || needs_zip && !zip {
             self.advisories.insert(Advisory::MissingOrConflictingSum);
         }
-        metadata && (self.graph_mode() || zip)
+        metadata && (!needs_zip || zip)
     }
 
     fn choose(&mut self, logical: &ModuleVersion, effective: Option<ModuleVersion>) {
@@ -466,6 +477,7 @@ impl<'a> Planner<'a> {
                 Node {
                     reach,
                     metadata: Metadata::Pending,
+                    verification_only: !self.initial && !self.graph_mode(),
                 },
             );
             self.pending.push_back(Work {
@@ -483,7 +495,10 @@ impl<'a> Planner<'a> {
                 .filter_map(|choice| choice.effective.as_ref())
                 .collect()
         } else {
-            self.nodes.keys().collect()
+            self.nodes
+                .iter()
+                .filter_map(|(pin, node)| (!node.verification_only).then_some(pin))
+                .collect()
         };
         for pin in candidates {
             self.control.check()?;
