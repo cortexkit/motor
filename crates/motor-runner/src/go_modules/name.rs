@@ -33,7 +33,7 @@ pub(super) fn module_path(path: &str) -> bool {
         })
 }
 
-fn windows_device(part: &str) -> bool {
+pub(super) fn windows_device(part: &str) -> bool {
     let stem = part
         .split('.')
         .next()

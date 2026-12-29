@@ -6,6 +6,7 @@ mod manifest;
 mod name;
 mod planner;
 mod snapshot;
+mod verify;
 
 #[cfg(test)]
 mod input_tests;
