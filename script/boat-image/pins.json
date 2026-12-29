@@ -7,7 +7,7 @@
   "probe_port": 19443,
   "runner_inputs_sha256": {
     "script/runner/android-sdk.py": "b6765221fb5639d3877a136f0a3440412c55b91134de740bd3aa6837757f51a4",
-    "script/runner/go-toolchain.py": "2b87b2da9ccaffccd2f7429485f430f88c172be4a32ed05696f89d1c93231df9",
+    "script/runner/go-toolchain.py": "9e6690aa7ee8f6d44eba5a727b5b0ab296361892027408336e82392924c3c0e5",
     "script/runner/units/system/motor-jobs.slice": "9ff0c0e449aa78f5b0c3ea6d1f0ea86e81983e2bf16569b6e52106777b1ade3d",
     "script/runner/tools.txt": "6b930056c88a936dfad4abb39ebba7a51e6d2c4f8e8e22b6757439602ace27c9",
     "script/runner/install-tools.sh": "81f167745b2b156da19ca6816ba7c26553b372987a7bab0963d70515620b728a",

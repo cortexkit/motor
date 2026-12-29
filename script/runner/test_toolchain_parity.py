@@ -1935,11 +1935,15 @@ class GoToolchainTests(unittest.TestCase):
             return Path('/usr/local/go/bin') / path.name
 
         def run(args, cwd, env, **kwargs):
-            self.assertEqual(self.root, cwd.parent)
-            self.assertEqual(str(cwd), env['HOME'])
-            self.assertEqual(str(cwd), env['TMPDIR'])
+            temporary = Path(env['TMPDIR'])
+            self.assertNotEqual(cwd, temporary, 'Go ignores go.mod at the system temp root')
+            self.assertEqual(temporary, cwd.parent)
+            self.assertEqual(self.root, temporary.parent)
+            self.assertEqual(temporary, Path(env['HOME']))
+            self.assertFalse((temporary / 'go.mod').exists())
             for name in ('GOPATH', 'GOMODCACHE', 'GOCACHE'):
-                self.assertEqual(cwd, Path(env[name]).parent)
+                self.assertEqual(temporary, Path(env[name]).parent)
+                self.assertNotEqual(cwd, Path(env[name]))
             self.assertNotIn('GOROOT', env)
             self.assertEqual('local', env['GOTOOLCHAIN'])
             self.assertEqual('off', env['GOPROXY'])

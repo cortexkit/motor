@@ -111,10 +111,13 @@ def probe(manifest):
                 raise ValueError(f"{name} does not resolve to the pinned Go tool on the job PATH")
 
         with tempfile.TemporaryDirectory(prefix="go-image-check-", dir=os.environ.get("TMPDIR")) as temporary:
-            work = Path(temporary)
+            scratch = Path(temporary)
+            # Go ignores a go.mod placed directly at the system temp root.
+            work = scratch / "module"
+            work.mkdir()
             env = dict(offline_environment(search_path), HOME=temporary, TMPDIR=temporary,
-                       GOPATH=str(work / "gopath"), GOCACHE=str(work / "build-cache"),
-                       GOMODCACHE=str(work / "module-cache"))
+                       GOPATH=str(scratch / "gopath"), GOCACHE=str(scratch / "build-cache"),
+                       GOMODCACHE=str(scratch / "module-cache"))
             if "GOMAXPROCS" in os.environ:
                 env["GOMAXPROCS"] = os.environ["GOMAXPROCS"]
 
