@@ -159,7 +159,7 @@ fn requirement(path: &Token<'_>, version: &Token<'_>) -> Result<ModuleVersion, I
         return Err(InputError::Syntax);
     }
     let version = canonical_version(version.text()?).ok_or(InputError::Syntax)?;
-    if !matches_major(path, &version) {
+    if !name::path_major_matches(path, &version) {
         return Err(InputError::Syntax);
     }
     Ok(ModuleVersion {
@@ -175,7 +175,6 @@ fn canonical_version(value: &str) -> Option<String> {
     if let Some((release, build)) = value.split_once('+') {
         // Go retains only the special +incompatible build suffix.
         return (name::canonical_version(release)
-            && release.bytes().all(|byte| byte != b'+')
             && build.split('.').all(|field| {
                 !field.is_empty()
                     && field
@@ -190,31 +189,4 @@ fn canonical_version(value: &str) -> Option<String> {
     }
     let (major, minor) = short.split_once('.')?;
     (name::canonical_number(major) && name::canonical_number(minor)).then(|| format!("{value}.0"))
-}
-
-fn matches_major(path: &str, version: &str) -> bool {
-    let major = version.split('.').next().unwrap_or_default();
-    if path.starts_with("gopkg.in/") {
-        let stable = path.strip_suffix("-unstable").unwrap_or(path);
-        let Some((_, suffix)) = stable.rsplit_once('.') else {
-            return false;
-        };
-        let valid = suffix.strip_prefix('v').is_some_and(name::canonical_number)
-            && (suffix != "v0" || stable == path);
-        // Older Go versions generated v0 pseudo-versions for gopkg.in .v1.
-        return valid && (suffix == major || suffix == "v1" && version.starts_with("v0.0.0-"));
-    }
-    if let Some((_, suffix)) = path.rsplit_once('/') {
-        if let Some(number) = suffix.strip_prefix('v').filter(|number| {
-            !number.is_empty()
-                && number
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        }) {
-            return name::canonical_number(number)
-                && !matches!(number, "0" | "1")
-                && suffix == major;
-        }
-    }
-    matches!(major, "v0" | "v1") || version.ends_with("+incompatible")
 }
