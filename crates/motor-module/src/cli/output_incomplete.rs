@@ -26,6 +26,10 @@ impl Notice {
         matches!(self, Self::DiskFullAndOutputMissing | Self::OutputMissing)
     }
 
+    pub(super) fn disk_full(self) -> bool {
+        matches!(self, Self::DiskFullAndOutputMissing | Self::DiskFull)
+    }
+
     pub(super) fn report(self, terminal: &TerminalRecord, name: &str, err: &mut dyn Write) {
         let warning = match self {
             Self::DiskFullAndOutputMissing => {

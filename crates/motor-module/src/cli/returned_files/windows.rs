@@ -3,11 +3,11 @@ use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io,
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Component, Path},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+    MoveFileExW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, MOVEFILE_WRITE_THROUGH,
 };
 
 /// A file for data that is still arriving. Windows deletes it when it is closed,
@@ -63,12 +63,14 @@ pub(super) fn has_mode(_: &fs::Metadata, _reported: Option<u32>) -> bool {
 /// Puts `data` at `relative` below `root` in one step, and creates missing
 /// folders. Nothing outside `root` is touched, whatever happens to the folders
 /// meanwhile. Windows has no executable bit to set, and a new file takes its
-/// folder's access rules.
+/// folder's access rules. With `create_only`, publication fails if the name
+/// is already in use.
 pub(super) fn install(
     root: &Path,
     relative: &Path,
     data: &mut dyn io::Read,
     _reported_mode: Option<u32>,
+    create_only: bool,
 ) -> io::Result<()> {
     for component in relative.components() {
         check_name(component.as_os_str())?;
@@ -106,6 +108,7 @@ pub(super) fn install(
     let destination = root.join(relative);
     match fs::symlink_metadata(&destination) {
         Ok(metadata) if !metadata.is_file() => return Err(io::Error::other(super::NOT_REGULAR)),
+        Ok(_) if create_only => return Err(io::ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
@@ -119,9 +122,20 @@ pub(super) fn install(
         .open(&temporary)?;
     let result = io::copy(data, &mut file).and_then(|_| file.sync_all());
     drop(file);
-    // The move replaces the name itself, never the target of a link put there
-    // since the check above.
-    let result = result.and_then(|()| local_files::replace(&temporary, &destination));
+    let result = result.and_then(|()| {
+        if create_only {
+            let from: Vec<_> = temporary.as_os_str().encode_wide().chain([0]).collect();
+            let to: Vec<_> = destination.as_os_str().encode_wide().chain([0]).collect();
+            // Without MOVEFILE_REPLACE_EXISTING, a name created during the copy stays put.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        } else {
+            // The move replaces the name itself, never the target of a link at it.
+            local_files::replace(&temporary, &destination)
+        }
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }

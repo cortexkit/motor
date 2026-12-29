@@ -330,6 +330,206 @@ async fn cli_return_v1_and_v2_write_files_and_reattach() {
     }
 }
 
+#[tokio::test]
+async fn disk_full_keeps_existing_files_and_delivers_to_missing_paths() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-disk-full");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    for chunked in [false, true] {
+        for (outcome, killed, expected) in [
+            (Outcome::Exit { code: 0 }, None, 0),
+            (Outcome::Exit { code: 23 }, None, 23),
+            (Outcome::Exit { code: 205 }, None, 205),
+            (Outcome::Cancelled, None, EXIT_CANCELLED),
+            (
+                Outcome::Exit { code: 0 },
+                Some(Killed::Deadline),
+                EXIT_TIMEOUT,
+            ),
+            (
+                Outcome::Exit { code: 0 },
+                Some(Killed::Cancel),
+                EXIT_CANCELLED,
+            ),
+        ] {
+            let id = Uuid::now_v7();
+            let beside = root.join(format!("out.returned-{}", &id.simple().to_string()[24..]));
+            let mut terminal = TerminalRecord::new(id, outcome, 0, 0, 0)
+                .with_refusal_detail("rule=disk_full; internal evidence");
+            terminal.killed = killed;
+            let mut records = stream(id, &paths, chunked, b"new");
+            *records.last_mut().unwrap() = json!(StreamRecord::Terminal(terminal));
+            let client = FakeRunner {
+                root: root.clone(),
+                records,
+                submissions: AtomicUsize::new(0),
+            };
+
+            for attach in [false, true] {
+                fs::write(&path, b"mine").unwrap();
+                let (code, err) = run(&client, paths.clone(), attach).await;
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    b"mine",
+                    "attach={attach} chunked={chunked}: {err}"
+                );
+                assert_eq!(fs::read(&beside).unwrap(), b"new");
+                assert_eq!(
+                    code,
+                    if expected == 0 {
+                        EXIT_OUTPUT_INCOMPLETE
+                    } else {
+                        expected
+                    },
+                    "{err}"
+                );
+                assert!(
+                    err.contains(&format!("as {} (3 bytes)", beside.display())),
+                    "{err}"
+                );
+                assert!(err.contains("This job reached its disk limit."), "{err}");
+                assert_eq!(
+                    err.contains("but file delivery was incomplete"),
+                    expected == 0,
+                    "{err}"
+                );
+                fs::remove_file(&path).unwrap();
+                fs::remove_file(&beside).unwrap();
+
+                let (code, err) = run(&client, paths.clone(), attach).await;
+                assert_eq!(code, expected, "{err}");
+                assert_eq!(fs::read(&path).unwrap(), b"new");
+                assert!(!beside.exists());
+                assert!(err.contains("This job reached its disk limit."), "{err}");
+                assert!(!err.contains("but file delivery was incomplete"), "{err}");
+                fs::remove_file(&path).unwrap();
+            }
+            assert_eq!(client.submissions.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn disk_full_replay_reuses_identical_files_without_replacing_them() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-disk-full-replay");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let id = Uuid::now_v7();
+    let label = format!("out.returned-{}", &id.simple().to_string()[24..]);
+    let beside = root.join(&label);
+    let second = root.join(format!("{label}-2"));
+    let terminal = TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0)
+        .with_refusal_detail("rule=disk_full; output_incomplete=true; internal evidence");
+    let mut records = stream(id, &paths, true, b"new");
+    *records.last_mut().unwrap() = json!(StreamRecord::Terminal(terminal));
+    let client = FakeRunner {
+        root,
+        records,
+        submissions: AtomicUsize::new(0),
+    };
+
+    let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::write(&path, b"new").unwrap();
+    crate::local_files::set_modified(&path, some_day).unwrap();
+    let (code, err) = run(&client, paths.clone(), true).await;
+    assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
+    assert!(err.contains("Some output is missing."), "{err}");
+    assert!(!err.contains("but file delivery was incomplete"), "{err}");
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), some_day);
+    assert!(!beside.exists());
+
+    fs::write(&path, b"mine").unwrap();
+    fs::write(&beside, b"edited").unwrap();
+    for replay in [false, true] {
+        if replay {
+            crate::local_files::set_modified(&second, some_day).unwrap();
+        }
+        let (code, err) = run(&client, paths.clone(), true).await;
+        assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
+        assert!(err.contains("but file delivery was incomplete"), "{err}");
+        assert!(
+            err.contains(&format!("as {} (3 bytes)", second.display())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert_eq!(fs::read(&beside).unwrap(), b"edited");
+        assert_eq!(fs::read(&second).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&second).unwrap().modified().unwrap() == some_day,
+            replay
+        );
+    }
+    assert_eq!(fs::read_dir(&client.root).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn disk_full_text_in_command_output_does_not_change_file_delivery() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-disk-full-text");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    fs::write(&path, b"mine").unwrap();
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let id = Uuid::now_v7();
+    let mut records = stream(id, &paths, false, b"new");
+    records.insert(
+        1,
+        json!(StreamRecord::Output(motor_protocol::Output::new(
+            1,
+            OutputStream::Stderr,
+            motor_protocol::BytePayload(b"rule=disk_full;\n".to_vec()),
+        ))),
+    );
+    *records.last_mut().unwrap() = terminal_with_outcome(id, Outcome::Exit { code: 0 });
+    let client = FakeRunner {
+        root,
+        records,
+        submissions: AtomicUsize::new(0),
+    };
+    let (code, err) = run(&client, paths, false).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("rule=disk_full;"), "{err}");
+    assert!(!err.contains("This job reached its disk limit."), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&client.root).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disk_full_keeps_files_with_identical_bytes_but_different_executable_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-disk-full-mode");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let id = Uuid::now_v7();
+    let label = format!("out.returned-{}", &id.simple().to_string()[24..]);
+    let beside = root.join(&label);
+    let second = root.join(format!("{label}-2"));
+    for existing in [&path, &beside] {
+        fs::write(existing, b"same").unwrap();
+        fs::set_permissions(existing, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut records = stream(id, &paths, false, b"same");
+    records[0]["returned_files"][0]["executable"] = json!(true);
+    records[1] = json!(StreamRecord::Terminal(
+        TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0)
+            .with_refusal_detail("rule=disk_full;")
+    ));
+    let client = FakeRunner {
+        root,
+        records,
+        submissions: AtomicUsize::new(0),
+    };
+    let (code, err) = run(&client, paths, false).await;
+    assert_eq!(code, EXIT_OUTPUT_INCOMPLETE, "{err}");
+    assert_eq!(file_mode(&path) & 0o100, 0);
+    assert_eq!(file_mode(&beside) & 0o100, 0);
+    assert_ne!(file_mode(&second) & 0o100, 0);
+    assert_eq!(fs::read(&second).unwrap(), b"same");
+}
+
 // Windows has no executable bit.
 #[cfg(unix)]
 #[tokio::test]
@@ -709,7 +909,7 @@ fn cli_return_install_keeps_an_existing_mode_and_gives_new_files_the_umask_mode(
     let script = root.join("run.sh");
     fs::write(&script, b"old").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
-    super::returned_files::install(&root, &script, &b"new"[..], None).unwrap();
+    super::returned_files::install(&root, &script, &b"new"[..], None, false).unwrap();
     assert_eq!(fs::read(&script).unwrap(), b"new");
     assert_eq!(
         fs::metadata(&script).unwrap().permissions().mode() & 0o7777,
@@ -718,7 +918,7 @@ fn cli_return_install_keeps_an_existing_mode_and_gives_new_files_the_umask_mode(
 
     let expected = creation_mode(&root.join("probe-plain"), 0o666);
     let fresh = root.join("fresh.txt");
-    super::returned_files::install(&root, &fresh, &b"x"[..], None).unwrap();
+    super::returned_files::install(&root, &fresh, &b"x"[..], None, false).unwrap();
     assert_eq!(file_mode(&fresh), expected);
 }
 
@@ -778,7 +978,7 @@ fn cli_return_refuses_names_that_windows_reads_as_another_file() {
     fs::write(root.join("file"), b"keep").unwrap();
     for name in ["file:stream", "file.", "file ", "folder./file"] {
         let path = root.join(name);
-        super::returned_files::install(&root, &path, &b"new"[..], None).unwrap_err();
+        super::returned_files::install(&root, &path, &b"new"[..], None, false).unwrap_err();
     }
     assert_eq!(fs::read(root.join("file")).unwrap(), b"keep");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

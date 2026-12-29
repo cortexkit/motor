@@ -1,4 +1,5 @@
 //! Local installation of returned files, bounded by the submitting checkout.
+use super::output_incomplete::Notice;
 use cortexkit_exec_remote_types as shared;
 use motor_protocol::{Outcome, TerminalRecord, Uuid};
 use sha2::{Digest, Sha256};
@@ -292,10 +293,15 @@ impl Returns {
     }
 
     /// Puts the returned files in place and returns true for incomplete delivery,
-    /// including when a file was saved beside a local edit.
+    /// including when a file was saved beside an existing local file.
     /// Comparing and writing them can take a while, so it happens on a blocking
     /// thread.
-    pub(super) async fn finish(&mut self, job: Uuid, name: &str, err: &mut dyn Write) -> bool {
+    pub(super) async fn finish(
+        &mut self,
+        terminal: &TerminalRecord,
+        name: &str,
+        err: &mut dyn Write,
+    ) -> bool {
         let unlisted = std::mem::take(&mut self.unlisted_files) && !self.listed;
         if unlisted {
             let _ = writeln!(
@@ -304,11 +310,12 @@ impl Returns {
                  job asked for, so none was written; run `ck upgrade`, then attach again"
             );
         }
-        let delivery = self.delivery(job);
+        let delivery = self.delivery(terminal.job_id);
         if delivery.files.is_empty() {
             return unlisted;
         }
-        match tokio::task::spawn_blocking(move || delivery.install()).await {
+        let disk_full = Notice::from_terminal(terminal).is_some_and(Notice::disk_full);
+        match tokio::task::spawn_blocking(move || delivery.install(disk_full)).await {
             Ok(report) => {
                 for line in report.lines {
                     let _ = writeln!(err, "ck motor {name}: {line}");
@@ -368,7 +375,7 @@ struct Report {
 }
 
 impl Delivery {
-    fn install(self) -> Report {
+    fn install(self, disk_full: bool) -> Report {
         let job = self.job;
         let Some(root) = self.root.filter(|root| root.is_dir()) else {
             return Report {
@@ -387,8 +394,7 @@ impl Delivery {
                     if let Some(beside) = delivered.get(Path::new(&path)) {
                         return Ok((staged.size, beside.clone()));
                     }
-                    let beside =
-                        deliver(&root, Path::new(&path), &mut staged, before, job)?;
+                    let beside = deliver(&root, Path::new(&path), &mut staged, before, job, disk_full)?;
                     delivered.insert(PathBuf::from(&path), beside.clone());
                     Ok((staged.size, beside))
                 });
@@ -396,8 +402,9 @@ impl Delivery {
                     Ok((size, None)) => format!("returned {path} ({size} bytes)"),
                     Ok((size, Some(beside))) => {
                         incomplete = true;
+                        let kept = if disk_full { "existing" } else { "changed" };
                         format!(
-                            "kept your changed {path}; the returned file is beside it as {} ({size} bytes)",
+                            "kept your {kept} {path}; the returned file is beside it as {} ({size} bytes)",
                             beside.display()
                         )
                     }
@@ -457,15 +464,16 @@ fn folder_gone(
 /// How many edited copies of one returned file are kept side by side.
 const MAX_COPIES: u32 = 20;
 
-/// Puts a returned file at `path`, unless that would take away what somebody
-/// wrote there since the job got its copy. Then it goes beside the local file,
-/// and the result is where.
+/// Puts a returned file beside the requested path rather than overwriting a
+/// local edit. If the job ran out of disk space, even an unchanged local
+/// file is safer than a potentially incomplete return.
 fn deliver(
     root: &Path,
     path: &Path,
     staged: &mut Staged,
     before: Option<String>,
     job: Uuid,
+    disk_full: bool,
 ) -> Result<Option<PathBuf>, String> {
     let refused = |error: io::Error| format!("read_error (local write refused: {error})");
     let relative = relative_path(root, path)?;
@@ -477,11 +485,11 @@ fn deliver(
         // contents of the same size there and keep the old time, and then this
         // is the only thing that shows the change.
         let local = digest(file).map_err(refused)?;
-        if local == returned {
-            if disk::has_mode(&metadata, mode) {
-                return Ok(None);
-            }
-        } else if before.is_none_or(|before| before != local) {
+        let same_bytes = local == returned;
+        if same_bytes && disk::has_mode(&metadata, mode) {
+            return Ok(None);
+        }
+        if disk_full || (!same_bytes && before.is_none_or(|before| before != local)) {
             // Job numbers begin with the time, so jobs started within a minute
             // differ only towards the end.
             let label = format!(".returned-{}", &job.simple().to_string()[24..]);
@@ -504,16 +512,30 @@ fn deliver(
                     if has_mode {
                         return Ok(Some(beside));
                     }
+                    if disk_full {
+                        continue;
+                    }
                 }
-                install(root, &beside, &mut staged.file, staged.executable)?;
+                install(
+                    root,
+                    &beside,
+                    &mut staged.file,
+                    staged.executable,
+                    disk_full,
+                )?;
                 return Ok(Some(beside));
+            }
+            if disk_full {
+                return Err(format!(
+                    "read_error (all {MAX_COPIES} names for the returned file are already in use)"
+                ));
             }
             return Err(format!(
                 "read_error (you changed {MAX_COPIES} copies of the returned file)"
             ));
         }
     }
-    install(root, path, &mut staged.file, staged.executable)?;
+    install(root, path, &mut staged.file, staged.executable, disk_full)?;
     Ok(None)
 }
 
@@ -563,6 +585,7 @@ pub(super) fn install(
     path: &Path,
     mut data: impl io::Read,
     executable: Option<bool>,
+    create_only: bool,
 ) -> Result<(), String> {
     let relative = relative_path(root, path)?;
     disk::install(
@@ -570,6 +593,7 @@ pub(super) fn install(
         relative,
         &mut data,
         shared::returned_file_mode(executable, relative),
+        create_only,
     )
     .map_err(|error| format!("read_error (local write refused: {error})"))
 }
@@ -577,6 +601,36 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_only_install_keeps_a_file_created_during_the_staging_copy() {
+        struct CreateDuringCopy<'a> {
+            path: Option<&'a Path>,
+            bytes: &'a [u8],
+        }
+
+        impl Read for CreateDuringCopy<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(path) = self.path.take() {
+                    std::fs::write(path, b"local edit")?;
+                }
+                self.bytes.read(buf)
+            }
+        }
+
+        let scratch = cortexkit_test_support::ScratchDir::new("cli-return-create-only");
+        let root = crate::local_files::canonicalize(scratch.path()).unwrap();
+        let relative = Path::new("out");
+        let path = root.join(relative);
+        let mut data = CreateDuringCopy {
+            path: Some(&path),
+            bytes: b"returned",
+        };
+        let error = disk::install(&root, relative, &mut data, None, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), b"local edit");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
 
     #[test]
     fn large_cli_returns_use_disk_staging_and_install_only_after_terminal() {
@@ -632,7 +686,7 @@ mod tests {
         );
         returns.manifest(&manifest, 0);
         assert_eq!(std::fs::read(&destination).unwrap(), b"original");
-        let report = returns.delivery(id).install();
+        let report = returns.delivery(id).install(false);
         assert!(!report.incomplete);
         assert!(report.lines[0].contains("134217728 bytes"));
         assert_eq!(std::fs::metadata(&destination).unwrap().len(), 134_217_728);
@@ -668,7 +722,9 @@ mod tests {
             Ok(staged)
         };
         returns.result = Some(paths.iter().map(|_| staged()).collect());
-        let report = returns.delivery(motor_protocol::Uuid::now_v7()).install();
+        let report = returns
+            .delivery(motor_protocol::Uuid::now_v7())
+            .install(false);
         assert_eq!(READS.get(), 1);
         assert!(!report.incomplete);
         assert_eq!(report.lines.len(), 3);
@@ -706,7 +762,7 @@ mod tests {
         );
         returns.manifest(&manifest, 0);
         assert!(returns.chunks.is_empty());
-        assert!(returns.delivery(id).install().incomplete);
+        assert!(returns.delivery(id).install(false).incomplete);
         assert!(!destination.exists());
         // The first of three pieces came before the runner deleted the file.
         for (seq, cause) in [(4, "expired"), (3, "read_error")] {
@@ -720,7 +776,7 @@ mod tests {
             .with_chunks(3);
             let manifest = shared::ReturnManifest::new(id, seq, vec![entry], 0, 134_217_728);
             returns.manifest(&manifest, 0);
-            let Report { incomplete, lines } = returns.delivery(id).install();
+            let Report { incomplete, lines } = returns.delivery(id).install(false);
             assert!(incomplete);
             assert!(lines[0].contains(&format!(": {cause} (")), "{lines:?}");
             assert!(!destination.exists());
@@ -736,7 +792,7 @@ mod tests {
         );
         returns.manifest(&bad, 0);
         assert!(returns.chunks.is_empty());
-        assert!(returns.delivery(id).install().incomplete);
+        assert!(returns.delivery(id).install(false).incomplete);
         assert!(!destination.exists());
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
