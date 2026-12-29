@@ -280,11 +280,12 @@ Git Bash may prepend its own normal shell directories. A caller cannot replace
 `PATH` through the request allowlist. Test:
 `managed_paths_win_and_windows_machine_then_user_paths_survive`.
 
-3.5. The toolchains are the baseline's machine-wide Rust 1.99.0 and 1.100.0 for
-`x86_64-pc-windows-msvc`, each with clippy, rustfmt and the
-`aarch64-pc-windows-msvc` target. The default and `stable` remain 1.99.0;
-repositories can select the preinstalled 1.100.0 offline with `rust-toolchain.toml`
-or `+1.100.0`. Jobs can't add toolchains or targets: `rustup target add` and
+3.5. The image includes Rust 1.99.0, 1.99.1 and 1.100.0 for
+`x86_64-pc-windows-msvc`, each with Clippy and rustfmt. The default and
+`stable` are 1.99.0. Versions 1.99.0 and 1.100.0 include the
+`aarch64-pc-windows-msvc` target. Version 1.99.1 includes `wasm32-unknown-unknown`.
+Select an installed version with `rust-toolchain.toml` or, for example,
+`cargo +1.100.0 check`. Jobs can't add toolchains or targets: `rustup target add` and
 `rustup toolchain install` fail inside a job, so a check needing another target,
 such as `x86_64-pc-windows-gnu`, runs on Linux instead. The baseline also includes cargo-nextest 0.9.152, MSVC Build
 Tools, Git, Bun and PowerShell 7.6.7 at `C:\Program Files\PowerShell\7`.
