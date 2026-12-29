@@ -190,6 +190,32 @@ else:
         built = re.findall(r"^ +- target: (\S+)$", workflow, re.M)
         self.assertEqual(built, list(assets.TARGETS))
 
+    @unittest.skipUnless(os.name == "posix", "the release text step runs on Linux")
+    def test_optional_install_and_guide_gate(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        block = workflow.split("- name: Use the optional installation instructions", 1)[1].split("run: |\n", 1)[1]
+        command = block.split("\n      - name:", 1)[0]
+        notes = Path(".cortexkit/release-notes/v0.1.0.md")
+        text = (ROOT / notes).read_text(encoding="utf-8")
+        self.assertIn("`ck setup motor`", text)
+        self.assertNotIn("`ck setup`", text)
+        self.assertIn("does not grant server access", text)
+        for checked, candidate, ok in [(text, text, True), ("no link", text, False),
+                                       (text, "no link", False),
+                                       (text, text.replace("ck setup motor", "ck setup"), False)]:
+            with self.subTest(checked=checked, candidate=candidate):
+                root = scratch_directory(self)
+                (root / notes).parent.mkdir(parents=True)
+                (root / notes).write_text(candidate, encoding="utf-8")
+                (root / "release-text").mkdir()
+                (root / "release-text/text.md").write_text("standard text\n" + checked, encoding="utf-8")
+                result = subprocess.run(["bash", "-c", command],
+                                        cwd=root, capture_output=True, text=True,
+                                        env=dict(os.environ, VERSION="0.1.0"))
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                if ok:
+                    self.assertEqual((root / "release-text/text.md").read_text(), text)
+
     def test_a_windows_package_holds_the_exe(self):
         (self.source / "ck-motor.exe").write_text("stand-in\n")
         self.pack("windows-x64")

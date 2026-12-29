@@ -24,7 +24,9 @@ No other module or program can start jobs.
 
 ### Install the client
 
-Remote Builds is optional. CortexKit Setup offers it starting with version 0.25.66. Earlier versions of Setup do not recognize `motor`.
+The client runs on macOS 15 or later on Apple silicon, and on Linux and Windows on x64 or Arm64. These are the computers you can submit builds from. Where a build can run depends on your account.
+
+Remote Builds is optional. The client requires CortexKit 0.25.37 or later. CortexKit Setup offers it starting with version 0.25.66. Earlier versions of Setup do not recognize `motor`.
 
 ```sh
 ck setup motor
@@ -135,7 +137,7 @@ If a Linux build needs a tool of your own, run it with network access, unpack th
 
 ### Go projects
 
-On images with Go, run the usual commands from the module directory:
+Hosted machines do not yet have Go. On a build image that includes Go, run the usual commands from the module directory:
 
 ```sh
 ck motor run -- go build ./...
@@ -408,7 +410,6 @@ With Settings protection on, turning either of them back on needs your approval.
 - **A Linux job can fill its disk while it runs.** The disk belongs to that checkout, so other checkouts aren't affected.
 - **Direct callers are one caller.** Every `ck motor` command run by your user on one computer counts as the same caller and can read the same saved secrets. `ck motor cancel`'s check that you are in the job's checkout prevents accidents; it is not a security boundary.
 - **Any direct caller can end any job of this computer.** `ck motor cancel --any` needs no secret, so every program that runs as your user can end a job that an agent or another program started. In the shell of an agent's worker the command refuses to run, which prevents mistakes and not misuse. The caller of the job is told that `ck motor cancel --any` ended it, but not who used it.
-- **macOS runner setup.** motor's macOS runner installer turns off FileVault and makes the dedicated `motor` account log in automatically, because Apple's virtualization needs a logged-in session. Anyone with physical access to that Mac after a restart reaches that account.
 
 ## Settings
 
@@ -684,6 +685,8 @@ Just after a start, the sign-in can read "not confirmed yet; checking" for up to
 The report turns unhealthy when background checks keep failing or haven't succeeded for two minutes. When it is unhealthy, the reason comes first in the line.
 
 ### Common problems
+
+**"This account isn't enabled for Remote Builds".** The client is installed, but this account has no server access. Reinstalling the client won't change that. If you have another account with access, use `ck account login` to switch.
 
 **"Builds need a CortexKit account", or `hosted_account_not_found`.** Check `ck account status` first. If you are signed out, run `ck account login`. If you are already signed in, the CortexKit credential vault may not recognize Remote Builds as a program allowed to use your account. Check `ck health motor` and the installed version before changing accounts.
 
