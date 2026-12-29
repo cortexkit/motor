@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 PENDING = "pending measurement"
 # The image builds this revision, not the current checkout. Its agent must set
 # the build-volume cache paths required by rebuild_environment().
-AGENT_COMMIT = "89b8b4ed430064ea723c51c089a79b00f9610909"
+AGENT_COMMIT = "9298bd384aa1b8aea1703ad33efd4aaa1d963974"
 
 
 def seed(server):

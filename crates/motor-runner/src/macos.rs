@@ -491,13 +491,17 @@ impl Staging {
         if request.network.is_none() {
             // The workspace prefix was validated case-insensitively. Keep the
             // suffix's spelling for lookups in the case-sensitive Git tree.
-            let cwd = Path::new(request.cwd[request.workspace_key.len()..].trim_start_matches('/'));
+            let paths = crate::caller_path::request(request);
+            let cwd = crate::caller_path::run(request).caller_cwd.text();
+            let cwd =
+                Path::new(cwd[paths.caller_workspace_key.text().len()..].trim_start_matches('/'));
             let outcome = setup_log::phase("prepare Go dependencies", || {
-                let stop = || control.check();
+                let check_setup = crate::setup_control::stop_check();
+                let stop = || check_setup().and_then(|()| control.check());
                 let download = go_modules::Control::new(&stop, control.deadline);
                 prepare_go(
                     &download,
-                    host(&self.trees.mirror(&request.repository_root)),
+                    host(&self.trees.mirror(paths.caller_repository_root.text())),
                     // The checkout already listed this validated commit for source sealing.
                     &request.snapshot_commit,
                     cwd,

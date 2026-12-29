@@ -407,7 +407,7 @@ class RebuildRecipeTests(unittest.TestCase):
         self.assertEqual(manifest["tools"]["gofmt"], {"path": "/opt/motor/bin/gofmt", "sha256": pinlock.PENDING})
         with patch.object(image, "fetch") as fetch, patch.object(image, "run") as run:
             image.prepare_inputs(SimpleNamespace(work=self.root, measure=True), manifest)
-        run.assert_called_once_with("git", "archive", "--format=tar", "89b8b4ed430064ea723c51c089a79b00f9610909",
+        run.assert_called_once_with("git", "archive", "--format=tar", "9298bd384aa1b8aea1703ad33efd4aaa1d963974",
                                     cwd=image.REPOSITORY, stdout=ANY)
         fetch.assert_any_call(url, self.root / "inputs/go", sha256, True)
 

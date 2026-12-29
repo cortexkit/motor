@@ -1,7 +1,5 @@
 //! Offline Go inputs are read from the main snapshot, not from its checkout.
 
-#![allow(dead_code)] // The planner and platform callers are wired separately.
-
 mod download;
 mod manifest;
 mod name;

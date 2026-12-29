@@ -25,6 +25,7 @@ pub(super) struct LocatedManifest {
 
 #[derive(Debug)]
 pub(super) struct SumFile {
+    #[cfg(test)]
     pub(super) path: PathBuf,
     pub(super) bytes: Vec<u8>,
 }
@@ -183,6 +184,7 @@ impl<'a> Reader<'a> {
             return Ok(None);
         };
         Ok(Some(SumFile {
+            #[cfg(test)]
             path,
             bytes: self.read(&entry)?,
         }))
