@@ -135,7 +135,7 @@ The build uses the installed compiler (`GOTOOLCHAIN=local`). If `go.mod` or `go.
 
 For an offline command, the server prepares public modules from the `go.mod` that applies to the starting directory, or from the modules listed in `go.work`. Start the build in that directory rather than changing directories inside the command. The server checks each module archive and its `go.mod` against the project's `go.sum` or `go.work.sum`. It makes the verified files available through a local `GOPROXY`. It does not edit your project.
 
-**Module names and versions can reach `proxy.golang.org`.** The server requests pinned requirements, including indirect ones, not every entry in `go.sum`. For workspaces and modules that specify Go 1.16 or earlier, it also follows requirements in verified `go.mod` files. It can fetch an older version's `go.mod` without its source archive.
+**Module names and versions can reach `proxy.golang.org`.** The server requests pinned requirements, including indirect ones, not every entry in `go.sum`. For workspaces and older dependencies, it also follows requirements in verified `go.mod` files. For example, `go mod verify` can need an older version's `go.mod` even when the build does not need its source archive. The server fetches that file only if the project has its checksum.
 
 The server cannot tell from a name alone whether a repository is private. It does not receive your computer's `GOPRIVATE` or `GONOPROXY` settings. To avoid these requests, include the required source and `vendor/modules.txt` beside the active `go.mod` or, for a workspace, beside `go.work`. The server does not sign in to private registries.
 
