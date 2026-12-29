@@ -33,7 +33,7 @@ NOTICES = "THIRD-PARTY-NOTICES.md"
 MACOS_APP = "CortexKit.app/Contents"
 MODULE_ID = "motor"
 # The packages of one release, as in the matrix of .github/workflows/release.yml.
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # `ck upgrade` copies the databases named here before an update that changes
 # their format number. ck-motor keeps its records in its own journal files and
@@ -196,6 +196,28 @@ def check_linux(args):
     if problems:
         raise ValueError(f"{args.binary}: {'; '.join(problems)}")
     print(f"{args.binary}: static, loads nothing")
+
+
+def check_macos(args):
+    """Requires a thin Mach-O program that loads only macOS system libraries."""
+    environment = dict(os.environ, LC_ALL="C")
+    archs = subprocess.check_output(
+        ["lipo", "-archs", str(args.binary)], env=environment, text=True
+    ).split()
+    if archs != [args.arch]:
+        raise ValueError(f"{args.binary}: expected only {args.arch}, found {archs}")
+    lines = subprocess.check_output(
+        ["otool", "-L", str(args.binary)], env=environment, text=True
+    ).splitlines()
+    if len(lines) < 2 or lines[0] != f"{args.binary}:":
+        raise ValueError(f"{args.binary}: otool did not list the program's libraries")
+    for line in lines[1:]:
+        library, separator, versions = line.strip().rpartition(" (compatibility version ")
+        if not separator or not versions.endswith(")"):
+            raise ValueError(f"{args.binary}: unexpected otool output: {line!r}")
+        if not library.startswith(("/usr/lib/", "/System/Library/")) or ".." in library.split("/"):
+            raise ValueError(f"{args.binary}: loads a non-system library: {library}")
+        print(f"{args.binary}: loads {library}")
 
 
 def pe_imports(data):
@@ -361,6 +383,9 @@ def main():
     assembly.add_argument("--page", type=Path, required=True)
     linux = commands.add_parser("check-linux")
     linux.add_argument("binary", type=Path)
+    macos = commands.add_parser("check-macos")
+    macos.add_argument("binary", type=Path)
+    macos.add_argument("arch", choices=("arm64", "x86_64"))
     windows = commands.add_parser("check-windows")
     windows.add_argument("binary", type=Path)
     args = parser.parse_args()
@@ -373,6 +398,8 @@ def main():
             assemble(args)
         elif args.command == "check-linux":
             check_linux(args)
+        elif args.command == "check-macos":
+            check_macos(args)
         elif args.command == "check-windows":
             check_windows(args)
     except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

@@ -7,8 +7,8 @@ on:
 permissions:
   contents: read
 
-# Host-isolation and root-helper lanes need dedicated trusted infrastructure
-# and privileges; macOS tests need a real macOS host. They are not hosted CI lanes.
+# Host-isolation, root-helper and macOS VM tests are not hosted CI lanes:
+# they need dedicated infrastructure and privileges.
 # See AGENTS.md for operator build-server and macOS build-machine instructions.
 jobs:
   linux-ordinary:
@@ -205,6 +205,33 @@ jobs:
       - name: ck-motor compiles
         run: cargo check -p motor-module --all-targets --locked --target aarch64-pc-windows-msvc
 
+  macos-client-intel:
+    name: macOS client (Intel)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Focused native ck-motor tests (nonzero passed count)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          test "$(uname -m)" = x86_64
+          cargo nextest run --locked -p motor-module --no-tests fail --no-fail-fast \
+            -E 'test(/managed_settings::|vault::|hosted_salt::|cancel_any::|cli::commands::|cli::return_tests::|cli::reattach_tests::/)'
+
   python-safety:
     name: Python safety
     runs-on: ubuntu-24.04
@@ -234,7 +261,7 @@ jobs:
   ci-success:
     name: CI success
     runs-on: ubuntu-24.04
-    needs: [linux-ordinary, linux-musl-runner, windows-client, windows-client-arm64, python-safety]
+    needs: [linux-ordinary, linux-musl-runner, windows-client, windows-client-arm64, macos-client-intel, python-safety]
     if: ${{ always() }}
     steps:
       - name: All jobs succeeded
@@ -244,3 +271,6 @@ jobs:
           test "${{ needs.windows-client.result }}" = success
           test "${{ needs.windows-client-arm64.result }}" = success
           test "${{ needs.python-safety.result }}" = success
+      - name: Native Intel tests succeeded on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: test "${{ needs.macos-client-intel.result }}" = success

@@ -17,7 +17,7 @@ die() { printf 'release build: %s\n' "$*" >&2; exit 1; }
 target="${1:?usage: $0 <rust target>}"
 suffix=""
 case "$target" in
-  aarch64-apple-darwin) ;;
+  aarch64-apple-darwin | x86_64-apple-darwin) ;;
   x86_64-unknown-linux-musl | aarch64-unknown-linux-musl)
     # Rust brings its own musl for linking. The C code in the dependencies has
     # to be compiled against musl's headers too, never against glibc's.

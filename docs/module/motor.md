@@ -24,7 +24,7 @@ No other module or program can start jobs.
 
 ### Install the client
 
-The client runs on macOS 15 or later on Apple silicon, and on Linux and Windows on x64 or Arm64. These are the computers you can submit builds from. Where a build can run depends on your account.
+The client runs on macOS 15 or later on Apple silicon and Intel Macs, and on Linux and Windows on x64 or Arm64. These are the computers you can submit builds from. Where a build can run depends on your account.
 
 Remote Builds is optional. The client requires CortexKit 0.25.37 or later. CortexKit Setup offers it starting with version 0.25.66. Earlier versions of Setup do not recognize `motor`.
 

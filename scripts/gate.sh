@@ -24,13 +24,15 @@
 #     runner/Boat/tenant source pin freshness subset  -> fast (also script-tests)
 # windows-client (tests), windows-client-arm64 (check) -> not in the gate: they
 #   need Windows; windows-clippy finds what doesn't compile there
+# macos-client-intel (focused tests on main)          -> not in the gate:
+#   it needs an Intel Mac; macos-clippy checks the macOS code separately
 # ci-success / All jobs succeeded                     -> final exit status
 #
 # GitHub actions (checkout, tool installs/cache, sudo SSH/XFS setup) are not
 # replayed: Linux jobs have no host-admin privileges and use the hosted server
 # VM's provisioned tools, sshd and reflink scratch instead. The lanes check their
-# prerequisites and fail rather than silently omit checks. No hosted-only test
-# step is omitted. Operator-only isolation/VM tests are not CI push jobs.
+# prerequisites and fail rather than silently omit checks. The native-only
+# client jobs are listed above. Operator-only isolation/VM tests are not CI push jobs.
 # Extra pre-push checks: fast lockfile/unmerged checks; clippy of the code that
 # only macOS compiles, on a macOS build machine. Nothing compiles on the machine
 # the gate is started from.

@@ -25,7 +25,7 @@ finally:
 
 REVISION = "a" * 40
 VERSION = "0.1.0"
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 CAUSES = (b' {\r\n  "schema": "cortexkit.causes/v1", "owner": "motor",\r\n'
           b'  "causes": [{"code": "fixture", "group": "other", "about": "caf\xc3\xa9"}]\r\n}\r\n')
 EMPTY_CAUSES = b'{"schema":"cortexkit.causes/v1","owner":"motor","causes":[]}'
@@ -54,7 +54,7 @@ class ReleaseAssets(unittest.TestCase):
         self.causes_bytes = CAUSES
 
     def pack(self, target):
-        if target == "darwin-arm64":
+        if target.startswith("darwin-"):
             # The release workflow's shared step makes this ZIP, on a Mac.
             self.built.mkdir(exist_ok=True)
             with ZipFile(self.built / f"ck-motor-{target}.zip", "w") as archive:
@@ -97,7 +97,7 @@ else:
         self.pack(target)
 
     def test_a_verified_archive_gets_its_checksum(self):
-        for target in ("linux-x64", "darwin-arm64"):
+        for target in ("linux-x64", "darwin-arm64", "darwin-x64"):
             with self.subTest(target):
                 self.build(target)
                 self.verify(target)
@@ -107,11 +107,13 @@ else:
                 self.assertEqual((self.built / f"causes-motor-{target}.json").read_bytes(), CAUSES)
 
     def test_a_macos_package_holds_only_the_app(self):
-        self.build("darwin-arm64")
-        with ZipFile(self.built / "ck-motor-darwin-arm64.zip", "a") as archive:
-            archive.writestr("ck-motor", "beside the app")
-        with self.assertRaisesRegex(ValueError, "expected only a nonempty CortexKit.app"):
-            self.verify("darwin-arm64")
+        for target in ("darwin-arm64", "darwin-x64"):
+            with self.subTest(target):
+                self.build(target)
+                with ZipFile(self.built / f"ck-motor-{target}.zip", "a") as archive:
+                    archive.writestr("ck-motor", "beside the app")
+                with self.assertRaisesRegex(ValueError, "expected only a nonempty CortexKit.app"):
+                    self.verify(target)
 
     def test_a_binary_reporting_another_build_gets_no_checksum(self):
         cases = {
@@ -145,7 +147,7 @@ else:
             path.chmod(0o755)
             self.pack(target)
             archive = self.built / f"ck-motor-{target}.zip"
-            if target != "darwin-arm64":
+            if not target.startswith("darwin-"):
                 with ZipFile(archive) as zipped:
                     self.assertEqual(zipped.namelist(), [program, "THIRD-PARTY-NOTICES.md"])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -187,8 +189,18 @@ else:
 
     def test_the_workflow_builds_what_a_release_holds(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        built = re.findall(r"^ +- target: (\S+)$", workflow, re.M)
+        build, _ = workflow.split("\n  start-on-oldest-macos:\n", 1)
+        built = re.findall(r"^ +- target: (\S+)$", build, re.M)
         self.assertEqual(built, list(assets.TARGETS))
+        self.assertIn("- target: darwin-x64\n            runner: macos-15-intel\n"
+                      "            rust_target: x86_64-apple-darwin", build)
+
+    def test_the_workflow_starts_both_macos_packages_natively(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        startup = workflow.split("\n  start-on-oldest-macos:\n", 1)[1].split("\n  assemble:\n", 1)[0]
+        matrix = re.findall(r"^ +- runner: (\S+)\n +target: (\S+)\n +arch: (\S+)$", startup, re.M)
+        self.assertEqual(matrix, [("macos-15", "darwin-arm64", "arm64"),
+                                  ("macos-15-intel", "darwin-x64", "x86_64")])
 
     @unittest.skipUnless(os.name == "posix", "the release text step runs on Linux")
     def test_optional_install_and_guide_gate(self):
@@ -298,6 +310,41 @@ Program Headers:
         self.assertEqual(assets.linux_problems(interpreter, needed), ["loads libc.so.6", "needs a dynamic loader"])
         # Output that names no segments says nothing about the program.
         self.assertEqual(assets.linux_problems("", ""), ["has no loadable part"])
+
+    def check_macos(self, arch, archs, otool_output):
+        binary = Path("CortexKit.app/Contents/MacOS/ck-motor")
+        output = {("lipo", "-archs", str(binary)): archs,
+                  ("otool", "-L", str(binary)): otool_output}
+        with patch.object(assets.subprocess, "check_output", side_effect=lambda command, **_: output[tuple(command)]):
+            assets.check_macos(argparse.Namespace(binary=binary, arch=arch))
+
+    MACOS_HEADER = "CortexKit.app/Contents/MacOS/ck-motor:\n"
+    MACOS_VERSIONS = " (compatibility version 1.0.0, current version 1.0.0)\n"
+
+    def test_a_thin_macos_program_can_link_system_libraries(self):
+        dependencies = self.MACOS_HEADER + "".join(f"\t{name}{self.MACOS_VERSIONS}" for name in (
+            "/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        ))
+        for arch in ("arm64", "x86_64"):
+            with self.subTest(arch):
+                self.check_macos(arch, arch + "\n", dependencies)
+
+    def test_a_macos_program_with_the_wrong_architecture_is_refused(self):
+        for archs in ("arm64\n", "x86_64 arm64\n", ""):
+            with self.subTest(archs), self.assertRaisesRegex(ValueError, "expected only x86_64"):
+                self.check_macos("x86_64", archs, "")
+
+    def test_a_macos_program_loading_a_non_system_library_is_refused(self):
+        for library in ("/opt/homebrew/lib/libz.dylib", "/usr/local/lib/libssl.dylib", "@rpath/libssl.dylib",
+                        "@loader_path/libssl.dylib", "/System/LibraryExtra/libssl.dylib",
+                        "/usr/lib/../../usr/local/lib/libssl.dylib"):
+            with self.subTest(library), self.assertRaisesRegex(ValueError, re.escape(library)):
+                self.check_macos("x86_64", "x86_64\n", f"{self.MACOS_HEADER}\t{library}{self.MACOS_VERSIONS}")
+
+    def test_macos_dependency_check_cannot_pass_without_a_library_list(self):
+        for output in ("", self.MACOS_HEADER, self.MACOS_HEADER + "\tunknown field\n"):
+            with self.subTest(output), self.assertRaisesRegex(ValueError, "otool"):
+                self.check_macos("x86_64", "x86_64\n", output)
 
     @staticmethod
     def windows_binary(imports):
@@ -470,6 +517,7 @@ class ReleaseBuild(unittest.TestCase):
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.tool(tools / "rustc", "print('/toolchain')\n")
         self.tool(tools / "musl-gcc", "")
+        self.tool(tools / "nm", "")
         self.tool(tools / "cargo", """import json, os, pathlib, sys
 names = ('MOTOR_BUILD_COMMIT', 'CK_BUILD_GIT_SHA', 'CK_BUILD_GIT_STATUS', 'CK_BUILD_LOCK_DIGEST',
          'CC_x86_64_unknown_linux_musl', 'RUSTFLAGS')
@@ -524,6 +572,17 @@ program.chmod(0o755)
         self.assertIn(f"0.1.0 ({self.commit})", result.stdout)
         built = self.root / "target" / self.TARGET / "release"
         self.assertEqual([path.name for path in built.iterdir()], ["ck-motor"])
+
+    def test_cargo_builds_the_intel_macos_client(self):
+        target = "x86_64-apple-darwin"
+        result = self.build(target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trace = json.loads(self.trace.read_text())
+        self.assertEqual(trace["args"], ["rustc", "--locked", "--release", "--target", target,
+                                         "--config", "target/release-build.toml",
+                                         "-p", "motor-module", "--bin", "ck-motor", "--"])
+        self.assertIn(f"0.1.0 ({self.commit})", result.stdout)
+        self.assertTrue((self.root / "target" / target / "release/ck-motor").is_file())
 
     def test_a_program_that_is_not_this_clean_commit_is_refused(self):
         for case, env, message in (
