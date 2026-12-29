@@ -803,16 +803,18 @@ impl Command {
 
     /// Overlay the loaded user's Windows environment without inheriting service variables.
     /// Agent-owned values still take precedence over accepted request values.
-    /// `parallelism` fills the job and thread counts that nobody set.
+    /// Go gets the guest's processor count; `parallelism` fills unset Cargo and test counts.
     pub fn environment(
         &self,
         profile: &str,
         base: BTreeMap<String, String>,
         git_bin: &str,
+        processors: u32,
         parallelism: u32,
     ) -> io::Result<BTreeMap<String, String>> {
         self.validate()?;
         let cargo_home = format!("{profile}\\.cargo");
+        let go_home = format!("{CACHE_MOUNT}.go");
         let mut env: BTreeMap<_, _> = base
             .into_iter()
             .map(|(key, value)| (key.to_uppercase(), value))
@@ -830,6 +832,11 @@ impl Command {
             ("TEMP", format!("{profile}\\AppData\\Local\\Temp")),
             ("CARGO_NET_OFFLINE", "true".into()),
             ("BUN_INSTALL_CACHE_DIR", bun::CACHE_DIR.into()),
+            ("GOTOOLCHAIN", "local".into()),
+            ("GOCACHE", format!("{go_home}\\build")),
+            ("GOMODCACHE", format!("{go_home}\\pkg\\mod")),
+            ("GOPATH", go_home),
+            ("GOMAXPROCS", processors.to_string()),
             ("CARGO_NET_GIT_FETCH_WITH_CLI", "true".into()),
             ("GIT_CONFIG_GLOBAL", format!("{cargo_home}\\gitconfig")),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
@@ -2308,6 +2315,7 @@ mod tests {
                 base.clone(),
                 "C:\\Program Files\\Git\\ucrt64\\bin",
                 4,
+                4,
             )
             .unwrap();
         for (key, value) in base {
@@ -2340,6 +2348,7 @@ mod tests {
                 base,
                 "C:\\Program Files\\Git\\ucrt64\\bin",
                 4,
+                4,
             )
             .unwrap();
         assert_eq!(env["RUST_TEST_THREADS"], "2");
@@ -2359,6 +2368,7 @@ mod tests {
                 base,
                 "C:\\Program Files\\Git\\ucrt64\\bin",
                 8,
+                8,
             )
             .unwrap();
         assert_eq!(env["CARGO_BUILD_JOBS"], "3");
@@ -2374,6 +2384,7 @@ mod tests {
                     "C:\\Users\\motor-job",
                     base_environment(),
                     "C:\\Program Files\\Git\\ucrt64\\bin",
+                    4,
                     4,
                 )
                 .is_err()
@@ -2393,6 +2404,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
+                4,
                 4,
             )
             .unwrap();
@@ -2422,6 +2434,7 @@ mod tests {
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
                 4,
+                4,
             )
             .unwrap();
         let paths: Vec<_> = env["PATH"].split(';').collect();
@@ -2444,6 +2457,7 @@ mod tests {
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
                 4,
+                4,
             )
             .unwrap();
         assert_eq!(
@@ -2462,6 +2476,7 @@ mod tests {
                     base_environment(),
                     "C:\\Program Files\\Git\\mingw64\\bin",
                     4,
+                    4,
                 )
                 .unwrap()
                 .get("CARGO_TARGET_DIR")
@@ -2475,6 +2490,7 @@ mod tests {
                     "C:\\Users\\motor-job",
                     base_environment(),
                     "C:\\Program Files\\Git\\mingw64\\bin",
+                    4,
                     4,
                 )
                 .unwrap();

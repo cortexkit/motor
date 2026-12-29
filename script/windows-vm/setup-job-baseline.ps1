@@ -321,6 +321,45 @@ $installedNpmVersion = & npm.cmd --version
 if ($LASTEXITCODE -ne 0 -or $installedNpmVersion -cne $npmVersion) { throw 'Machine-wide npm version verification failed' }
 Write-Host "Verified machine-wide Node $nodeVersion and npm $npmVersion with protected user read/execute access"
 
+# Keep the full Go tree, including the compiler and standard library, for offline jobs.
+# SHA-256 source: https://go.dev/dl/#go1.27.5
+$goVersion = '1.27.5'
+$goSha256 = 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847'
+$goArchive = Join-Path $motor 'go1.27.5.windows-amd64.zip'
+$goInstall = 'C:\Go'
+if (Test-Path -LiteralPath $goInstall) { throw 'Go destination already exists; use a fresh provisioning image' }
+try {
+    Invoke-WebRequest 'https://go.dev/dl/go1.27.5.windows-amd64.zip' -OutFile $goArchive -UseBasicParsing
+    if ((Get-FileHash -LiteralPath $goArchive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $goSha256) {
+        throw 'Go archive SHA-256 mismatch'
+    }
+    New-Item $goInstall -ItemType Directory | Out-Null
+    & icacls $goInstall /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+    if ($LASTEXITCODE -ne 0) { throw 'Go root ACL setup failed' }
+    Expand-Archive -LiteralPath $goArchive -DestinationPath $goInstall
+    Get-ChildItem -LiteralPath "$goInstall\go" -Force | Move-Item -Destination $goInstall
+    Remove-Item -LiteralPath "$goInstall\go" -Force
+    & icacls "$goInstall\*" /reset /T /L /Q
+    if ($LASTEXITCODE -ne 0) { throw 'Go ACL inheritance reset failed' }
+    & icacls $goInstall /setowner '*S-1-5-32-544' /T /L /Q
+    if ($LASTEXITCODE -ne 0) { throw 'Go ownership setup failed' }
+} finally {
+    Remove-Item -LiteralPath $goArchive -Force -ErrorAction SilentlyContinue
+}
+$goBin = "$goInstall\bin"
+# Check the installed files without running Go as administrator.
+if ((Get-Content -LiteralPath "$goInstall\VERSION" -TotalCount 1) -cne "go$goVersion") {
+    throw 'Machine-wide Go VERSION file does not match the pin'
+}
+foreach ($command in @('go.exe', 'gofmt.exe')) {
+    if (-not (Test-Path -LiteralPath "$goBin\$command" -PathType Leaf)) { throw "Machine-wide Go is missing $command" }
+}
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+if (($machinePath -split ';' | ForEach-Object { $_.TrimEnd('\') }) -notcontains $goBin) {
+    [Environment]::SetEnvironmentVariable('Path', "$goBin;$machinePath", 'Machine')
+}
+Write-Host "Installed machine-wide Go $goVersion with protected user read/execute access"
+
 $bytes = New-Object byte[] 48
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 $rng.GetBytes($bytes)

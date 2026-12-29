@@ -131,6 +131,75 @@ class QualificationReadinessTests(unittest.TestCase):
         source = (HERE / "qualify-jobs.py").read_text()
         self.assertIn('+ BUN_VERSION_CHECK + " || exit $?; " + ', source)
 
+    def test_real_jobs_check_go_even_with_a_custom_gate(self):
+        source = (HERE / "qualify-jobs.py").read_text()
+        self.assertTrue('+ GO_CHECK + " || exit $?; " + ' in source, "the real jobs must require the Go check")
+
+    def test_go_protection_requires_native_tools_and_create_new_markers(self):
+        probe = re.search(r"pwsh -NoProfile -NonInteractive -EncodedCommand (\S+)", JOBS.GO_CHECK)
+        if probe is None:
+            self.fail("Go qualification must run the native protection probe")
+        script = base64.b64decode(probe[1]).decode("utf-16le")
+        for required in (
+            "@('go.exe', 'gofmt.exe')",
+            "(Get-Command $tool -CommandType Application -ErrorAction Stop).Source",
+            r'$actual -ine "C:\Go\bin\$tool"',
+            r"@('C:\Go', 'C:\Go\bin', 'C:\Go\src')",
+            "Join-Path $directory ('motor-go-probe-' + [Guid]::NewGuid() + '.tmp')",
+            "[IO.File]::Open($marker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)",
+            "if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { continue }\n        throw",
+            "try { $file.Dispose() } finally { [IO.File]::Delete($marker) }",
+            'throw "Go install directory is writable: $directory"',
+        ):
+            self.assertTrue(required in script, f"missing protection check: {required}")
+        self.assertEqual(script.count("[IO.File]::Delete("), 1)
+        self.assertLess(script.index("[IO.FileMode]::CreateNew"), script.index("[UnauthorizedAccessException]"))
+        self.assertLess(script.index("[UnauthorizedAccessException]"), script.index("[IO.File]::Delete("))
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash Go check")
+    def test_go_check_rejects_wrong_native_environment_and_failed_steps(self):
+        stubs = r"""
+go() {
+    test "$FAIL_AT" != "$1" || return 7
+    case "$*" in
+        version) printf '%s\n' "$GO_VERSION" ;;
+        'env GOROOT GOPATH GOCACHE GOMODCACHE GOTOOLCHAIN') printf '%s\n' "$GO_ENV_REPORT" ;;
+        'build -o motor-go-probe.exe .')
+            grep -Fxq 'go 1.27.5' go.mod && grep -Fxq 'import "strings"' main.go &&
+            printf '%s\n' '#!/bin/sh' 'printf "MOTOR\n"' > motor-go-probe.exe && chmod +x motor-go-probe.exe ;;
+        'test -count=1 .') grep -Fq 'func TestGreeting(' main_test.go ;;
+        *) return 99 ;;
+    esac
+}
+gofmt() {
+    test "$FAIL_AT" != gofmt && test "$*" = '-w main.go main_test.go' &&
+    printf '%s\n' 'func greeting() string { return strings.ToUpper("motor") }' >> main.go
+}
+pwsh() {
+    test "$#" -eq 4 && test "$1 $2 $3" = '-NoProfile -NonInteractive -EncodedCommand' &&
+    test -n "$4" && test "$FAIL_AT" != protection
+}
+"""
+        version = "go version go1.27.5 windows/amd64"
+        native = "\n".join((r"C:\Go", r"C:\t\.go", r"C:\t\.go\build", r"C:\t\.go\pkg\mod", "local"))
+        for reported, variables, failure, passes in (
+            (version, native, "", True), (version + "\r", native.replace("\n", "\r\n") + "\r", "", True),
+            (version, native.lower(), "", True),
+            (version.replace("1.27.5", "1.27.50"), native, "", False),
+            (version.replace("windows/amd64", "windows/arm64"), native, "", False),
+            (version, native.replace(r"C:\Go", r"C:\unexpected\Go"), "", False),
+            (version, native.replace(r"C:\t\.go\build", r"C:\unexpected\build"), "", False),
+            (version, native.replace("local", "auto"), "", False),
+            *((version, native, step, False) for step in ("version", "env", "protection", "gofmt", "build", "test")),
+        ):
+            with self.subTest(reported=reported, variables=variables, failure=failure):
+                environment = dict(os.environ, GO_VERSION=reported, GO_ENV_REPORT=variables, FAIL_AT=failure, GOTOOLCHAIN="local",
+                                   GOPATH=r"C:\t\.go", GOCACHE=r"C:\t\.go\build", GOMODCACHE=r"C:\t\.go\pkg\mod")
+                result = subprocess.run(["bash", "-c", stubs + JOBS.GO_CHECK], cwd=self.root,
+                                        capture_output=True, text=True, env=environment)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+                self.assertEqual(list(self.root.glob(".motor-go.*")), [])
+
     def test_real_jobs_check_the_configured_processors_even_with_a_custom_gate(self):
         source = (HERE / "qualify-jobs.py").read_text()
         self.assertIn('date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + ', source)
@@ -161,9 +230,18 @@ class QualificationReadinessTests(unittest.TestCase):
             with self.subTest(configured=configured, memory=memory, guest=guest, defaults=defaults):
                 environment = dict(os.environ, **dict(zip(
                     ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"), map(str, defaults))))
+                environment["GOMAXPROCS"] = str(configured)
                 command = f"pwsh() {{ printf '%s\n' '{guest}'; }}; " + JOBS.parallelism_check(configured, memory)
                 result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=environment)
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash processor guard")
+    def test_go_processor_check_rejects_the_memory_limited_cargo_count(self):
+        environment = dict(os.environ, CARGO_BUILD_JOBS="5", RUST_TEST_THREADS="5", NEXTEST_TEST_THREADS="5",
+                           GOMAXPROCS="5")
+        command = "pwsh() { printf '8\\n'; }; " + JOBS.parallelism_check(8, 8192)
+        result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash version guard")
     def test_bun_version_check_rejects_wrong_missing_and_failed_bun(self):

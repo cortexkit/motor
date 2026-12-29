@@ -18,12 +18,11 @@ pub fn default_for(processors: u32, usable_memory_bytes: u64) -> u32 {
     processors.min(by_memory).max(1)
 }
 
-/// The default for the machine this process runs on.
+/// The job count for the guest's processors, limited by its memory.
 #[cfg(windows)]
-pub fn guest_default() -> std::io::Result<u32> {
+pub fn guest_default(processors: u32) -> std::io::Result<u32> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-    let processors = std::thread::available_parallelism()?.get();
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -32,10 +31,7 @@ pub fn guest_default() -> std::io::Result<u32> {
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(default_for(
-        u32::try_from(processors).unwrap_or(u32::MAX),
-        status.ullTotalPhys,
-    ))
+    Ok(default_for(processors, status.ullTotalPhys))
 }
 
 #[cfg(test)]
