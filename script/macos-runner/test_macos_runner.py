@@ -50,6 +50,13 @@ def pending():
     return pinlock.seed(SERVER)
 
 
+def remove_go(manifest):
+    del manifest["sources"]["go"]
+    for name in ("go", "gofmt"):
+        del manifest["tools"][name]
+    manifest["job_environment_by_role"]["macos"] = copy.deepcopy(parity.ENVIRONMENT)
+
+
 def ready(rebuild=True):
     manifest = pending()
     if not rebuild:
@@ -60,6 +67,7 @@ def ready(rebuild=True):
                                        for name in parity.rust_toolchains(SERVER) if name != parity.REBUILD_RUST}
         del manifest["sources"]["cmake"]
         del manifest["tools"]["cmake"]
+        remove_go(manifest)
 
     def fill(value) -> Any:
         if isinstance(value, dict):
@@ -87,7 +95,13 @@ def observed(manifest, tmp):
                   installed_manifest_sha256=parity.manifest_digest(manifest),
                   rust_target_payloads={name: True for name in manifest["rust_toolchains"]},
                   tools=copy.deepcopy(manifest["tools"]), cargo_binaries={},
-                  job_environment={key: value for key, value in parity.ENVIRONMENT.items() if key != "TMPDIR"})
+                  job_environment={key: parity.job_value(value)
+                                   for key, value in manifest["job_environment_by_role"]["macos"].items()
+                                   if key != "TMPDIR"})
+    if "go" in manifest["tools"]:
+        result.update(go_writable=False, go_smoke="passed")
+        for name in ("go", "gofmt"):
+            result["tools"][name]["symlink"] = "../go/bin/" + name
     result["job_environment"]["TMPDIR"] = str(tmp)
     for name, spec in manifest["cargo_binaries"].items():
         result["cargo_binaries"][name] = ({"symlink": "rustup"} if spec.get("proxy") else copy.deepcopy(spec))
@@ -371,6 +385,114 @@ class RebuildRecipeTests(unittest.TestCase):
         self.assertEqual(manifest["tools"]["cmake"]["version"], SERVER["tools"]["cmake"]["observed_build_server_version"])
         self.assertEqual(manifest["tools"]["cmake"]["path"], "/opt/motor/bin/cmake")
 
+    def test_seed_and_measurement_download_pin_the_official_go_archive(self):
+        manifest = pending()
+        url = "https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz"
+        sha256 = "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
+        self.assertEqual(manifest["sources"]["go"], {"version": "1.27.5", "url": url, "sha256": sha256})
+        self.assertEqual(manifest["tools"]["go"], {
+            "path": "/opt/motor/bin/go", "version": "go version go1.27.5 darwin/arm64", "sha256": pinlock.PENDING})
+        self.assertEqual(manifest["tools"]["gofmt"], {"path": "/opt/motor/bin/gofmt", "sha256": pinlock.PENDING})
+        with patch.object(image, "fetch") as fetch, patch.object(image, "run"):
+            image.prepare_inputs(SimpleNamespace(work=self.root, measure=True), manifest)
+        fetch.assert_any_call(url, self.root / "inputs/go", sha256, True)
+
+    def test_new_provision_and_seal_refuse_a_manifest_without_go(self):
+        manifest = ready()
+        remove_go(manifest)
+        parity.validate(manifest, SERVER)
+        for operation, args in (
+                (image.provision, (SimpleNamespace(measure=True), manifest)),
+                (guest.provision, (manifest, self.root, True)),
+                (image.seal, (SimpleNamespace(), manifest)),
+                (guest.seal, (manifest, "motorbuild", self.root)),
+                (image.finalize, (SimpleNamespace(), manifest))):
+            with self.subTest(operation=operation.__module__ + "." + operation.__name__), \
+                    self.assertRaisesRegex(ValueError, "official Go archive pin"):
+                operation(*args)
+
+    def test_job_parity_requires_pinned_go_tools_private_caches_and_smoke_success(self):
+        manifest = ready()
+        tmp = self.root / "motor-job-qualification"
+        tmp.mkdir()
+        actual = observed(manifest, tmp)
+        self.assertEqual(parity.differences(manifest, actual, job=True), [])
+        actual["job_environment"].update(GOTOOLCHAIN="auto", GOCACHE="/Users/motorjob/go-cache", GOMAXPROCS="0")
+        actual["tools"]["go"]["version"] = "go version go1.27.4 darwin/arm64"
+        actual["tools"]["gofmt"]["symlink"] = None
+        actual.update(go_writable=True, go_smoke="go test failed")
+        errors = parity.differences(manifest, actual, job=True)
+        self.assertEqual({line.partition(":")[0] for line in errors}, {
+            "go version", "gofmt symlink", "job GOTOOLCHAIN", "job GOCACHE", "job GOMAXPROCS",
+            "job Go installation writable", "job Go smoke (gofmt, build, test)"})
+
+    def test_go_job_smoke_formats_builds_and_tests_an_offline_stdlib_module(self):
+        env = dict(parity.rebuild_environment(), TMPDIR=str(self.root), GOMAXPROCS="2")
+        tools = ready()["tools"]
+
+        def output(tool, *args, cwd, env, **kwargs):
+            self.assertEqual(cwd.parent, self.root)
+            self.assertIn("go 1.27.5", (cwd / "go.mod").read_text())
+            self.assertIn('import "strings"', (cwd / "main.go").read_text())
+            self.assertIn("func TestAnswer", (cwd / "main_test.go").read_text())
+            self.assertEqual((env["GOTOOLCHAIN"], env["GOPROXY"], env["GOSUMDB"]), ("local", "off", "off"))
+            if tool == "/opt/motor/bin/gofmt":
+                with (cwd / "main.go").open("a") as source:
+                    source.write("\n")
+
+        with patch.object(parity, "output", side_effect=output) as commands:
+            parity.go_job_smoke(tools, env)
+        self.assertEqual([call.args for call in commands.call_args_list], [
+            ("/opt/motor/bin/gofmt", "-w", "main.go", "main_test.go"),
+            ("/opt/motor/bin/go", "build", "-o", "image-check", "."),
+            ("/opt/motor/bin/go", "test", "-count=1", "."),
+        ])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def go_archive(self):
+        archive = self.root / "go.tar.gz"
+        with tarfile.open(archive, "w:gz") as stream:
+            for name in ("bin/go", "bin/gofmt", "src/fmt/print.go"):
+                data = name.encode()
+                info = tarfile.TarInfo("go/" + name)
+                info.mode, info.size = (0o755 if name.startswith("bin/") else 0o644), len(data)
+                stream.addfile(info, io.BytesIO(data))
+        prefix = self.root / "opt/motor"
+        (prefix / "bin").mkdir(parents=True)
+        return archive, prefix
+
+    def test_go_archive_mismatch_is_rejected_before_extraction(self):
+        archive, prefix = self.go_archive()
+        with patch.object(guest, "PREFIX", prefix), patch.object(guest, "unpack", wraps=guest.unpack) as unpack:
+            with self.assertRaisesRegex(ValueError, "source SHA-256 differs: go"):
+                guest.install_go(archive)
+        unpack.assert_not_called()
+        self.assertEqual(list(prefix.iterdir()), [prefix / "bin"])
+
+    def test_go_install_keeps_standard_library_and_readonly_cli_without_overlay(self):
+        archive, prefix = self.go_archive()
+        source = dict(parity.GO_SOURCE, sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+        with patch.object(guest, "PREFIX", prefix), patch.object(parity, "GO_SOURCE", source):
+            guest.install_go(archive)
+            with self.assertRaisesRegex(ValueError, "installation paths must be fresh"):
+                guest.install_go(archive)
+            with patch.object(guest.os, "chown") as chown:
+                guest.make_readonly()
+        try:
+            for name in ("go", "gofmt"):
+                path = prefix / "bin" / name
+                self.assertEqual(os.readlink(path), "../go/bin/" + name)
+                self.assertEqual(path.read_bytes(), ("bin/" + name).encode())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o555)
+                chown.assert_any_call(prefix / "go/bin" / name, 0, 0)
+            payload = prefix / "go/src/fmt/print.go"
+            self.assertEqual(payload.read_bytes(), b"src/fmt/print.go")
+            self.assertEqual(payload.stat().st_mode & 0o777, 0o444)
+        finally:
+            for path in [prefix, *prefix.rglob("*")]:
+                if path.is_dir() and not path.is_symlink():
+                    path.chmod(0o755)
+
     def test_rebuilt_manifest_validates_before_and_after_linux_catches_up(self):
         manifest = ready(rebuild=True)
         pinlock.require_ready(manifest)
@@ -433,7 +555,7 @@ class RebuildRecipeTests(unittest.TestCase):
             pinlock.candidate(manifest, wrong, {}, "d" * 64, {})
         self.assertTrue(parity.differences(manifest, actual))
 
-    def test_capture_measures_numbered_cargo_and_cmake_version_and_hash(self):
+    def test_capture_measures_tools_and_runs_the_go_job_smoke(self):
         manifest = ready(rebuild=True)
         cargo, rustup = self.root / "cargo", self.root / "rustup"
         (cargo / "bin").mkdir(parents=True)
@@ -449,6 +571,14 @@ class RebuildRecipeTests(unittest.TestCase):
             (lib / "libstd-test.rlib").write_bytes(b"std")
         cmake = self.root / "cmake"
         cmake.write_bytes(b"official cmake executable")
+        (self.root / "bin").mkdir()
+        (self.root / "go/bin").mkdir(parents=True)
+        job_tools = {"cmake": str(cmake)}
+        for name in ("go", "gofmt"):
+            (self.root / "go/bin" / name).write_bytes(name.encode())
+            path = self.root / "bin" / name
+            path.symlink_to("../go/bin/" + name)
+            job_tools[name] = str(path)
         manifest.update(cargo_home=str(cargo), rustup_home=str(rustup))
         (self.root / "toolchain.json").write_text(json.dumps(manifest))
 
@@ -467,17 +597,29 @@ class RebuildRecipeTests(unittest.TestCase):
                 return "minimal"
             if args[0] == str(cmake):
                 return "cmake version 4.2.3\n\nCMake suite maintained and supported by Kitware"
+            if args[0] == job_tools["go"]:
+                return "go version go1.27.5 darwin/arm64"
+            if args[0] == job_tools["gofmt"]:
+                self.fail("gofmt has no version switch")
             if args[0] == str(rustup / "toolchains/1.100.0-aarch64-apple-darwin/bin/cargo"):
                 return "cargo 1.100.0 (3acc79c0c 2026-11-05)"
             return "rustup 1.29.1" if args[0].endswith("rustup") else "rustc 1.99.0"
 
+        job_env = {key: value for key, value in observed(manifest, self.root)["job_environment"].items() if value is not None}
         with patch.object(parity, "PREFIX", str(self.root)), patch.object(parity, "output", side_effect=output) as command, \
-                patch.object(parity.shutil, "which", side_effect=lambda name, **kw: str(cmake) if name == "cmake" else None):
-            actual = parity.capture(manifest)
+                patch.object(parity.shutil, "which", side_effect=lambda name, **kw: job_tools.get(name)), \
+                patch.dict(os.environ, job_env, clear=True), patch.object(parity, "writable_tree", return_value=False), \
+                patch.object(parity, "go_job_smoke") as smoke:
+            actual = parity.capture(manifest, job=True)
+        smoke.assert_called_once()
+        self.assertEqual(actual["go_smoke"], "passed")
         command.assert_any_call(str(rustup / "toolchains/1.100.0-aarch64-apple-darwin/bin/cargo"), "--version", env=ANY)
+        command.assert_any_call(job_tools["go"], "version", env={"GOENV": "off", "GOTOOLCHAIN": "local"})
         self.assertEqual(actual["rust_toolchains"][parity.REBUILD_RUST]["cargo"], "cargo 1.100.0 (3acc79c0c 2026-11-05)")
         self.assertEqual(actual["tools"]["cmake"]["version"], "cmake version 4.2.3")
         self.assertEqual(actual["tools"]["cmake"]["sha256"], hashlib.sha256(b"official cmake executable").hexdigest())
+        self.assertEqual(actual["tools"]["go"]["version"], "go version go1.27.5 darwin/arm64")
+        self.assertEqual(actual["tools"]["gofmt"]["sha256"], hashlib.sha256(b"gofmt").hexdigest())
 
     def test_cmake_install_preserves_modules_and_exposes_only_cli_on_job_path(self):
         archive = self.root / "cmake.tar.gz"

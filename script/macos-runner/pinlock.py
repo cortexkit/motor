@@ -47,16 +47,19 @@ def seed(server):
             "bash": {"version": "5.2.37", "url": "https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz",
                      "sha256": "9599b22ecd1d5787ad7d3b7bf0c59f312b3396d1e281175dd1f8a4014da621ff"},
             "cmake": copy.deepcopy(parity.CMAKE_SOURCE),
+            "go": copy.deepcopy(parity.GO_SOURCE),
         },
         "tools": {
             "bun": {"path": "/opt/motor/bun/bin/bun", "version": server["tools"]["bun"]["version"], "sha256": PENDING},
             "git": {"path": "/opt/motor/bin/git", "version": server["tools"]["git"]["version"], "sha256": PENDING},
             "bash": {"path": "/opt/motor/bin/bash", "version": PENDING, "sha256": PENDING},
             "cmake": {"path": "/opt/motor/bin/cmake", "version": parity.CMAKE_VERSION, "sha256": PENDING},
+            "go": {"path": "/opt/motor/bin/go", "version": parity.GO_VERSION, "sha256": PENDING},
+            "gofmt": {"path": "/opt/motor/bin/gofmt", "sha256": PENDING},
         },
         "agent": {"commit": AGENT_COMMIT, "sha256": PENDING},
         "prep_tools": {name: {"path": "bin/" + name, "sha256": PENDING} for name in ("cargo", "rustc", "bun", "git")},
-        "job_environment_by_role": {"macos": copy.deepcopy(parity.ENVIRONMENT)},
+        "job_environment_by_role": {"macos": copy.deepcopy(parity.rebuild_environment())},
     }
 
 
@@ -68,7 +71,7 @@ def pending(value, path=""):
     return [path] if value == PENDING else []
 
 
-def require_ready(manifest):
+def require_ready(manifest, *, require_go=False):
     missing = pending(manifest)
     if missing or manifest.get("release_status") != "reviewed":
         raise ValueError("macOS pin lock is not reviewed; measure, review and commit the candidate first: " + ", ".join(missing))
@@ -77,6 +80,10 @@ def require_ready(manifest):
     for source in [*manifest["sources"].values(), *(row["source"] for row in manifest["cargo_installs"] if "git" in row)]:
         if not parity.sha256(source.get("sha256")):
             raise ValueError("invalid source SHA-256")
+    if parity.validate_go(manifest, required=require_go):
+        for name in parity.GO_TOOLS:
+            if not parity.sha256(manifest["tools"][name].get("sha256")):
+                raise ValueError("missing measured Go tool SHA-256: " + name)
     for row in [manifest["ipsw"], manifest["agent"], *manifest["prep_tools"].values()]:
         if not parity.sha256(row.get("sha256")):
             raise ValueError("invalid artifact SHA-256")
@@ -97,9 +104,12 @@ def candidate(manifest, actual, sources, agent_sha256, prep_tools):
             if actual["rust_toolchains"][name].get(key) != spec[key]:
                 raise ValueError("measured Rust " + key + " differs: " + name)
     for name, spec in manifest["tools"].items():
+        row = actual["tools"].get(name) or {}
         for key in ("path", "version"):
-            if spec[key] != PENDING and actual["tools"].get(name, {}).get(key) != spec[key]:
+            if spec.get(key) != PENDING and row.get(key) != spec.get(key):
                 raise ValueError("measured tool " + key + " differs: " + name)
+        if name in parity.GO_TOOLS and row.get("symlink") != "../go/bin/" + name:
+            raise ValueError("measured Go tool symlink differs: " + name)
     result = copy.deepcopy(manifest)
     result["release_status"] = "pending review"
     result["rust_toolchains"] = actual["rust_toolchains"]
@@ -108,7 +118,8 @@ def candidate(manifest, actual, sources, agent_sha256, prep_tools):
         if not row.get("proxy"):
             row["sha256"] = actual["cargo_binaries"][name]["sha256"]
     for name in result["tools"]:
-        result["tools"][name].update(actual["tools"][name])
+        result["tools"][name].update({key: value for key, value in actual["tools"][name].items()
+                                      if key != "symlink"})
     for name, value in sources.items():
         result["sources"][name]["sha256"] = value
     result["agent"]["sha256"] = agent_sha256

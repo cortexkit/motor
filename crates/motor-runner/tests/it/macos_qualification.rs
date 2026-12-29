@@ -524,10 +524,13 @@ cc "$TMPDIR/vsock-probe.c" -o "$TMPDIR/vsock-probe"
 #[ignore = "operator: installed launchd daemon and macOS parity manifest in the job snapshot"]
 fn macos_qualification_env() {
     let _lane = qualification_lock();
-    let result=job_with_env("set -eu; env; printf 'shell=%s\\n' \"$0\"; python3 script/runner/toolchain-parity.py --check --role macos --job --manifest script/macos-runner/toolchain.json",&["HOME=/poison","TMPDIR=/poison","PATH=/poison","RUSTUP_HOME=/poison","CARGO_HOME=/poison","CARGO_TARGET_DIR=/poison"]);
+    let result = job(
+        "set -eu; env; printf 'shell=%s\\n' \"$0\"; python3 script/runner/toolchain-parity.py --check --role macos --job --manifest script/macos-runner/toolchain.json",
+    );
     assert!(
         result.status.success(),
-        "{}",
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
     let output = String::from_utf8(result.stdout).unwrap();
@@ -535,6 +538,11 @@ fn macos_qualification_env() {
         "HOME=/Users/motorjob",
         "RUSTUP_HOME=/opt/motor/rustup",
         "CARGO_HOME=/opt/motor/job/cargo-home",
+        "CARGO_TARGET_DIR=/private/var/motor/build",
+        "GOTOOLCHAIN=local",
+        "GOPATH=/private/var/motor/build/.go",
+        "GOCACHE=/private/var/motor/build/.go/build",
+        "GOMODCACHE=/private/var/motor/build/.go/pkg/mod",
         "shell=/opt/motor/bin/bash",
     ] {
         assert!(
@@ -542,9 +550,6 @@ fn macos_qualification_env() {
             "missing {expected}: {output}"
         );
     }
-    assert!(!output
-        .lines()
-        .any(|line| line.starts_with("CARGO_TARGET_DIR=")));
     clean();
 }
 

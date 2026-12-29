@@ -155,8 +155,9 @@ def prepare_inputs(args, manifest):
 
 
 def provision(args, manifest):
+    parity.validate_go(manifest, required=True)
     if not args.measure:
-        pinlock.require_ready(manifest)
+        pinlock.require_ready(manifest, require_go=True)
         require_committed(args.manifest)
     if args.clt_label:
         if not args.measure and args.clt_label != manifest["clt"]["softwareupdate_label"]:
@@ -212,7 +213,7 @@ def reboot_for_service_policy(args, options):
 
 
 def seal(args, manifest):
-    pinlock.require_ready(manifest)
+    pinlock.require_ready(manifest, require_go=True)
     parity.validate(manifest, json.loads((HERE.parent / "runner/toolchain.json").read_text()), require_rune=True)
     require_committed(args.manifest)
     options = ssh_options(args)
@@ -268,7 +269,7 @@ def write_seal(directory, manifest_sha256, ipsw, agent, tcc, guest_services=None
 
 
 def finalize(args, manifest):
-    pinlock.require_ready(manifest)
+    pinlock.require_ready(manifest, require_go=True)
     require_committed(args.manifest)
     receipt = json.loads((args.work / "guest-sealed.json").read_text())
     guest_services.validate_receipt(receipt.get("guest_services", {}))

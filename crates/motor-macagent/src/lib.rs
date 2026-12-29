@@ -160,8 +160,21 @@ mod execution {
         command: &motor_winagent::Command,
         tmpdir: &Path,
         cargo_home: &Path,
-    ) -> BTreeMap<String, String> {
+    ) -> io::Result<BTreeMap<String, String>> {
         let mut env = job_environment(&command.env, tmpdir, cargo_home);
+        // Keep Go's writable state on the attached private build volume, and
+        // use the installed toolchain rather than downloading a replacement.
+        let go = format!("{}/.go", motor_macvm::BUILD_MOUNT);
+        env.extend([
+            ("GOTOOLCHAIN".into(), "local".into()),
+            ("GOCACHE".into(), format!("{go}/build")),
+            ("GOMODCACHE".into(), format!("{go}/pkg/mod")),
+            ("GOPATH".into(), go),
+            (
+                "GOMAXPROCS".into(),
+                std::thread::available_parallelism()?.get().to_string(),
+            ),
+        ]);
         env.insert(
             "CK_REMOTE_SOURCE_COMMIT".into(),
             command.source_commit.clone(),
@@ -174,7 +187,7 @@ mod execution {
         {
             env.insert("CK_REMOTE_SOURCE_CLEAN".into(), clean.clone());
         }
-        env
+        Ok(env)
     }
 
     #[derive(Clone, Copy)]
@@ -964,7 +977,7 @@ mod execution {
                 &command,
                 tmpdir.path(),
                 &settings.cargo_home,
-            ))
+            )?)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1510,7 +1523,8 @@ mod execution {
                     &command,
                     Path::new("/fresh/job/tmp"),
                     Path::new(CARGO_HOME),
-                );
+                )
+                .unwrap();
                 assert_eq!(env["CK_REMOTE_SOURCE_COMMIT"], command.source_commit);
                 assert_eq!(
                     env.get("CK_REMOTE_SOURCE_CLEAN").map(String::as_str),
@@ -1520,8 +1534,43 @@ mod execution {
             }
             command.env.remove("CK_REMOTE_SOURCE_CLEAN");
             let env =
-                command_environment(&command, Path::new("/fresh/job/tmp"), Path::new(CARGO_HOME));
+                command_environment(&command, Path::new("/fresh/job/tmp"), Path::new(CARGO_HOME))
+                    .unwrap();
             assert!(!env.contains_key("CK_REMOTE_SOURCE_CLEAN"));
+        }
+
+        #[tokio::test]
+        async fn job_command_pins_go_toolchain_cache_paths_and_guest_processors() {
+            let mut fixture = launch_with(
+                r#"printf '%s\n' "$GOTOOLCHAIN" "$GOPATH" "$GOCACHE" "$GOMODCACHE" "$GOMAXPROCS""#,
+                false,
+                false,
+                [
+                    "GOTOOLCHAIN",
+                    "GOPATH",
+                    "GOCACHE",
+                    "GOMODCACHE",
+                    "GOMAXPROCS",
+                ]
+                .into_iter()
+                .map(|name| (name.into(), "caller-value".into()))
+                .collect(),
+                |_| None,
+            )
+            .await;
+            assert_eq!(
+                host_receive(&mut fixture.host).await.unwrap(),
+                Some(Frame::Started {})
+            );
+            let (stdout, _, status) = collect(&mut fixture).await;
+            assert_eq!(status, Frame::exit(0));
+            let processors = std::thread::available_parallelism().unwrap().get();
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                format!(
+                    "local\n/private/var/motor/build/.go\n/private/var/motor/build/.go/build\n/private/var/motor/build/.go/pkg/mod\n{processors}\n"
+                )
+            );
         }
 
         #[tokio::test]
