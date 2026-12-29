@@ -949,9 +949,18 @@ fn preflight_refuses_folders_spelled_differently_and_checks_members_in_any_spell
         (
             [
                 ("package.json", r#"{"workspaces":["PACKAGES/*"]}"#),
-                ("packages/app/package.json", outside),
+                ("packages/app/package.json", "{}"),
             ],
             spelled,
+        ),
+        // Bun's member manifests are checked before the root. A bad member
+        // must still be found when the pattern spells its parent differently.
+        (
+            [
+                ("package.json", r#"{"workspaces":["PACKAGES/*"]}"#),
+                ("packages/app/package.json", outside),
+            ],
+            "out-of-tree local dependency",
         ),
         (
             [
@@ -962,8 +971,10 @@ fn preflight_refuses_folders_spelled_differently_and_checks_members_in_any_spell
         ),
     ] {
         let mut f = Fixture::new();
-        f.staging.tools.cargo = tool(f.scratch.join("tools/cargo"), "#!/bin/sh\n");
-        f.staging.tools.bun = tool(f.scratch.join("tools/bun"), "#!/bin/sh\n");
+        let marker = f.scratch.join("installer-ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        f.staging.tools.cargo = tool(f.scratch.join("tools/cargo"), &script);
+        f.staging.tools.bun = tool(f.scratch.join("tools/bun"), &script);
         for (path, text) in files {
             write(&f.source.join(path), text);
         }
@@ -978,6 +989,7 @@ fn preflight_refuses_folders_spelled_differently_and_checks_members_in_any_spell
             .unwrap()
             .to_string();
         assert!(error.contains(expected), "{}: {error}", files[0].1);
+        assert!(!marker.exists(), "{}: installer ran", files[0].1);
     }
 }
 
