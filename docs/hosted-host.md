@@ -410,9 +410,16 @@ durable terminal.
 
 #### The billing window
 
-The broker gives up on a job 10 minutes after its newest Run token has expired and
-its time limit has passed. It then settles the job without the host and refuses a
-later usage report. The host keeps every job inside this window:
+The initial deadline for reporting usage is the expiry of the newest Run token
+plus the command's time limit and 10 minutes. A heartbeat reply can confirm a
+later deadline for a job listed as `admitted` or `started`. The host saves the
+latest confirmed deadline across restarts. A missing or older reply cannot
+shorten it. No extension may exceed token expiry plus the command's time limit
+and two hours. A job waiting for a checkout or VM is still `reserved` and gets
+no extension.
+
+When the broker settles a job as lost, it refuses later usage reports. The host
+keeps a minute for reporting and does not increase the command's own time limit:
 
 - **Before the Run is passed to the VM,** there must be enough time to boot, run for
   the full limit and report within a minute.

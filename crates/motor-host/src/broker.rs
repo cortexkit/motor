@@ -266,6 +266,9 @@ impl Sender {
         let status = response.status().as_u16();
         let bytes = response.bytes().unwrap_or_default();
         let mut body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if status == 200 && request.path.ends_with("/heartbeat") {
+            validate_deadlines(&bytes, &mut body);
+        }
         if (200..300).contains(&status)
             && request.path.ends_with("/heartbeat")
             && body.get("revoked").is_some()
@@ -421,6 +424,19 @@ impl Sender {
                 Ok(_) => self.last_closed_subjects.extend(subjects),
                 Err(error) => tracing::error!(%error, "closed_accounts_not_recorded"),
             }
+        }
+    }
+}
+
+// Check the original bytes before Value can hide duplicate fields. A bad
+// extension must not suppress a revocation or a drain instruction.
+fn validate_deadlines(bytes: &[u8], reply: &mut Value) {
+    if let Some(fields) = reply.as_object_mut() {
+        if fields.contains_key("deadlines")
+            && serde_json::from_slice::<motor_lease::HeartbeatReply>(bytes).is_err()
+        {
+            fields.remove("deadlines");
+            tracing::warn!("host_heartbeat_deadlines_invalid");
         }
     }
 }
@@ -662,6 +678,22 @@ impl Heartbeats {
 #[cfg(test)]
 mod qualification_tests {
     use super::*;
+    #[test]
+    fn duplicate_deadlines_do_not_hide_a_drain_or_revocation() {
+        let row = r#"{"job_id":"019e4567-89ab-7cde-8012-3456789abcde","until_ms":"1800000000000"}"#;
+        for duplicate in [false, true] {
+            let extra = if duplicate { r#""deadlines":[],"# } else { "" };
+            let raw = format!(
+                r#"{{"ignored":[],"closed_subjects":[],"draining":true,{extra}"deadlines":[{row}],"revoked":[{{"job_id":"019e4567-89ab-7cde-8012-3456789abcdf","until_ms":"1800000000000"}}]}}"#
+            );
+            let mut reply: Value = serde_json::from_str(&raw).unwrap();
+            validate_deadlines(raw.as_bytes(), &mut reply);
+            assert_eq!(reply.get("deadlines").is_some(), !duplicate);
+            assert_eq!(heartbeat_draining(&reply), Some(true));
+            assert_eq!(reply["revoked"].as_array().unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn fake_broker_override_refuses_nonloopback_origins() {
         for url in [

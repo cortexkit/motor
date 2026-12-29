@@ -702,6 +702,7 @@ impl Host {
                     highest_seq: 0,
                     refusal: None,
                     ignored: false,
+                    confirmed_deadline_ms: None,
                 },
             );
             self.reserve_job_storage(&mut next, &disk_id, now_ms)?;
