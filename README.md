@@ -1,21 +1,25 @@
-# Motor
+# Remote Builds (Motor)
 
-> [!WARNING]
-> **Alpha.** Motor is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+Motor runs build and test commands on remote machines and streams the output
+back to your terminal or agent. It is an optional part of
+[CortexKit](https://github.com/cortexkit).
 
-Motor runs build and test commands for coding agents on remote machines. Hosted
-Linux uses one Firecracker VM per job or a Boat overflow sandbox; Windows uses
-Hyper-V and macOS uses Virtualization.framework. A client on the caller machine captures a
-snapshot of the checkout, including uncommitted work, sends only the Git
-history the runner lacks, and the runner checks it out at the same absolute
-path and runs the command in an isolated sandbox. Output
-streams back as it is produced, jobs survive dropped connections, and a command
-is never run twice: a job either ran, provably did not start, or is reported as
-unknown. Motor is the `exec-remote/v1` provider for the
-[CortexKit](https://github.com/cortexkit) daemon; the daemon and its callers
-are separate projects.
+**Server access is limited to enabled accounts.** Installing the client or
+signing in does not grant access. With CortexKit 0.25.66 or later, install the
+optional client and check your account with:
+
+```sh
+ck setup motor
+ck health motor
+```
+
+See the [Remote Builds guide](docs/module/motor.md) for what gets uploaded,
+how to start a build and how to get files back.
+
+Motor provides `exec-remote/v1` to the CortexKit service. Linux jobs run in
+Firecracker VMs or overflow sandboxes, Windows jobs in Hyper-V VMs and
+macOS jobs in Virtualization.framework VMs. The release packages contain the
+client, not the build servers.
 
 ## Crates
 
@@ -50,9 +54,9 @@ On Linux, point `TMPDIR` at a reflink-capable filesystem such as XFS; runner
 tests clone workspaces with reflinks. The runner's JavaScript tests also need
 Node, npm, Bun and pnpm, and the overflow sandbox SSH tests need `sshd`.
 
-Release builds pass the commit in `MOTOR_BUILD_COMMIT`; the `ck-motor` release
-binary is built with `scripts/build-ck-motor-card.sh`, which records that
-provenance. [AGENTS.md](AGENTS.md) has the commands.
+Release builds use [the release workflow](.github/workflows/release.yml) and
+pass the commit in `MOTOR_BUILD_COMMIT`. [AGENTS.md](AGENTS.md) has the
+development commands.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) lists the full CI gate, the server gate, and
 the tests that need a privileged operator host. A passing portable suite does
