@@ -1,4 +1,5 @@
 use super::{Advisory, Planner, Request, RequestKind::*};
+mod selection;
 use crate::go_modules::{
     input_tests::{control, Repo},
     InputError,
@@ -11,7 +12,20 @@ use std::{
 
 const H1: &str = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const OTHER_H1: &str = "h1://////////////////////////////////////////8=";
-const MODERN: &[u8] = b"module fixture\ngo 1.24\n";
+const MODERN: &[u8] = b"go 1.24\n";
+
+fn complete(
+    plan: &mut Planner<'_>,
+    request: &Request,
+    directives: Option<&[u8]>,
+) -> Result<(), InputError> {
+    let bytes = directives.map(|tail| {
+        let mut bytes = format!("module {}\n", request.pin.path).into_bytes();
+        bytes.extend_from_slice(tail);
+        bytes
+    });
+    plan.complete_mod(request, bytes.as_deref())
+}
 
 fn pin(path: &str, version: &str) -> String {
     format!("{path} {version} {H1}\n{path} {version}/go.mod {H1}\n")
@@ -37,7 +51,7 @@ fn drain(
     while let Some(req) = plan.next_request().unwrap() {
         assert_eq!(req.h1, H1);
         if req.kind != Zip {
-            plan.complete_mod(&req, metadata(&req)).unwrap();
+            complete(plan, &req, metadata(&req)).unwrap();
         }
         requests.push((req.kind, req.pin.path, req.pin.version));
     }
@@ -113,7 +127,8 @@ fn modern_requires_only_reachable_full_pins_including_indirects() {
         (first.escaped.path.as_str(), first.escaped.version.as_str()),
         ("github.com/!owner/main", v)
     );
-    plan.complete_mod(
+    complete(
+        &mut plan,
         &first,
         Some(b"go 1.17\nrequire github.com/org/stale v1.0.0\n"),
     )
@@ -353,7 +368,10 @@ fn historical_main_follows_full_verified_closure_with_only_main_policy() {
                 (Zip, z, v),
             ],
         );
-        assert!(plan.advisories().is_empty());
+        assert_eq!(
+            plan.advisories().iter().copied().collect::<Vec<_>>(),
+            [Advisory::PrivateProject]
+        );
     }
 }
 
@@ -368,7 +386,7 @@ fn delayed_unpruning_replays_verified_metadata_once_and_blocks_zip_until_settled
     let legacy = "github.com/org/legacy";
     let pruned = "github.com/org/pruned";
     let leaf = "github.com/org/leaf";
-    let main = format!("module m\nrequire {a} {v}\nrequire {b} {v}\n");
+    let main = format!("module m\ngo 1.20\nrequire {a} {v}\nrequire {b} {v}\n");
     let mut sum = [a, b, c, d, legacy, leaf]
         .iter()
         .map(|p| pin(p, v))
@@ -381,9 +399,10 @@ fn delayed_unpruning_replays_verified_metadata_once_and_blocks_zip_until_settled
         let b_req = next(&mut plan);
         expect(&a_req, Mod, a, v);
         expect(&b_req, Mod, b, v);
-        plan.complete_mod(
+        complete(
+            &mut plan,
             &b_req,
-            Some(b"go 1.24\nrequire github.com/org/legacy v1.0.0\n"),
+            Some(b"go 1.16\nrequire github.com/org/legacy v1.0.0\n"),
         )
         .unwrap();
         assert!(plan.next_request().unwrap().is_none());
@@ -391,7 +410,8 @@ fn delayed_unpruning_replays_verified_metadata_once_and_blocks_zip_until_settled
             plan.complete_mod(&b_req, Some(MODERN)),
             Err(InputError::UnexpectedCompletion)
         ));
-        plan.complete_mod(
+        complete(
+            &mut plan,
             &a_req,
             Some(
                 b"go 1.24\nrequire github.com/org/c v1.0.0\nrequire github.com/org/pruned v1.0.0\n",
@@ -405,14 +425,16 @@ fn delayed_unpruning_replays_verified_metadata_once_and_blocks_zip_until_settled
         expect(&pruned_req, Mod, pruned, v);
         expect(&legacy_req, Mod, legacy, v);
         let c_mod = b"go 1.24\nrequire github.com/org/d v1.0.0\n";
-        plan.complete_mod(&c_req, Some(c_mod)).unwrap();
-        plan.complete_mod(
+        complete(&mut plan, &c_req, Some(c_mod)).unwrap();
+        complete(
+            &mut plan,
             &pruned_req,
             Some(b"go 1.24\nrequire github.com/org/leaf v1.0.0\n"),
         )
         .unwrap();
         assert!(plan.next_request().unwrap().is_none());
-        plan.complete_mod(
+        complete(
+            &mut plan,
             &legacy_req,
             Some(b"require github.com/org/c v1.0.0\nrequire github.com/org/c v1.0.0\n"),
         )
@@ -424,8 +446,7 @@ fn delayed_unpruning_replays_verified_metadata_once_and_blocks_zip_until_settled
             plan.complete_mod(&c_req, Some(c_mod)),
             Err(InputError::UnexpectedCompletion)
         ));
-        plan.complete_mod(&replay, replay_ok.then_some(c_mod.as_slice()))
-            .unwrap();
+        complete(&mut plan, &replay, replay_ok.then_some(c_mod.as_slice())).unwrap();
         let requests = drain(&mut plan, |_| Some(MODERN));
         if replay_ok {
             assert_requests(
@@ -439,18 +460,15 @@ fn delayed_unpruning_replays_verified_metadata_once_and_blocks_zip_until_settled
                     (Zip, legacy, v),
                 ],
             );
-            assert_eq!(
-                plan.advisories().iter().copied().collect::<Vec<_>>(),
-                [Advisory::MissingOrConflictingSum]
+            assert!(
+                plan.advisories().is_empty(),
+                "metadata-only pins need no ZIP checksum"
             );
         } else {
             assert_requests(requests, &[(Zip, a, v), (Zip, b, v), (Zip, legacy, v)]);
             assert_eq!(
                 plan.advisories().iter().copied().collect::<Vec<_>>(),
-                [
-                    Advisory::MissingOrConflictingSum,
-                    Advisory::UnsupportedGraph
-                ]
+                [Advisory::UnsupportedGraph]
             );
         }
     }
@@ -479,9 +497,7 @@ fn failed_or_unparseable_metadata_does_not_authorize_children_or_zip() {
     let mut plan = Planner::new(&control, repo.reader(&control), Path::new("")).unwrap();
     assert_requests(
         drain(&mut plan, |req| match req.pin.path.as_str() {
-            "github.com/org/bad" => {
-                Some(b"require github.com/org/child v1.0.0\nunknown directive\n")
-            }
+            "github.com/org/bad" => Some(b"require github.com/org/child v1.0.0\nrequire (\n"),
             "github.com/org/failed" => None,
             "github.com/org/good" => Some(
                 b"require git.team.internal/lib v1.0.0\nrequire github.com/org/partial v1.0.0\n",
@@ -599,10 +615,9 @@ fn remote_pin_limit_is_checked_before_first_request_and_again_during_graph() {
     let delayed = next(&mut plan);
     expect(&first, Mod, root, v);
     expect(&delayed, Mod, late, v);
-    plan.complete_mod(&delayed, Some(MODERN)).unwrap();
+    complete(&mut plan, &delayed, Some(MODERN)).unwrap();
     assert!(plan.next_request().unwrap().is_none());
-    plan.complete_mod(&first, Some(overflow.as_bytes()))
-        .unwrap();
+    complete(&mut plan, &first, Some(overflow.as_bytes())).unwrap();
     assert_requests(drain(&mut plan, |_| unreachable!()), &[]);
     assert_eq!(
         plan.advisories().iter().copied().collect::<Vec<_>>(),
@@ -615,17 +630,16 @@ fn remote_pin_limit_is_checked_before_first_request_and_again_during_graph() {
     expect(&first, Mod, root, v);
     expect(&delayed, Mod, late, v);
     let exactly_at_limit = overflow.rsplit_once("require ").unwrap().0;
-    plan.complete_mod(&first, Some(exactly_at_limit.as_bytes()))
-        .unwrap();
+    complete(&mut plan, &first, Some(exactly_at_limit.as_bytes())).unwrap();
     for i in 2..super::MAX_PINS {
         let req = next(&mut plan);
         expect(&req, Mod, &format!("github.com/org/p{i:03}"), v);
         // The delayed request keeps the completion window from draining. Let it
         // settle once three later completions have filled the window.
-        plan.complete_mod(&req, Some(MODERN)).unwrap();
+        complete(&mut plan, &req, Some(MODERN)).unwrap();
         if i == 4 {
             assert!(plan.next_request().unwrap().is_none());
-            plan.complete_mod(&delayed, Some(MODERN)).unwrap();
+            complete(&mut plan, &delayed, Some(MODERN)).unwrap();
         }
     }
     for i in 0..super::MAX_PINS {

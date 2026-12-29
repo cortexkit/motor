@@ -20,6 +20,9 @@ const VERSION: &str = "v1.0.0";
 const A: &str = "github.com/Owner/a";
 const B: &str = "github.com/org/b";
 const MOD: &str = "go 1.24\n";
+fn description(module: &str, body: &str) -> String {
+    format!("module {module}\n{body}")
+}
 const CONTENT: &[u8] = b"package fixture\n";
 const PROXY: &str = "https://proxy.golang.org/";
 const SIGNED: &str = "https://storage.googleapis.com/proxy-golang-org-prod/object?Expires=10&Signature=secret%2Bquery&GoogleAccessId=identity";
@@ -42,7 +45,7 @@ impl Fake {
     }
 
     fn mod_ok(&mut self, module: &str, content: &str) {
-        let content = content.as_bytes().to_vec();
+        let content = description(module, content).into_bytes();
         self.route(url(module, "mod"), move |_| Ok(Reply::ok(content.clone())));
     }
 
@@ -246,7 +249,7 @@ fn h1(name: &str, content: &[u8]) -> String {
 fn pin(module: &str, body: &str, full: bool) -> String {
     let mut sum = format!(
         "{module} {VERSION}/go.mod {}\n",
-        h1("go.mod", body.as_bytes())
+        h1("go.mod", description(module, body).as_bytes())
     );
     if full {
         sum.push_str(&format!(
@@ -421,7 +424,7 @@ fn not_found_digest_failure_oversize_and_unknown_graph_rows_are_independent() {
     let missing = "github.com/org/missing";
     let wrong = "github.com/org/digest";
     let oversized = "github.com/org/oversized";
-    let unknown = "unknown directive\n";
+    let unknown = "require (\n";
     let fixture = Fixture::project(
         true,
         &[
@@ -560,7 +563,7 @@ fn graph_replay_rereads_private_metadata_and_zips_wait_for_the_new_leaf() {
     let legacy = "github.com/org/legacy";
     let leaf = "github.com/org/leaf";
     let a_mod = format!("go 1.24\nrequire {pruned} {VERSION}\n");
-    let b_mod = format!("go 1.24\nrequire {bridge} {VERSION}\n");
+    let b_mod = format!("go 1.16\nrequire {bridge} {VERSION}\n");
     let pruned_mod = format!("go 1.24\nrequire {leaf} {VERSION}\n");
     let bridge_mod = format!("require {legacy} {VERSION}\n");
     let legacy_mod = format!("require {pruned} {VERSION}\n");
@@ -590,8 +593,8 @@ fn graph_replay_rereads_private_metadata_and_zips_wait_for_the_new_leaf() {
         }
         let root = fixture.home.path().to_path_buf();
         let meta = root.join(".go-proxy-staging").join(relative(pruned, "mod"));
-        let original = pruned_mod.clone();
-        let body = legacy_mod.clone();
+        let original = description(pruned, &pruned_mod);
+        let body = description(legacy, &legacy_mod);
         fake.route(url(legacy, "mod"), move |_| {
             assert_eq!(fs::read_to_string(&meta).unwrap(), original);
             if corrupt {
@@ -643,7 +646,11 @@ fn exceeding_download_bytes_retains_already_verified_graph_metadata() {
     fake.mod_ok(B, MOD);
     let control = super::super::input_tests::control(&|| Ok(()));
     let result = fixture
-        .controlled(&fake, &control, (a_mod.len() + MOD.len() - 1) as u64)
+        .controlled(
+            &fake,
+            &control,
+            (description(A, &a_mod).len() + description(B, MOD).len() - 1) as u64,
+        )
         .unwrap();
     fixture.assert_outcome(result, &[(A, META)], &["download byte limit"]);
     fake.assert_calls(&[url(A, "mod"), url(B, "mod")]);

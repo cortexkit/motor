@@ -119,7 +119,7 @@ fn blocking_read_that_no_longer_fits_stops_before_entering_the_body() {
     let time = clock.clone();
     fake.route(url(A, "mod"), move |_| {
         Ok(Reply::body(NearDeadline {
-            bytes: Cursor::new(MOD.as_bytes()),
+            bytes: Cursor::new(description(A, MOD).into_bytes()),
             clock: time.clone(),
         }))
     });
@@ -138,7 +138,7 @@ fn blocking_read_that_no_longer_fits_stops_before_entering_the_body() {
 }
 
 struct NearDeadline {
-    bytes: Cursor<&'static [u8]>,
+    bytes: Cursor<Vec<u8>>,
     clock: Arc<Clock>,
 }
 
@@ -182,7 +182,7 @@ fn stalled_headers_and_body_stop_on_cancellation_and_enclosing_expiry() {
             let time = clock.clone();
             fake.route(url(A, "mod"), move |_| {
                 Ok(Reply::body(NearDeadline {
-                    bytes: Cursor::new(MOD.as_bytes()),
+                    bytes: Cursor::new(description(A, MOD).into_bytes()),
                     clock: time.clone(),
                 }))
             });
