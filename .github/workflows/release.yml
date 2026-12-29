@@ -88,15 +88,16 @@ jobs:
     strategy:
       # Packaging can fail for another reason on each system, so let all finish.
       fail-fast: false
-      # Every target builds on its own architecture, so each program is run
-      # before it ships.
+      # The notice generator has no Intel Mac package. Cross-compile on Apple
+      # silicon with the Intel target for both notice steps, then test the
+      # signed archive on an Intel Mac in start-on-oldest-macos.
       matrix:
         include:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
           - target: darwin-x64
-            runner: macos-15-intel
+            runner: macos-15
             rust_target: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
@@ -152,9 +153,12 @@ jobs:
       # which the runner's image has.
       - name: Build ck-motor, name its commit and check the program for build folders
         run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
-            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
+          case "$RELEASE_TARGET:$RUNNER_ARCH:$RUST_TARGET" in
+            darwin-x64:ARM64:x86_64-apple-darwin) ;;
+            darwin-arm64:ARM64:aarch64-apple-darwin) ;;
+            linux-arm64:ARM64:aarch64-unknown-linux-musl|linux-x64:X64:x86_64-unknown-linux-musl) ;;
+            windows-arm64:ARM64:aarch64-pc-windows-msvc|windows-x64:X64:x86_64-pc-windows-msvc) ;;
+            *) echo "::error::unexpected build for $RELEASE_TARGET: $RUNNER_ARCH, $RUST_TARGET"; exit 1 ;;
           esac
           bash scripts/release/build.sh "$RUST_TARGET"
 

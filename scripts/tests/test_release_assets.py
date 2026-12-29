@@ -192,8 +192,24 @@ else:
         build, _ = workflow.split("\n  start-on-oldest-macos:\n", 1)
         built = re.findall(r"^ +- target: (\S+)$", build, re.M)
         self.assertEqual(built, list(assets.TARGETS))
-        self.assertIn("- target: darwin-x64\n            runner: macos-15-intel\n"
+        self.assertIn("- target: darwin-x64\n            runner: macos-15\n"
                       "            rust_target: x86_64-apple-darwin", build)
+        self.assertEqual(build.count("          target: ${{ matrix.rust_target }}"), 2)
+
+    @unittest.skipUnless(os.name == "posix", "the build guard runs under Bash")
+    def test_only_the_intel_mac_cross_build_is_allowed(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        guard = re.search(r'case "\$RELEASE_TARGET:.*?esac', workflow, re.S).group()
+        rows = re.findall(r"- target: (\S+)\n +runner: (\S+)\n +rust_target: (\S+)", workflow)
+        self.assertEqual([row[0] for row in rows], list(TARGETS))
+        for target, _, triple in rows:
+            for host in ("X64", "ARM64"):
+                for rust in (triple, "wrong-target"):
+                    with self.subTest(target=target, host=host, rust=rust):
+                        env = dict(os.environ, RELEASE_TARGET=target, RUNNER_ARCH=host, RUST_TARGET=rust)
+                        result = subprocess.run(["bash", "-c", guard], env=env, capture_output=True)
+                        expected = "ARM64" if target.startswith("darwin-") or target.endswith("arm64") else "X64"
+                        self.assertEqual(result.returncode == 0, host == expected and rust == triple)
 
     def test_the_workflow_starts_both_macos_packages_natively(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
