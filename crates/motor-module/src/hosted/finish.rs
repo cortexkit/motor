@@ -40,7 +40,7 @@ impl Client {
         else {
             return Ok(false);
         };
-        let release = if current.finish_done || job.admission_refusal_conflicts(current) {
+        let release = if current.finish_done || job.admission_refusal_conflicts(current, binding) {
             AdmissionRelease::Unconfirmed
         } else {
             let result = self.release(id).await;

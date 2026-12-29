@@ -349,6 +349,7 @@ impl Job {
     pub(crate) fn admission_refusal_conflicts(
         &self,
         hosted: &crate::hosted::HostedJobState,
+        binding: &crate::hosted::AdmissionBinding,
     ) -> bool {
         hosted.has_real_terminal()
             || hosted.started_at_ms.is_some()
@@ -358,7 +359,8 @@ impl Job {
             || self
                 .submission
                 .as_ref()
-                .is_some_and(|s| s.accepted.is_some())
+                .and_then(|s| s.accepted.as_ref())
+                .is_some_and(|accepted| Some(accepted) != binding.prior_acceptance.as_deref())
     }
     /// A job resubmitted to the build server retains its old hosted booking for
     /// cleanup. Pending cancellation belongs to the replacement command, not
@@ -872,7 +874,7 @@ impl Storage {
             else {
                 return;
             };
-            let conflicts = job.admission_refusal_conflicts(hosted)
+            let conflicts = job.admission_refusal_conflicts(hosted, binding)
                 || matches!(release, AdmissionRelease::Admitted);
             let confirmed = !hosted.finish_done && matches!(release, AdmissionRelease::Confirmed);
             let finish = !hosted.finish_done

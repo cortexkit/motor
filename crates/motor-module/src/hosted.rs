@@ -153,6 +153,10 @@ pub(crate) struct AdmissionBinding {
     pub(crate) placement: Placement,
     pub(crate) endpoint: Option<String>,
     pub(crate) endpoint_spki_sha256: Option<String>,
+    // After an interrupted upload, the caller can replay the old acceptance
+    // even before we send Run to the replacement. It cannot prove that the
+    // replacement accepted the job.
+    pub(crate) prior_acceptance: Option<Box<motor_protocol::Accepted>>,
 }
 
 pub(crate) enum AdmissionRelease {
@@ -163,12 +167,17 @@ pub(crate) enum AdmissionRelease {
 }
 
 impl AdmissionBinding {
-    pub(crate) fn from_lease(runner_id: Uuid, lease: &Lease) -> Self {
+    pub(crate) fn from_lease(
+        runner_id: Uuid,
+        lease: &Lease,
+        prior_acceptance: Option<motor_protocol::Accepted>,
+    ) -> Self {
         Self {
             runner_id,
             placement: lease.placement.clone(),
             endpoint: Some(lease_endpoint(lease).to_owned()),
             endpoint_spki_sha256: Some(lease.endpoint_spki_sha256.clone()),
+            prior_acceptance: prior_acceptance.map(Box::new),
         }
     }
 

@@ -43,6 +43,7 @@ fn released_refusal_is_one_journal_write_for_the_current_booking_only() {
                     placement: route.placement.clone().unwrap(),
                     endpoint: None,
                     endpoint_spki_sha256: None,
+                    prior_acceptance: None,
                 },
                 release,
                 &refuse(id),

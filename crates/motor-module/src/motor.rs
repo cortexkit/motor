@@ -1358,22 +1358,30 @@ impl Motor {
                         time_to_wait = crate::hosted::time_to_wait(&lease);
                         time_to_run = crate::hosted::time_to_run(&lease);
                         registered_host = !lease.is_overflow();
+                        let job = self.storage.job(id);
+                        caller_placement =
+                            if job.as_ref().is_some_and(|job| job.hides_hosted_names()) {
+                                Some(cortexkit_exec_remote_types::Placement::new(
+                                    crate::hosted::placement::FIRST_PARTY,
+                                ))
+                            } else {
+                                lease.caller_placement()
+                            };
                         if registered_host {
-                            first_party_binding = Uuid::parse_str(&lease.job_id)
-                                .ok()
-                                .map(|id| crate::hosted::AdmissionBinding::from_lease(id, &lease));
+                            let prior = job
+                                .filter(|j| {
+                                    j.hosted_route_ref().is_some_and(|r| {
+                                        !r.run_sent() && r.upload_rebooks.unwrap_or(0) > 0
+                                    })
+                                })
+                                .and_then(|j| j.submission?.accepted);
+                            first_party_binding =
+                                Uuid::parse_str(&lease.job_id).ok().map(|runner| {
+                                    crate::hosted::AdmissionBinding::from_lease(
+                                        runner, &lease, prior,
+                                    )
+                                });
                         }
-                        caller_placement = if self
-                            .storage
-                            .job(id)
-                            .is_some_and(|job| job.hides_hosted_names())
-                        {
-                            Some(cortexkit_exec_remote_types::Placement::new(
-                                crate::hosted::placement::FIRST_PARTY,
-                            ))
-                        } else {
-                            lease.caller_placement()
-                        };
                         request.timeout = Some(lease.max_s);
                         request.weight_hint = Some(crate::hosted::lease_vcpus(&request));
                         Ok(channel)

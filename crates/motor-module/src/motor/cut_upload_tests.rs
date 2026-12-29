@@ -158,6 +158,38 @@ async fn cut_upload_is_rebooked_in_place_and_accepted_once() {
 }
 
 #[tokio::test]
+async fn keyed_cut_upload_keeps_the_replacement_admission_refusal() {
+    let h = Harness::new(Behavior::CutUploads(1, CutProof::NotStartedThenRefused)).await;
+    let (scratch, repo) = large_repo();
+    let motor = open(h.config(), &scratch);
+    let request = Harness::request(&repo).with_submission_key("caller:cut-0001");
+    let mut stream = motor
+        .submit_agent(request, None, "reserved:aft")
+        .await
+        .unwrap();
+    let id = stream.job_id;
+    until_accepted(&mut stream).await;
+    let records = collect(&mut stream).await;
+    let refusal = terminal(&records);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(refusal.job_id, id);
+    assert_eq!(
+        refusal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::RequestRejected,
+        }
+    );
+    assert_eq!(refusal.ran, Some(Ran::None));
+    let job = motor.storage.job(id).unwrap();
+    assert!(job.hosted_complete());
+    assert_eq!(job.local_terminal.as_ref(), Some(refusal));
+    assert_eq!(job.hosted_route().unwrap().terminal.as_ref(), Some(refusal));
+    assert!(job.submission.unwrap().accepted.is_some());
+    drop(stream);
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn third_cut_upload_delivers_the_runners_refusal() {
     let h = Harness::new(Behavior::CutUploads(3, CutProof::NotStarted)).await;
     let (scratch, repo) = large_repo();

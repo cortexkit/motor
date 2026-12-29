@@ -120,6 +120,8 @@ pub enum CutProof {
     NotStarted,
     /// Nothing started, even when a Cancel arrived first.
     NotStartedDespiteCancel,
+    /// The upload stopped before execution. The next runner refuses admission.
+    NotStartedThenRefused,
     /// The upload was cut, without saying whether anything started.
     Unstated,
     /// Every attach connection drops without an answer.
@@ -702,6 +704,12 @@ impl Harness {
                                     let attempt = runs.fetch_add(1, Ordering::SeqCst);
                                     run_claims.lock().unwrap().push(claims.clone());
                                     let refusal = match behavior {
+                                        Behavior::CutUploads(
+                                            cuts,
+                                            CutProof::NotStartedThenRefused,
+                                        ) if attempt >= cuts => {
+                                            Some(("request_rejected", None, None))
+                                        }
                                         Behavior::RefuseRun(reason, detail, retry_after_ms) => {
                                             Some((reason, detail, retry_after_ms))
                                         }
