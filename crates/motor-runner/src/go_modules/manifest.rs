@@ -1,6 +1,9 @@
 //! The directives that can affect selection, parsed without consulting Go or
 //! reading anything named by a directive.
 
+mod requirements;
+#[cfg(test)]
+mod tests;
 mod tokens;
 
 use super::{name, Control, InputError};
@@ -88,10 +91,15 @@ pub(super) fn parse(
     control.check()?;
     let text = std::str::from_utf8(bytes).map_err(|_| InputError::Syntax)?;
     let mut parser = Parser::default();
+    let mut dependency = requirements::Parser::default();
     let mut block = None;
     for (index, line) in text.lines().enumerate() {
         if index % 256 == 0 {
             control.check()?;
+        }
+        if matches!(kind, Kind::RequirementsOnly) {
+            dependency.line(line, &mut parser.manifest)?;
+            continue;
         }
         let tokens = lex(line)?;
         match (block, tokens.as_slice()) {
@@ -108,7 +116,10 @@ pub(super) fn parse(
         }
     }
     control.check()?;
-    if block.is_some() || matches!(kind, Kind::Main(_)) && parser.manifest.module.is_none() {
+    if block.is_some()
+        || dependency.in_block()
+        || !matches!(kind, Kind::Workspace(_)) && parser.manifest.module.is_none()
+    {
         return Err(InputError::Syntax);
     }
     Ok(parser.manifest)
@@ -133,32 +144,30 @@ impl Parser {
                 manifest.module = Some(path.text()?.into());
             }
             ("go", [Token::Bare(version)]) if manifest.go.is_none() => {
-                manifest.go = Some(go_version(version).ok_or(InputError::Syntax)?);
+                manifest.go = Some(go_version(version, false).ok_or(InputError::Syntax)?);
             }
             ("require" | "exclude", [path, version]) => {
                 let edge = module_version(path, version)?;
                 if directive == "require" {
                     manifest.requires.push(edge);
-                } else if !matches!(kind, Kind::RequirementsOnly) {
+                } else {
                     manifest.excludes.push(edge);
                 }
             }
             ("replace", _) => {
                 let dir = match kind {
-                    Kind::Main(dir) | Kind::Workspace(dir) => Some(dir),
-                    Kind::RequirementsOnly => None,
+                    Kind::Main(dir) | Kind::Workspace(dir) => dir,
+                    Kind::RequirementsOnly => return Err(InputError::Syntax),
                 };
                 let (key, destination) = replacement(args, dir)?;
-                if dir.is_some() {
-                    if manifest
-                        .replaces
-                        .get(&key)
-                        .is_some_and(|old| *old != destination)
-                    {
-                        return Err(InputError::Syntax);
-                    }
-                    manifest.replaces.insert(key, destination);
+                if manifest
+                    .replaces
+                    .get(&key)
+                    .is_some_and(|old| *old != destination)
+                {
+                    return Err(InputError::Syntax);
                 }
+                manifest.replaces.insert(key, destination);
             }
             ("use", [path]) => {
                 let Kind::Workspace(dir) = kind else {
@@ -191,13 +200,21 @@ impl Parser {
     }
 }
 
-fn go_version(value: &str) -> Option<GoVersion> {
+fn go_base(value: &str) -> Option<(&str, &str, &str)> {
     let (major, rest) = value.split_once('.')?;
     let minor_end = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let (minor, mut suffix) = rest.split_at(minor_end);
-    if !name::canonical_number(major) || major == "0" || !name::canonical_number(minor) {
-        return None;
-    }
+    let (minor, suffix) = rest.split_at(minor_end);
+    (name::canonical_number(major) && major != "0" && name::canonical_number(minor))
+        .then_some((major, minor, suffix))
+}
+
+fn go_component(digits: &str, dependency: bool) -> Option<u32> {
+    // Components above u32::MAX still sort past the pruning boundary.
+    digits.parse().ok().or(dependency.then_some(u32::MAX))
+}
+
+fn go_version(value: &str, dependency: bool) -> Option<GoVersion> {
+    let (major, minor, mut suffix) = go_base(value)?;
     let mut patch = 0;
     if let Some(after_dot) = suffix.strip_prefix('.') {
         let patch_end = after_dot.bytes().take_while(u8::is_ascii_digit).count();
@@ -205,7 +222,7 @@ fn go_version(value: &str) -> Option<GoVersion> {
         if !name::canonical_number(field) {
             return None;
         }
-        patch = field.parse().ok()?;
+        patch = go_component(field, dependency)?;
         suffix = rest;
     }
     if !suffix.is_empty() {
@@ -215,8 +232,8 @@ fn go_version(value: &str) -> Option<GoVersion> {
         }
     }
     Some(GoVersion {
-        major: major.parse().ok()?,
-        minor: minor.parse().ok()?,
+        major: go_component(major, dependency)?,
+        minor: go_component(minor, dependency)?,
         patch,
         prerelease: !suffix.is_empty(),
     })
@@ -244,7 +261,7 @@ fn module_version(path: &Token<'_>, version: &Token<'_>) -> Result<ModuleVersion
 
 fn replacement(
     args: &[Token<'_>],
-    dir: Option<&Path>,
+    dir: &Path,
 ) -> Result<(ReplacementKey, Destination), InputError> {
     let arrow = args
         .iter()
@@ -264,10 +281,7 @@ fn replacement(
             if !directory_spelling(target) {
                 return Err(InputError::Syntax);
             }
-            Destination::Local(match dir {
-                Some(dir) => local(dir, target),
-                None => Local::Unavailable(target.into()),
-            })
+            Destination::Local(local(dir, target))
         }
         [path, version] if !directory_spelling(path.text()?) => {
             Destination::Remote(module_version(path, version)?)
