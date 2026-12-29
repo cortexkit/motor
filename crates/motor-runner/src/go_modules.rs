@@ -70,8 +70,14 @@ impl<'a> Control<'a> {
     }
 
     fn check_setup(&self) -> io::Result<()> {
+        self.check_setup_at(self.now())
+    }
+
+    fn check_setup_at(&self, now: Instant) -> io::Result<()> {
+        // Check the captured dispatch control after sampling the time used for
+        // both Go cutoffs, so an expired dispatch is never just a Go timeout.
         (self.stop)()?;
-        if self.now() >= self.enclosing_deadline {
+        if now >= self.enclosing_deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Go preparation exceeded the setup deadline",
@@ -81,8 +87,9 @@ impl<'a> Control<'a> {
     }
 
     fn check_snapshot_read(&self) -> io::Result<()> {
-        self.check_setup()?;
-        if self.now() >= self.deadline {
+        let now = self.now();
+        self.check_setup_at(now)?;
+        if now >= self.deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Go preparation step deadline reached",
@@ -92,8 +99,9 @@ impl<'a> Control<'a> {
     }
 
     pub(crate) fn check(&self) -> Result<(), InputError> {
-        self.check_setup().map_err(InputError::Stopped)?;
-        if self.now() >= self.deadline {
+        let now = self.now();
+        self.check_setup_at(now).map_err(InputError::Stopped)?;
+        if now >= self.deadline {
             return Err(InputError::StepLimit);
         }
         Ok(())

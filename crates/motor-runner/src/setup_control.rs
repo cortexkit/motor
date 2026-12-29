@@ -192,6 +192,13 @@ impl SetupControl {
         self.state().stopped
     }
 
+    fn check_stopped(&self) -> io::Result<()> {
+        match self.stopped() {
+            Some(stopped) => Err(stopped.into()),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn step(&self) -> Step {
         self.state().step
     }
@@ -282,7 +289,9 @@ impl Drop for InStep {
 /// Fails once this thread's preparation was stopped. Loops that work for long
 /// without a subprocess call this between two files.
 pub(crate) fn check() -> io::Result<()> {
-    stop_check()()
+    current()
+        .as_deref()
+        .map_or(Ok(()), SetupControl::check_stopped)
 }
 
 /// A platform can have a shorter limit of its own. It cannot give back time
@@ -293,12 +302,21 @@ pub(crate) fn clamp_deadline(platform: Instant) -> Instant {
         .map_or(platform, |deadline| deadline.min(platform))
 }
 
-/// Capture the current preparation's stop state for checks on worker threads.
+/// Capture the current preparation for Go checks, including on worker threads.
+/// A check records expiry of the dispatch deadline without waiting for the watchdog.
 pub(crate) fn stop_check() -> impl Fn() -> io::Result<()> + Send + Sync {
     let control = current();
-    move || match control.as_ref().and_then(|control| control.stopped()) {
-        Some(stopped) => Err(stopped.into()),
-        None => Ok(()),
+    move || {
+        let Some(control) = &control else {
+            return Ok(());
+        };
+        if control
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            control.stop(StopReason::Limit);
+        }
+        control.check_stopped()
     }
 }
 
