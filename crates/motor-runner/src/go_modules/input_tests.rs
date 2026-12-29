@@ -4,7 +4,11 @@ use super::{
     snapshot::{Reader, Selected},
     Control, InputError,
 };
-use crate::{caller_path, workspace};
+use crate::{
+    caller_path,
+    setup_control::{self, SetupControl, Step, StopReason, Stopped},
+    workspace,
+};
 use cortexkit_test_support::ScratchDir;
 use std::{
     fs, io,
@@ -375,15 +379,13 @@ fn cancellation_during_planning_is_not_an_advisory() {
 
 #[test]
 fn dispatch_deadline_survives_the_handoff_to_download_threads() {
-    use crate::setup_control::{self, SetupControl};
-
     let start = Instant::now();
     let dispatch = start + Duration::from_secs(60);
     let platform = start + Duration::from_secs(20);
     let setup = Arc::new(SetupControl::with_deadline(dispatch));
     let go = setup_control::scope(setup.clone(), || {
         let _step = setup_control::enter("prepare Go dependencies");
-        assert_eq!(setup.step(), setup_control::Step::InstallingPackages);
+        assert_eq!(setup.step(), Step::InstallingPackages);
         let shorter = Control::new(&|| Ok(()), platform);
         assert_eq!(shorter.deadline, platform);
         Control::new(&|| Ok(()), start + Duration::from_secs(900))
@@ -394,20 +396,93 @@ fn dispatch_deadline_survives_the_handoff_to_download_threads() {
             assert_eq!(go.enclosing_deadline, dispatch);
         });
     });
-    let expired = Arc::new(SetupControl::with_deadline(start));
-    setup_control::scope(expired, || {
-        let go = Control::new(&|| Ok(()), platform);
-        assert!(
-            matches!(go.check(), Err(InputError::Stopped(error)) if error.kind() == io::ErrorKind::TimedOut)
-        );
-    });
     assert_eq!(Control::new(&|| Ok(()), platform).deadline, platform);
 }
 
 #[test]
-fn setup_stop_is_visible_on_a_thread_without_setup_scope() {
-    use crate::setup_control::{self, SetupControl, StopReason};
+fn expired_dispatch_deadline_records_a_typed_stop_on_a_go_worker() {
+    let start = Instant::now();
+    let setup = Arc::new(SetupControl::with_deadline(start - Duration::from_secs(1)));
+    let expected = Stopped {
+        reason: StopReason::Limit,
+        step: Step::InstallingPackages,
+    };
+    setup_control::scope(setup.clone(), || {
+        let _step = setup_control::enter("prepare Go dependencies");
+        let stop = setup_control::stop_check();
+        let go = Control::new(&stop, start + Duration::from_secs(600));
+        assert!(setup_control::check().is_ok());
+        assert_eq!(setup.stopped(), None);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(setup_control::check().is_ok());
+                    let InputError::Stopped(error) = go.check().unwrap_err() else {
+                        panic!("expected a dispatch stop");
+                    };
+                    assert_eq!(setup.stopped(), Some(expected));
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    assert_eq!(
+                        error.get_ref().unwrap().downcast_ref::<Stopped>(),
+                        Some(&expected)
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+    });
+    assert_eq!(setup.step(), Step::CopyingFiles);
+    assert_eq!(setup.stopped(), Some(expected));
+}
 
+#[test]
+fn go_dispatch_expiry_keeps_the_first_stop_and_step() {
+    let start = Instant::now();
+    let setup = Arc::new(SetupControl::with_deadline(start - Duration::from_secs(1)));
+    setup.stop(StopReason::JobEnded);
+    setup_control::scope(setup.clone(), || {
+        let _step = setup_control::enter("prepare Go dependencies");
+        let stop = setup_control::stop_check();
+        let go = Control::new(&stop, start + Duration::from_secs(600));
+        let expected = Stopped {
+            reason: StopReason::JobEnded,
+            step: Step::CopyingFiles,
+        };
+        let error = go.check_snapshot_read().unwrap_err();
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<Stopped>(),
+            Some(&expected)
+        );
+        assert_eq!(setup.stopped(), Some(expected));
+    });
+}
+
+#[test]
+fn go_platform_and_step_deadlines_do_not_stop_the_dispatch() {
+    let start = Instant::now();
+    let platform = start + Duration::from_secs(600);
+    let setup = Arc::new(SetupControl::with_deadline(platform));
+    setup_control::scope(setup.clone(), || {
+        let stop = setup_control::stop_check();
+        let expired_platform = Control::new(&stop, start - Duration::from_secs(1));
+        let InputError::Stopped(error) = expired_platform.check().unwrap_err() else {
+            panic!("expected the platform timeout");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(setup.stopped(), None);
+
+        let mut go = Control::new(&stop, platform);
+        assert!(go.deadline < platform);
+        let deadline = go.deadline;
+        let now = || deadline;
+        go.now = &now;
+        assert!(matches!(go.check(), Err(InputError::StepLimit)));
+        assert_eq!(setup.stopped(), None);
+    });
+}
+
+#[test]
+fn setup_stop_is_visible_on_a_thread_without_setup_scope() {
     let setup = Arc::new(SetupControl::new());
     let stop = setup_control::scope(setup.clone(), setup_control::stop_check);
     std::thread::scope(|scope| {

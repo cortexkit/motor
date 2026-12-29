@@ -126,6 +126,14 @@ impl Runner {
     /// The checkout of a stopped preparation is marked before this returns,
     /// while the job still holds it.
     pub(super) fn controlled_setup(&self, setup: &mut Setup) -> io::Result<Prepared> {
+        self.run_controlled_setup(setup, |setup| self.setup(setup))
+    }
+
+    fn run_controlled_setup(
+        &self,
+        setup: &mut Setup,
+        prepare: impl FnOnce(&mut Setup) -> io::Result<Prepared>,
+    ) -> io::Result<Prepared> {
         let id = setup.id;
         let control = self
             .core
@@ -140,7 +148,7 @@ impl Runner {
             runner: self.clone(),
             id,
         };
-        let prepared = crate::setup_control::scope(control.clone(), || self.setup(setup));
+        let prepared = crate::setup_control::scope(control.clone(), || prepare(setup));
         // From here on a cancel finds no preparation. The start itself sees
         // that the job ended and gives everything back.
         drop(watched);
@@ -449,5 +457,108 @@ impl ActiveSetup {
             step: self.control.step().label(),
             since_ms: self.since_ms,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backend, go_modules, setup_control};
+    use cortexkit_test_support::ScratchDir;
+    use std::{sync::atomic::AtomicBool, time::Instant};
+
+    struct ReapProbe(Arc<AtomicBool>);
+
+    impl backend::Execution for ReapProbe {
+        fn release(&mut self) -> io::Result<()> {
+            panic!("a timed-out execution must not start");
+        }
+
+        fn output(&self) -> io::Result<backend::Output> {
+            panic!("a timed-out execution must not produce output");
+        }
+
+        fn wait(&mut self) -> io::Result<backend::ExecutionOutcome> {
+            panic!("a timed-out execution must be reaped");
+        }
+
+        fn reap(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_dispatch_limit_seen_by_go_marks_the_checkout_and_reaps_prepared_work() {
+        let scratch = ScratchDir::new("go-dispatch-limit");
+        let mut config = Config::new(scratch.join("state"), "go-dispatch-limit");
+        config.manual_tick = true;
+        let runner = Runner::open(config).unwrap();
+        let id = Uuid::now_v7();
+        let checkout = scratch.join("checkout");
+        let mut setup = Setup {
+            id,
+            cache_write_account: None,
+            cpus: Vec::new(),
+            memory_mib: None,
+            request: serde_json::from_value(serde_json::json!({
+                "job_id": id,
+                "workspace_key": checkout,
+                "repository_root": checkout,
+                "cwd": checkout,
+                "command": "exit 0",
+                "env": {},
+                "queue_wait_limit_s": 300,
+                "snapshot_commit": "",
+                "tree_hash": "",
+                "integration_tip": "",
+                "siblings": [],
+                "bundles": [],
+            }))
+            .unwrap(),
+            recorded: BTreeMap::new(),
+            snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
+        };
+        let now = Instant::now();
+        let control = Arc::new(SetupControl::with_deadline(now - Duration::from_secs(1)));
+        runner.core.inner.lock().unwrap().setups.insert(
+            id,
+            ActiveSetup {
+                control,
+                since_ms: runner.now(),
+                stopped_ms: None,
+                overdue_reported_ms: None,
+            },
+        );
+
+        let reaped = Arc::new(AtomicBool::new(false));
+        assert!(!runner.core.trees.is_interrupted(&checkout));
+        let result = runner.run_controlled_setup(&mut setup, |_| {
+            let _step = setup_control::enter("prepare Go dependencies");
+            let stop = setup_control::stop_check();
+            let go = go_modules::Control::new(&stop, now + Duration::from_secs(600));
+            assert!(go.check().is_err());
+
+            // Return a prepared result so the stop must win even if preparation
+            // returns successfully.
+            Ok(Prepared {
+                host_cwd: checkout.clone(),
+                target: checkout.join("target"),
+                wrapper: None,
+                sandbox: None,
+                vm: Some(Mutex::new(Some(Box::new(ReapProbe(reaped.clone()))))),
+            })
+        });
+        let Err(error) = result else {
+            panic!("the dispatch limit did not refuse the prepared job");
+        };
+        assert_eq!(
+            limit_detail(&error).as_deref(),
+            Some("preparing the checkout stopped after 15 minutes in the step \"installing packages\"")
+        );
+        assert!(runner.core.trees.is_interrupted(&checkout));
+        assert!(reaped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!runner.core.inner.lock().unwrap().setups.contains_key(&id));
     }
 }
