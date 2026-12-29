@@ -1212,11 +1212,8 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
                         )
                     }
                 };
-                let _ = writeln!(
-                    out,
-                    "{}",
-                    serde_json::to_string(&value).expect("serializable status")
-                );
+                let code = status.terminal.as_ref().map_or(0, outcome_exit_code);
+                let code = Command::Attach.json_status(&mut *out, &mut *err, &value, code);
                 let _ = writeln!(
                     err,
                     "checkout: {}",
@@ -1227,7 +1224,7 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
                         let _ = retain_terminal_secret(path);
                     }
                 }
-                status.terminal.as_ref().map_or(0, outcome_exit_code)
+                code
             }
             Err(failure) => attach_failure(failure, "attach", err),
         };
@@ -2443,8 +2440,7 @@ pub async fn main(args: &[String]) -> u8 {
 async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
     let args = match parse_args_checked(args, wsl) {
         Ok(Invocation::Help) => {
-            print!("{}", Command::Run.help());
-            return 0;
+            return Command::Run.report(&Command::Run.help());
         }
         Ok(Invocation::Run(args)) => args,
         Err(message) => return Command::Run.usage_error(message),
@@ -2537,8 +2533,7 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
 pub async fn hosted_check_main(args: &[String]) -> u8 {
     let command = Command::HostedCheck;
     if has_help(args, command) {
-        print!("{}", command.help());
-        return 0;
+        return command.report(&command.help());
     }
     if !args.is_empty() {
         return command.usage_error(unexpected_args(args, "unexpected argument"));
@@ -2572,18 +2567,16 @@ pub async fn hosted_check_main(args: &[String]) -> u8 {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<crate::hosted::check::Check>(&bytes).ok())
     {
-        Some(check) => {
-            let ok = check.status == "ok";
-            println!(
-                "{}",
-                serde_json::to_string(&check).expect("serializable hosted check")
-            );
-            if ok {
+        Some(check) => command.json_status(
+            std::io::stdout().lock(),
+            std::io::stderr(),
+            &check,
+            if check.status == "ok" {
                 0
             } else {
                 EXIT_REFUSED
-            }
-        }
+            },
+        ),
         None => {
             eprintln!("hosted-check: module refused or unavailable");
             EXIT_REFUSED
@@ -2595,8 +2588,7 @@ pub async fn hosted_fence_probe_main(args: &[String]) -> u8 {
     use crate::hosted::fence_probe::{Mode, Report, Request, CALL_TIMEOUT};
     let command = Command::HostedFenceProbe;
     if has_help(args, command) {
-        print!("{}", command.help());
-        return 0;
+        return command.report(&command.help());
     }
     let request = match args {
         [mode, placement] if matches!(mode.as_str(), "release" | "replace") => {
@@ -2659,17 +2651,16 @@ pub async fn hosted_fence_probe_main(args: &[String]) -> u8 {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Report>(&bytes).ok())
     {
-        Some(report) => {
-            println!(
-                "{}",
-                serde_json::to_string(&report).expect("serializable fence probe report")
-            );
+        Some(report) => command.json_status(
+            std::io::stdout().lock(),
+            std::io::stderr(),
+            &report,
             if report.status == "ok" {
                 0
             } else {
                 EXIT_REFUSED
-            }
-        }
+            },
+        ),
         None => {
             eprintln!("hosted-fence-probe: module refused or unavailable");
             EXIT_REFUSED
@@ -2706,8 +2697,7 @@ pub async fn attach_main(args: &[String]) -> u8 {
     let args = match parse_attach_args(&args) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            print!("{}", Command::Attach.help());
-            return 0;
+            return Command::Attach.report(&Command::Attach.help());
         }
         Err(message) => return Command::Attach.usage_error(message),
     };
@@ -2781,8 +2771,7 @@ pub async fn cancel_main(args: &[String]) -> u8 {
     let args = match parse_cancel_args(&args) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            print!("{}", Command::Cancel.help());
-            return 0;
+            return Command::Cancel.report(&Command::Cancel.help());
         }
         Err(message) => return Command::Cancel.usage_error(message),
     };
@@ -4964,8 +4953,7 @@ mod hosted_cli_tests {
 pub fn store_checkpoint_main(args: &[String]) -> u8 {
     let command = Command::StoreCheckpoint;
     if has_help(args, command) {
-        print!("{}", command.help());
-        return 0;
+        return command.report(&command.help());
     }
     let [flag, rest @ ..] = args else {
         return command.usage_error("--root needs a store directory");

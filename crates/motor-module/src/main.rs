@@ -34,7 +34,7 @@ fn start() -> ExitCode {
     match execute(command, &args) {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
-            eprintln!("ck-motor: {error}");
+            cortexkit_cli_output::errln!("ck-motor: {error}");
             ExitCode::FAILURE
         }
     }
@@ -49,10 +49,14 @@ fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::
                 return Ok(command.usage_error(cli::unexpected_args(args, "unexpected argument")));
             }
             match command {
-                Command::Domain => println!("{HEADLINE}"),
-                Command::Version => println!("{}", binary_version()),
+                Command::Domain => {
+                    cortexkit_cli_output::write_all(format!("{HEADLINE}\n").as_bytes())?
+                }
+                Command::Version => return Ok(command.report(&format!("{}\n", binary_version()))),
                 Command::Manifest => print_manifest(&mut io::stdout().lock())?,
-                Command::Causes => print!("{}", motor_module::causes::list().to_json()),
+                Command::Causes => cortexkit_cli_output::write_all(
+                    motor_module::causes::list().to_json().as_bytes(),
+                )?,
                 _ => unreachable!(),
             }
             Ok(0)
@@ -69,10 +73,7 @@ fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::
                 )));
             };
             match motor_module::check_settings_file(std::path::Path::new(path)) {
-                Ok(()) => {
-                    println!("settings ok");
-                    Ok(0)
-                }
+                Ok(()) => Ok(command.report("settings ok\n")),
                 Err(reasons) => {
                     for reason in reasons {
                         eprintln!("{reason}");
@@ -212,6 +213,7 @@ fn print_manifest(output: &mut impl io::Write) -> Result<(), Box<dyn std::error:
     let manifest = manifest(&module_id);
     serde_json::to_writer(&mut *output, &manifest)?;
     writeln!(output)?;
+    output.flush()?;
     Ok(())
 }
 

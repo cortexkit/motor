@@ -40,8 +40,7 @@ fn success(reply: &Reply) -> String {
 pub async fn main(args: &[String]) -> u8 {
     let command = Command::First;
     if has_help(args, command) {
-        print!("{}", command.help());
-        return 0;
+        return command.report(&command.help());
     }
     let request = match parse(args) {
         Ok(request) => request,

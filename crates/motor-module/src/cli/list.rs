@@ -6,7 +6,7 @@ use super::{
     operator, split_option, Command, EXIT_REFUSED,
 };
 use crate::motor::builds::{Build, Reply, Request, State, OPERATION};
-use std::path::Path;
+use std::{io, path::Path};
 
 pub(super) const DETAILS: &str = "\
 Shows the builds that this computer's ck-motor holds, whoever started them: first
@@ -128,28 +128,17 @@ pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
 pub async fn main(args: &[String]) -> u8 {
     let command = Command::List;
     if has_help(args, command) {
-        print!("{}", command.help());
-        return 0;
+        return command.report(&command.help());
     }
     let (request, json) = match parse(args) {
         Ok(parsed) => parsed,
         Err(message) => return command.usage_error(message),
     };
     match operator::call::<Reply>(OPERATION, request, "list builds").await {
-        Ok(reply) if json => {
-            println!(
-                "{}",
-                serde_json::to_string(&reply).expect("serializable list")
-            );
-            0
-        }
+        Ok(reply) if json => command.json_status(io::stdout().lock(), io::stderr(), &reply, 0),
         Ok(reply) => {
             let home = std::env::home_dir();
-            print!(
-                "{}",
-                text(&reply, home.as_deref(), crate::storage::now_ms())
-            );
-            0
+            command.report(&text(&reply, home.as_deref(), crate::storage::now_ms()))
         }
         Err(message) => {
             eprintln!("ck motor list: {message}");
