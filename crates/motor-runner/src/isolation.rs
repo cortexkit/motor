@@ -14,7 +14,11 @@ use std::{
     io::{self, Write},
     os::{
         fd::{FromRawFd, IntoRawFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt},
+            process::CommandExt,
+        },
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -30,6 +34,8 @@ mod cargo_lock;
 pub(crate) mod cargo_overlay;
 pub(crate) mod cargo_sources;
 pub(crate) mod cross_compilers;
+mod go_proxy;
+pub(crate) use go_proxy::{set_go_proxy, GoSnapshot};
 mod host_inputs;
 mod hosts;
 mod javascript_inputs;
@@ -2472,6 +2478,7 @@ pub(crate) struct Sandbox {
     /// The unit's `MemoryMax` is clamped to the slice's.
     slice_budget: std::sync::Mutex<Option<crate::systemd::JobMemoryBudget>>,
     network: bool,
+    go_proxy: Option<String>,
     tenant_vm: bool,
     private_pids: bool,
     cargo_image: Option<PathBuf>,
@@ -3200,6 +3207,7 @@ impl Sandbox {
             false,
             None,
             &[],
+            None,
         )
     }
 
@@ -3228,6 +3236,7 @@ impl Sandbox {
         network: bool,
         cargo_home: Option<&Path>,
         returned_paths: &[&Path],
+        go: Option<GoSnapshot<'_>>,
     ) -> io::Result<Self> {
         // Every filesystem step uses the host checkout; bind destinations,
         // safe.directory entries and the prefetch view use the caller path.
@@ -3353,6 +3362,14 @@ impl Sandbox {
         fs::create_dir_all(&tmp)?;
         let runner_binds = RunnerBindPlan::new(javascript, cargo_home);
         let home = runner_binds.private["home"].clone();
+        fs::DirBuilder::new().mode(0o700).create(&host_home)?;
+        let go_proxy = if network {
+            None
+        } else if let Some(snapshot) = go {
+            Some(snapshot.prepare(tree, &host_home, &home, &mut prepared_javascript.warnings)?)
+        } else {
+            Some("off".into())
+        };
         // Only existing output inodes are writable, never the directory. A job
         // must not replace a log with a symlink that the trusted reader follows.
         let output = runtime.0.join("output");
@@ -3636,6 +3653,7 @@ impl Sandbox {
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
             network: false,
+            go_proxy,
             tenant_vm: false,
             private_pids: true,
             cargo_image: None,
@@ -3671,6 +3689,10 @@ impl Sandbox {
         self.cache_generation
             .as_deref()
             .map(|generation| (generation, self.cache_forwarders.as_slice()))
+    }
+
+    pub(crate) fn go_proxy(&self) -> Option<&str> {
+        self.go_proxy.as_deref()
     }
 
     /// Puts one line for each warning before the job's own error output.
@@ -3791,6 +3813,7 @@ impl Sandbox {
         self.read_only
             .push(bind(&resolver, Path::new("/etc/resolv.conf"))?);
         self.network = true;
+        self.go_proxy = None;
         Ok(self)
     }
 
@@ -3820,6 +3843,7 @@ impl Sandbox {
             )),
             retain_failed: false,
             network: false,
+            go_proxy: Some("off".into()),
             tenant_vm,
             private_pids: true,
             boat_profile: false,
@@ -4131,6 +4155,7 @@ impl Sandbox {
             env.insert(key.into(), value);
         }
         cargo_offline_environment(&mut env, self.network);
+        set_go_proxy(&mut env, self.go_proxy());
         cross_compilers::arm64_windows(&mut env, &cross_compilers::root());
         cross_compilers::android(&mut env, &cross_compilers::android_root());
         if pid_init.is_some() {

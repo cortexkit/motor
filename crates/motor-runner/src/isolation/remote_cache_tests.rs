@@ -266,6 +266,7 @@ fn prepare_supervised_job(
         false,
         None,
         &[],
+        None,
     )
     .unwrap_or_else(|error| panic!("prepare job sandbox: {error}"))
 }
@@ -344,6 +345,7 @@ fn ccache_outputs_are_preallocated_bound_and_granted() {
                 false,
                 None,
                 &[],
+                None,
             )
             .unwrap();
             let stats = sandbox.runtime.0.join("output/ccache-stats");
