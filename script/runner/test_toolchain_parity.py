@@ -87,7 +87,13 @@ class ModulePageTests(unittest.TestCase):
         self.assertEqual(self.linux_list['tools']['go']['version'],
                          f'go version go{version} linux/amd64')
         self.assertIn(version, self.lines['Go'])
-        self.assertIn(f'Go {version}', self.macos)
+        self.assertIn(f'Go {version}', self.windows)
+        if 'go' in self.macos_list['tools']:
+            self.assertEqual(self.macos_list['tools']['go']['version'],
+                             f'go version go{version} darwin/arm64')
+            self.assertIn(f'Go {version}', self.macos)
+        else:
+            self.assertIn('does not include Go', self.macos)
 
     def test_tool_versions_are_the_installed_ones(self):
         tools = self.linux_list['tools']

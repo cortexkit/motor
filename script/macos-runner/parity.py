@@ -238,6 +238,8 @@ def validate(manifest, server, *, require_rune=False):
                 raise ValueError("macOS cargo-bin variant differs from build-server: " + name)
     tool_names = {"bun", "git", "bash"} | ({"cmake"} if rebuild else set())
     if with_go:
+        if server["tools"]["go"]["version"] != "go version go" + GO_SOURCE["version"] + " linux/amd64":
+            raise ValueError("macOS Go version differs from build-server")
         tool_names.update(GO_TOOLS)
     if set(manifest["tools"]) != tool_names:
         raise ValueError("invalid macOS tool set")
@@ -327,6 +329,14 @@ def capture(manifest, job=False):
     tools = {}
     for name in manifest["tools"]:
         path = shutil.which(name, path=env["PATH"])
+        if path is not None and name in GO_TOOLS:
+            # Measurement can run as root. Check the link before reading or
+            # running the tool, not just when comparing the finished inventory.
+            prefix = Path(PREFIX)
+            link = prefix / "bin" / name
+            if (path != str(link) or not link.is_symlink() or os.readlink(link) != "../go/bin/" + name
+                    or link.resolve(strict=True) != prefix.resolve() / "go/bin" / name):
+                raise ValueError("unexpected Go executable path: " + name)
         row = tools[name] = {"path": path, "sha256": digest(path)} if path else None
         if row is None:
             continue
@@ -335,7 +345,7 @@ def capture(manifest, job=False):
         if name == "go":
             # Measurement and sealing may run as root. Ask only for the bundled
             # version; do not read user settings or select a project toolchain.
-            row["version"] = output(path, "version", env={"GOENV": "off", "GOTOOLCHAIN": "local"})
+            row["version"] = output(path, "version", env={"GOENV": "off", "GOTOOLCHAIN": "local", "GOWORK": "off"})
         elif name != "gofmt":
             row["version"] = output(path, "--version", env=env).splitlines()[0]
     stable = rustup_home / "toolchains" / ("stable-" + HOST)
@@ -412,6 +422,10 @@ def differences(manifest, actual, job=False):
     if job:
         for name, expected in manifest["job_environment_by_role"]["macos"].items():
             observed = actual.get("job_environment", {}).get(name)
+            # The agent sets the build mount even when the sealed manifest
+            # records no Cargo target. Keep the manifest intact for its digest check.
+            if name == "CARGO_TARGET_DIR":
+                expected = BUILD_MOUNT
             if isinstance(expected, dict) and expected.get("per_job_directory"):
                 if (not observed or not Path(observed).is_absolute() or not Path(observed).is_dir()
                         or not Path(observed).name.startswith("motor-job-")):

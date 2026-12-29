@@ -110,7 +110,7 @@ Go uses `target/.go` as `GOPATH`, with `build` as `GOCACHE` and `pkg/mod` as
 `GOMODCACHE` under it. The job creates its own caches, including for nested
 modules. Its Git ignore file excludes `/target/.go/` so Go's version stamp
 does not report a source change just because the cache was populated.
-`GOMAXPROCS` defaults to the job's processor count, or all processors on an
+The runner sets `GOMAXPROCS` to the job's processor count, or all processors on an
 overflow machine. `GOTOOLCHAIN=local` selects the installed compiler.
 Tests: `go_caches_stay_in_the_checkout_build_folder_even_without_a_root_manifest`,
 `a_boat_job_defaults_to_every_core_of_its_machine`, and

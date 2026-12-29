@@ -10,7 +10,9 @@ import parity
 
 HERE = Path(__file__).resolve().parent
 PENDING = "pending measurement"
-AGENT_COMMIT = "d2a2c65eaf0ed8fa5e3e31459205bcde60d85568"
+# The image builds this revision, not the current checkout. Its agent must set
+# the build-volume cache paths required by rebuild_environment().
+AGENT_COMMIT = "89b8b4ed430064ea723c51c089a79b00f9610909"
 
 
 def seed(server):

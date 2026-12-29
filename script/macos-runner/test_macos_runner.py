@@ -103,6 +103,7 @@ def observed(manifest, tmp):
         for name in ("go", "gofmt"):
             result["tools"][name]["symlink"] = "../go/bin/" + name
     result["job_environment"]["TMPDIR"] = str(tmp)
+    result["job_environment"]["CARGO_TARGET_DIR"] = parity.BUILD_MOUNT
     for name, spec in manifest["cargo_binaries"].items():
         result["cargo_binaries"][name] = ({"symlink": "rustup"} if spec.get("proxy") else copy.deepcopy(spec))
     return result
@@ -230,6 +231,15 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("sealed pin lock", errors[0])
 
+    def test_build_volume_is_required_even_on_the_pre_go_image(self):
+        manifest = ready()
+        remove_go(manifest)
+        actual = observed(manifest, Path(self.scratch.name))
+        self.assertEqual(parity.differences(manifest, actual, job=True), [])
+        actual["job_environment"]["CARGO_TARGET_DIR"] = None
+        self.assertIn("job CARGO_TARGET_DIR", " ".join(parity.differences(manifest, actual, job=True)))
+        self.assertIsNone(manifest["job_environment_by_role"]["macos"]["CARGO_TARGET_DIR"])
+
     def test_stable_must_be_an_independent_copy_and_have_payloads(self):
         self.actual["stable_copied"] = False
         self.assertIn("stable copied", " ".join(parity.differences(self.manifest, self.actual)))
@@ -318,6 +328,8 @@ class ParityTests(unittest.TestCase):
         with patch.object(parity, "PREFIX", str(root)), patch.object(parity, "output", side_effect=output), patch.object(parity.shutil, "which", return_value=None):
             actual = parity.capture(manifest, job=True)
         self.assertTrue(actual["stable_copied"])
+        self.assertIsNone(actual["tools"]["go"])
+        self.assertIn("go path", " ".join(parity.differences(manifest, actual, job=True)))
         self.assertNotIn("mountinfo", actual)
         self.assertNotIn("apt_packages", actual)
         self.assertFalse(any("dpkg" in str(command) or "/srv/build" in str(command) for command in commands))
@@ -393,9 +405,17 @@ class RebuildRecipeTests(unittest.TestCase):
         self.assertEqual(manifest["tools"]["go"], {
             "path": "/opt/motor/bin/go", "version": "go version go1.27.5 darwin/arm64", "sha256": pinlock.PENDING})
         self.assertEqual(manifest["tools"]["gofmt"], {"path": "/opt/motor/bin/gofmt", "sha256": pinlock.PENDING})
-        with patch.object(image, "fetch") as fetch, patch.object(image, "run"):
+        with patch.object(image, "fetch") as fetch, patch.object(image, "run") as run:
             image.prepare_inputs(SimpleNamespace(work=self.root, measure=True), manifest)
+        run.assert_called_once_with("git", "archive", "--format=tar", "89b8b4ed430064ea723c51c089a79b00f9610909",
+                                    cwd=image.REPOSITORY, stdout=ANY)
         fetch.assert_any_call(url, self.root / "inputs/go", sha256, True)
+
+    def test_mac_go_version_follows_the_linux_compiler(self):
+        server = copy.deepcopy(SERVER)
+        server["tools"]["go"]["version"] = "go version go1.27.6 linux/amd64"
+        with self.assertRaisesRegex(ValueError, "macOS Go version"):
+            parity.validate(ready(rebuild=True), server)
 
     def test_new_provision_and_seal_refuse_a_manifest_without_go(self):
         manifest = ready()
@@ -611,10 +631,16 @@ class RebuildRecipeTests(unittest.TestCase):
                 patch.dict(os.environ, job_env, clear=True), patch.object(parity, "writable_tree", return_value=False), \
                 patch.object(parity, "go_job_smoke") as smoke:
             actual = parity.capture(manifest, job=True)
+            link = self.root / "bin/go"
+            link.unlink()
+            link.symlink_to("../cmake")
+            with self.assertRaisesRegex(ValueError, "unexpected Go executable path"):
+                parity.capture(manifest)
+            self.assertEqual(sum(call.args[0] == job_tools["go"] for call in command.call_args_list), 1)
         smoke.assert_called_once()
         self.assertEqual(actual["go_smoke"], "passed")
         command.assert_any_call(str(rustup / "toolchains/1.100.0-aarch64-apple-darwin/bin/cargo"), "--version", env=ANY)
-        command.assert_any_call(job_tools["go"], "version", env={"GOENV": "off", "GOTOOLCHAIN": "local"})
+        command.assert_any_call(job_tools["go"], "version", env={"GOENV": "off", "GOTOOLCHAIN": "local", "GOWORK": "off"})
         self.assertEqual(actual["rust_toolchains"][parity.REBUILD_RUST]["cargo"], "cargo 1.100.0 (3acc79c0c 2026-11-05)")
         self.assertEqual(actual["tools"]["cmake"]["version"], "cmake version 4.2.3")
         self.assertEqual(actual["tools"]["cmake"]["sha256"], hashlib.sha256(b"official cmake executable").hexdigest())

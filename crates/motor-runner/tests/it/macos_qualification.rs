@@ -524,6 +524,10 @@ cc "$TMPDIR/vsock-probe.c" -o "$TMPDIR/vsock-probe"
 #[ignore = "operator: installed launchd daemon and macOS parity manifest in the job snapshot"]
 fn macos_qualification_env() {
     let _lane = qualification_lock();
+    // The installed CLI must reject agent-owned values before sending a job.
+    let refused = job_with_env("exit 0", &["HOME=/poison"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("HOME is not forwarded"));
     let result = job(
         "set -eu; env; printf 'shell=%s\\n' \"$0\"; python3 script/runner/toolchain-parity.py --check --role macos --job --manifest script/macos-runner/toolchain.json",
     );
@@ -539,10 +543,6 @@ fn macos_qualification_env() {
         "RUSTUP_HOME=/opt/motor/rustup",
         "CARGO_HOME=/opt/motor/job/cargo-home",
         "CARGO_TARGET_DIR=/private/var/motor/build",
-        "GOTOOLCHAIN=local",
-        "GOPATH=/private/var/motor/build/.go",
-        "GOCACHE=/private/var/motor/build/.go/build",
-        "GOMODCACHE=/private/var/motor/build/.go/pkg/mod",
         "shell=/opt/motor/bin/bash",
     ] {
         assert!(
@@ -550,6 +550,24 @@ fn macos_qualification_env() {
             "missing {expected}: {output}"
         );
     }
+    clean();
+}
+
+#[test]
+#[ignore = "operator: new macOS image with measured Go tools"]
+fn macos_qualification_go() {
+    let _lane = qualification_lock();
+    // An older sealed image can pass its own parity check without Go. Never
+    // count that as qualification of a Go build image.
+    successful(concat!(
+        "set -eu; test \"$GOTOOLCHAIN\" = local; ",
+        "test \"$GOPATH\" = /private/var/motor/build/.go; ",
+        "test \"$GOCACHE\" = /private/var/motor/build/.go/build; ",
+        "test \"$GOMODCACHE\" = /private/var/motor/build/.go/pkg/mod; ",
+        "test \"$GOMAXPROCS\" = \"$(sysctl -n hw.logicalcpu)\"; ",
+        "python3 -c 'import json; assert \"go\" in json.load(open(\"script/macos-runner/toolchain.json\"))[\"tools\"]'; ",
+        "python3 script/runner/toolchain-parity.py --check --role macos --job --manifest script/macos-runner/toolchain.json"
+    ));
     clean();
 }
 

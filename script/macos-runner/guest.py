@@ -199,7 +199,6 @@ def provision(manifest, scratch, measure):
     (PREFIX / "bun/bin/bun").chmod(0o755)
     if "cmake" in manifest["tools"]:
         install_cmake(archives / "cmake", scratch)
-    install_go(archives / "go")
     cargo = PREFIX / "cargo/bin/cargo"
     for index, tool in enumerate(manifest["cargo_installs"]):
         root = scratch / ("cargo-install-" + str(index))
@@ -263,6 +262,8 @@ def provision(manifest, scratch, measure):
     (PREFIX / "toolchain.json").write_text(json.dumps(manifest, indent=2) + "\n")
     configure_automount()
     guest_services.apply(PREFIX)
+    # Keep Go out of the tool search path until the image's own builds finish.
+    install_go(archives / "go")
     make_readonly()
     actual = parity.capture(manifest)
     result = pinlock.candidate(manifest, actual, sources, agent_sha, tool_sha)
