@@ -339,9 +339,9 @@ try {
     Expand-Archive -LiteralPath $goArchive -DestinationPath $goInstall
     Get-ChildItem -LiteralPath "$goInstall\go" -Force | Move-Item -Destination $goInstall
     Remove-Item -LiteralPath "$goInstall\go" -Force
-    & icacls "$goInstall\*" /reset /T /C /L /Q
+    & icacls "$goInstall\*" /reset /T /L /Q
     if ($LASTEXITCODE -ne 0) { throw 'Go ACL inheritance reset failed' }
-    & icacls $goInstall /setowner '*S-1-5-32-544' /T /C /L /Q
+    & icacls $goInstall /setowner '*S-1-5-32-544' /T /L /Q
     if ($LASTEXITCODE -ne 0) { throw 'Go ownership setup failed' }
 } finally {
     Remove-Item -LiteralPath $goArchive -Force -ErrorAction SilentlyContinue

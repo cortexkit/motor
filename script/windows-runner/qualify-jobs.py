@@ -314,15 +314,41 @@ def require_gate_success(terminal):
 
 
 BUN_VERSION_CHECK = "bun_version=$(bun --version) && test \"${bun_version%$'\\r'}\" = \"1.4.4\""
+GO_PROTECTION_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+foreach ($tool in @('go.exe', 'gofmt.exe')) {
+    $actual = (Get-Command $tool -CommandType Application -ErrorAction Stop).Source
+    if ($actual -ine "C:\Go\bin\$tool") { throw "$tool resolves outside the protected installation: $actual" }
+}
+foreach ($directory in @('C:\Go', 'C:\Go\bin', 'C:\Go\src')) {
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw "Go install directory is missing: $directory" }
+    $marker = Join-Path $directory ('motor-go-probe-' + [Guid]::NewGuid() + '.tmp')
+    # CreateNew never opens an existing file; only an open that succeeds needs cleanup.
+    try { $file = [IO.File]::Open($marker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) }
+    catch {
+        if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { continue }
+        throw
+    }
+    try { $file.Dispose() } finally { [IO.File]::Delete($marker) }
+    throw "Go install directory is writable: $directory"
+}
+Write-Output 'Go and gofmt resolve under C:\Go\bin; job writes are denied in Go, bin and src'
+"""
+GO_PROTECTION_CHECK = "pwsh -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(GO_PROTECTION_SCRIPT.encode("utf-16le")).decode("ascii")
 # Exercise the compiler and test runner without requiring any external modules.
 GO_CHECK = r"""(
-test "$GOTOOLCHAIN" = local &&
-test "$GOPATH" = 'C:\t\.go' &&
-test "$GOCACHE" = 'C:\t\.go\build' &&
-test "$GOMODCACHE" = 'C:\t\.go\pkg\mod' || exit 1
+test "$GOTOOLCHAIN" = local || exit 1
+""" + GO_PROTECTION_CHECK + r""" || exit $?
 go_version=$(go version) || exit $?
 printf '%s\n' "$go_version"
 test "${go_version%$'\r'}" = 'go version go1.27.5 windows/amd64' || exit 1
+go_env=$(go env GOROOT GOPATH GOCACHE GOMODCACHE GOTOOLCHAIN) || exit $?
+go_env=${go_env//$'\r'/}
+test "${go_env,,}" = 'c:\go
+c:\t\.go
+c:\t\.go\build
+c:\t\.go\pkg\mod
+local' || { printf 'unexpected go env (GOROOT, GOPATH, GOCACHE, GOMODCACHE, GOTOOLCHAIN):\n%s\n' "$go_env" >&2; exit 1; }
 
 probe=$(mktemp -d "$PWD/.motor-go.XXXXXX") || exit $?
 cd "$probe" || exit $?
