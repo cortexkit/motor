@@ -9,6 +9,136 @@ use std::{
 use super::*;
 
 #[test]
+fn stopped_read_still_charges_delivered_bytes_without_writing() {
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    struct StopOnRead<'a>(&'a AtomicBool);
+    impl Read for StopOnRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.copy_from_slice(b"ab");
+            self.0.store(true, SeqCst);
+            Ok(buf.len())
+        }
+    }
+
+    let stopped = AtomicBool::new(false);
+    let stop = || {
+        if stopped.load(SeqCst) {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
+        }
+    };
+    let control = Control::new(&stop, Instant::now() + MAX_WAIT);
+    let budget = Budget::new(2);
+    let mut output = Vec::new();
+    assert_eq!(
+        copy(
+            &control,
+            &budget,
+            Body(StopOnRead(&stopped)),
+            Duration::from_secs(1),
+            2,
+            &mut output,
+        ),
+        Err(Problem::Stopped)
+    );
+    assert!(output.is_empty());
+    assert_eq!(budget.check_start(), Err(Problem::DownloadLimit));
+}
+
+#[test]
+fn exact_fit_probes_eof_despite_rejected_admission() {
+    use std::io;
+
+    struct ExactFit<'a> {
+        budget: &'a Budget,
+        delivered: bool,
+        probed: bool,
+    }
+    impl Read for ExactFit<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.delivered {
+                assert_eq!(buf.len(), 1);
+                assert_eq!(self.budget.check_start(), Err(Problem::DownloadLimit));
+                self.probed = true;
+                Ok(0)
+            } else {
+                buf.copy_from_slice(b"ab");
+                self.delivered = true;
+                Ok(buf.len())
+            }
+        }
+    }
+
+    struct Output<W>(W);
+    impl<W: FnMut(&[u8]) -> io::Result<usize>> Write for Output<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            (self.0)(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let control = Control::new(&|| Ok(()), Instant::now() + MAX_WAIT);
+    for refuse_before_probe in [true, false] {
+        let budget = Budget::new(2);
+        let mut response = ExactFit {
+            budget: &budget,
+            delivered: false,
+            probed: false,
+        };
+        let mut output = Vec::new();
+        let write = |bytes: &[u8]| {
+            if refuse_before_probe {
+                assert_eq!(budget.check_start(), Err(Problem::DownloadLimit));
+            }
+            output.write(bytes)
+        };
+        assert_eq!(
+            copy(
+                &control,
+                &budget,
+                Body(&mut response),
+                Duration::from_secs(1),
+                2,
+                &mut Output(write),
+            ),
+            Ok(())
+        );
+        assert!(response.probed);
+        assert_eq!(output, b"ab");
+        assert_eq!(budget.cutoff(), Some(Problem::DownloadLimit));
+    }
+}
+
+struct Body<R>(R);
+
+impl<R: Read> Read for Body<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<R: Read> Response for Body<R> {
+    fn status(&self) -> StatusCode {
+        StatusCode::OK
+    }
+
+    fn location(&self) -> Option<&str> {
+        None
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[test]
 fn successful_transport_resets_the_three_failure_streak() {
     let budget = Budget::new(1);
     for (result, expected) in [

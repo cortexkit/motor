@@ -14,6 +14,8 @@ pub(in crate::go_modules) struct Budget {
 struct State {
     left: u64,
     reserved: u64,
+    probing_eof: bool,
+    refused_admission: bool,
     streak: u8,
     halt: Option<Problem>,
 }
@@ -24,6 +26,8 @@ impl Budget {
             state: Mutex::new(State {
                 left: bytes,
                 reserved: 0,
+                probing_eof: false,
+                refused_admission: false,
                 streak: 0,
                 halt: None,
             }),
@@ -32,15 +36,23 @@ impl Budget {
     }
 
     pub(in crate::go_modules) fn cutoff(&self) -> Option<Problem> {
-        self.state.lock().unwrap().halt
+        let state = self.state.lock().unwrap();
+        state
+            .halt
+            .or(state.refused_admission.then_some(Problem::DownloadLimit))
     }
 
     pub(super) fn check_start(&self) -> Result<(), Problem> {
         let mut state = self.state.lock().unwrap();
-        if state.left == 0 && state.reserved == 0 {
-            state.halt.get_or_insert(Problem::DownloadLimit);
+        if let Some(reason) = state.halt {
+            return Err(reason);
         }
-        state.halt.map_or(Ok(()), Err)
+        if state.left == 0 && state.reserved == 0 {
+            // Stop admitting new work without blocking an in-flight EOF probe.
+            state.refused_admission = true;
+            return Err(Problem::DownloadLimit);
+        }
+        Ok(())
     }
 
     pub(in crate::go_modules) fn halt(&self, problem: Problem) {
@@ -85,9 +97,10 @@ impl Budget {
             if state.left > 0 {
                 break state.left.min(buffer.len() as u64);
             }
-            if state.reserved == 0 {
+            if state.reserved == 0 && !state.probing_eof {
                 // A sole one-byte probe distinguishes an exact fit from an
-                // oversized response. The extra byte is never written.
+                // oversized response. It reserves no credit and never writes.
+                state.probing_eof = true;
                 break 0;
             }
             state = self
@@ -96,14 +109,16 @@ impl Budget {
                 .unwrap()
                 .0;
         };
-        let reserved = len.max(1);
         state.left -= len;
-        state.reserved += reserved;
+        state.reserved += len;
         drop(state);
 
-        let result = read(&mut buffer[..reserved as usize]);
+        let result = read(&mut buffer[..len.max(1) as usize]);
         let mut state = self.state.lock().unwrap();
-        state.reserved -= reserved;
+        state.reserved -= len;
+        if len == 0 {
+            state.probing_eof = false;
+        }
         let count = result.unwrap_or_default() as u64;
         state.left += len.saturating_sub(count);
         if count > len {
