@@ -1593,6 +1593,7 @@ enum RebookCause<'a> {
     /// The booked machine could not be reached.
     Unreachable(&'a str),
     RunnerFull(&'a str),
+    RunnerDraining(&'a str),
     /// The job's files were packed for longer than the server waits for Run.
     PackedTooLong(&'a str),
     /// The broker gave the booking up before anything was sent to its server.
@@ -1600,6 +1601,11 @@ enum RebookCause<'a> {
     /// The broker had no server for the job, and another copy of its checkout is
     /// free by now.
     OtherCopy,
+}
+
+pub(crate) enum AdmissionRebook {
+    Full,
+    Draining,
 }
 
 /// How often in a row the broker says that a job's copy of its checkout is in
@@ -1706,6 +1712,7 @@ pub(crate) struct Client {
     booking_open: Option<Arc<std::sync::Mutex<bool>>>,
     release_recovery: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
     cancellation: Option<(Uuid, Arc<Storage>, tokio::sync::watch::Receiver<bool>)>,
+    draining_retry_after_ms: Option<u64>,
     progress: crate::motor::progress::Reporter,
     captured_paths: Option<crate::snapshot::CapturedPaths>,
     copy_choice: std::sync::Mutex<Option<CopyChoice>>,
@@ -1732,6 +1739,7 @@ impl Client {
             booking_open: None,
             release_recovery: None,
             cancellation: None,
+            draining_retry_after_ms: None,
             progress: crate::motor::progress::Reporter::new(false, 2),
             captured_paths: None,
             copy_choice: std::sync::Mutex::new(None),
@@ -1747,6 +1755,10 @@ impl Client {
         paths: Option<crate::snapshot::CapturedPaths>,
     ) -> Self {
         self.captured_paths = paths;
+        self
+    }
+    pub(crate) fn with_draining_retry_after(mut self, retry_after_ms: Option<u64>) -> Self {
+        self.draining_retry_after_ms = retry_after_ms;
         self
     }
     pub(crate) fn with_cancellation(
@@ -1836,8 +1848,8 @@ impl Client {
     pub(crate) fn queue_wait_expiry_detail(&self, pending: Option<Error>) -> Option<String> {
         let mut answers = self.wait_answers.lock().unwrap();
         let pending = pending.or(answers.last_response).or_else(|| {
-            // A rebooking after the runner reports that it is full survives a
-            // restart even when the previous process's broker replies are gone.
+            // A rebooking after an admission refusal survives a restart even
+            // when the previous process's replies are gone.
             self.route.runner_full_rebook.then_some(Error::HostFull)
         })?;
         let error = if answers.expired.is_some() {
@@ -2410,7 +2422,8 @@ impl Client {
         if self.route.runner_full_rebook {
             cut_off = Error::HostFull;
             self.wait_answers.lock().unwrap().observe(cut_off);
-            self.wait_rebook(budget.deadline(), cut_off).await?;
+            self.wait_rebook_after(budget.deadline(), cut_off, self.draining_retry_after_ms)
+                .await?;
         }
         // Just after a start this waits until the vault recognises ck-motor.
         let salt_deadline = if recovery_probe {
@@ -3026,13 +3039,17 @@ impl Client {
             }
         }
     }
-    pub(crate) fn rebook_after_runner_full(
+    pub(crate) fn rebook_after_admission_refusal(
         &self,
         id: Uuid,
         storage: &Storage,
         budget: Option<SavedBudget>,
+        cause: AdmissionRebook,
     ) -> Result<(), Error> {
-        self.rebook_before_run(id, storage, budget, RebookCause::RunnerFull)
+        self.rebook_before_run(id, storage, budget, |host| match cause {
+            AdmissionRebook::Full => RebookCause::RunnerFull(host),
+            AdmissionRebook::Draining => RebookCause::RunnerDraining(host),
+        })
     }
 
     /// Run was never sent, and this server doesn't take it any more.
@@ -3150,11 +3167,14 @@ impl Client {
         budget: Option<SavedBudget>,
         cause: RebookCause<'_>,
     ) -> Result<(), Error> {
-        let runner_full = matches!(cause, RebookCause::RunnerFull(_));
+        let refused_run = matches!(
+            cause,
+            RebookCause::RunnerFull(_) | RebookCause::RunnerDraining(_)
+        );
         let gate = self.booking_open.as_ref().map(|gate| gate.lock().unwrap());
         // Keep the refusal even if shutdown closed the gate. The write only
         // moves an existing booking to cleanup; a new lease still needs the gate.
-        if !runner_full && gate.as_ref().is_some_and(|open| !**open) {
+        if !refused_run && gate.as_ref().is_some_and(|open| !**open) {
             return Err(Error::Shutdown);
         }
         let old_id = Uuid::parse_str(&body.job_id).map_err(|_| Error::Broker)?;
@@ -3162,7 +3182,7 @@ impl Client {
         // Transfer ownership before releasing or sending HTTP. A crash can now
         // recover the refused booking without confusing it with the fresh one.
         storage
-            .hosted_rebook(id, runner_full, |s| {
+            .hosted_rebook(id, refused_run, |s| {
                 if !settled {
                     s.pending_releases.push(old_id);
                     // Capacity waits are not failed transport attempts.
@@ -3186,7 +3206,7 @@ impl Client {
                 }
                 // A fresh booking did not lose its connection in the restart.
                 s.run_delivery = RunDelivery::Unsent;
-                s.runner_full_rebook |= runner_full;
+                s.runner_full_rebook |= refused_run;
                 s.queue_budget = budget.or(s.queue_budget);
                 s.placement = None;
                 s.endpoint = None;
@@ -3209,6 +3229,9 @@ impl Client {
         if let RebookCause::ConnectCapacity(host) | RebookCause::RunnerFull(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 host, "hosted capacity refusal; re-booking");
+        } else if let RebookCause::RunnerDraining(host) = cause {
+            tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
+                host, "hosted runner draining before admission; re-booking");
         } else if let RebookCause::PackedTooLong(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 host, "hosted booking ended while the files were packed; re-booking");
@@ -3254,13 +3277,25 @@ impl Client {
         deadline: tokio::time::Instant,
         refusal: Error,
     ) -> Result<(), Error> {
+        self.wait_rebook_after(deadline, refusal, None).await
+    }
+
+    async fn wait_rebook_after(
+        &self,
+        deadline: tokio::time::Instant,
+        refusal: Error,
+        retry_after_ms: Option<u64>,
+    ) -> Result<(), Error> {
         let wait = refusal.lease_wait(
             self.progress.hosted_lease_wait_target(),
             WaitHint::default(),
         );
         let hint = self.wait_answers.lock().unwrap().hint.unwrap_or_default();
         self.progress.hosted_rebook_wait(wait, hint);
-        let retry_at = tokio::time::Instant::now() + Duration::from_millis(HOST_FULL_RETRY_MS);
+        let delay_ms = retry_after_ms.unwrap_or_default().max(HOST_FULL_RETRY_MS);
+        let retry_at = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(delay_ms))
+            .unwrap_or(deadline);
         self.while_placing(tokio::time::sleep_until(retry_at.min(deadline)))
             .await?;
         if retry_at >= deadline {

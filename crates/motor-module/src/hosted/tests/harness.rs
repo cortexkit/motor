@@ -83,6 +83,8 @@ pub enum Behavior {
     RefuseRun(&'static str, Option<&'static str>, Option<u64>),
     /// Wait for `run_gate`, refuse the first Run, then accept later Runs.
     RefuseFirstRun(&'static str),
+    /// Like `RefuseFirstRun`, but the test supplies the whole admission frame.
+    RefuseFirstAdmission(fn(Uuid) -> Refusal),
     DropTerminal,
     WrongHost,
     DropRunAck,
@@ -121,7 +123,7 @@ pub enum CutProof {
     /// Nothing started, even when a Cancel arrived first.
     NotStartedDespiteCancel,
     /// The upload stopped before execution. The next runner refuses admission.
-    NotStartedThenRefused,
+    NotStartedThenRefused(&'static str),
     /// The upload was cut, without saying whether anything started.
     Unstated,
     /// Every attach connection drops without an answer.
@@ -682,6 +684,7 @@ impl Harness {
                                                         behavior,
                                                         Behavior::CompleteRun
                                                             | Behavior::RefuseFirstRun(_)
+                                                            | Behavior::RefuseFirstAdmission(_)
                                                             | Behavior::InterruptedAttach
                                                             | Behavior::UnknownTerminal
                                                             | Behavior::CutUploads(..)
@@ -706,10 +709,8 @@ impl Harness {
                                     let refusal = match behavior {
                                         Behavior::CutUploads(
                                             cuts,
-                                            CutProof::NotStartedThenRefused,
-                                        ) if attempt >= cuts => {
-                                            Some(("request_rejected", None, None))
-                                        }
+                                            CutProof::NotStartedThenRefused(reason),
+                                        ) if attempt >= cuts => Some((reason, None, None)),
                                         Behavior::RefuseRun(reason, detail, retry_after_ms) => {
                                             Some((reason, detail, retry_after_ms))
                                         }
@@ -720,18 +721,27 @@ impl Harness {
                                         }
                                         _ => None,
                                     };
-                                    if let Some((reason, detail, retry_after_ms)) = refusal {
-                                        let refusal = motor_protocol::Refusal {
-                                            job_id: Some(id),
-                                            transfer_id: None,
-                                            reason: serde_json::from_value(serde_json::json!(
-                                                reason
-                                            ))
-                                            .unwrap(),
-                                            disk_full: None,
-                                            detail: detail.map(str::to_owned),
-                                            retry_after_ms,
-                                        };
+                                    let refusal = match behavior {
+                                        Behavior::RefuseFirstAdmission(reply) if attempt == 0 => {
+                                            let _ =
+                                                run_gate.subscribe().wait_for(|open| *open).await;
+                                            Some(reply(id))
+                                        }
+                                        _ => refusal.map(|(reason, detail, retry_after_ms)| {
+                                            Refusal {
+                                                job_id: Some(id),
+                                                transfer_id: None,
+                                                reason: serde_json::from_value(serde_json::json!(
+                                                    reason
+                                                ))
+                                                .unwrap(),
+                                                disk_full: None,
+                                                detail: detail.map(str::to_owned),
+                                                retry_after_ms,
+                                            }
+                                        }),
+                                    };
+                                    if let Some(refusal) = refusal {
                                         motor_protocol::write_frame_async(
                                             &mut tls,
                                             &Frame::Refusal(refusal),
@@ -783,6 +793,7 @@ impl Harness {
                                         behavior,
                                         Behavior::CompleteRun
                                             | Behavior::RefuseFirstRun(_)
+                                            | Behavior::RefuseFirstAdmission(_)
                                             | Behavior::InterruptedAttach
                                             | Behavior::UnknownTerminal
                                             | Behavior::CutUploads(..)
@@ -841,6 +852,7 @@ impl Harness {
                                             behavior,
                                             Behavior::CompleteRun
                                                 | Behavior::RefuseFirstRun(_)
+                                                | Behavior::RefuseFirstAdmission(_)
                                                 | Behavior::InterruptedAttach
                                                 | Behavior::CutUploads(..)
                                         ) {
@@ -1387,7 +1399,24 @@ impl Harness {
                         gate.wait_for(|open| *open).await.unwrap();
                     } else if path.ends_with("/release") {
                         let mut gate = release_reply_gate.subscribe();
-                        gate.wait_for(|open| *open).await.unwrap();
+                        if !*gate.borrow() {
+                            // A held release reply must not stall later leases.
+                            let timeline = timeline.clone();
+                            tokio::spawn(async move {
+                                if gate.wait_for(|open| *open).await.is_ok() {
+                                    timeline.mark(format!(
+                                        "broker reply {path} status={}",
+                                        reply.status
+                                    ));
+                                    let sent =
+                                        write_broker_reply(&mut socket, head.as_bytes(), &body)
+                                            .await
+                                            .unwrap();
+                                    timeline.mark(format!("broker reply {path} sent={sent}"));
+                                }
+                            });
+                            continue;
+                        }
                     }
                     timeline.mark(format!("broker reply {path} status={}", reply.status));
                     let sent = write_broker_reply(&mut socket, head.as_bytes(), &body)

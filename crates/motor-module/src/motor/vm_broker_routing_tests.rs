@@ -196,7 +196,9 @@ async fn released_macos_admission_refusal_survives_reopen_without_reattach() {
     let root = scratch.0.join("state");
     let open = || test_motor(h.config(), &root, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
     let motor = open();
-    let stream = motor.run(request(&repo)).unwrap();
+    let stream = motor
+        .run_direct_hosted(request(&repo), None, Default::default())
+        .unwrap();
     let id = stream.job_id;
     let release = format!("/v1/leases/{id}/release");
     until("the broker release request", || {
@@ -276,7 +278,9 @@ async fn unconfirmed_release_does_not_publish_macos_admission_refusal_as_hosted_
         .unwrap();
         let id = Uuid::now_v7();
         motor.storage.create(id, 30, None, None, false).unwrap();
-        motor.storage.hosted_route(id, h.route.clone()).unwrap();
+        let mut route = h.route.clone();
+        route.hosted_test = true;
+        motor.storage.hosted_route(id, route).unwrap();
         let path = repo.to_str().unwrap();
         let snapshots = Arc::new(
             Snapshots::build(&motor.config, path, path, &[], &scratch.0, id, None).unwrap(),
@@ -334,7 +338,9 @@ async fn admission_refusal_keeps_the_result_recorded_before_the_release_shortcut
             Arc::new(NoSsh(AtomicUsize::new(0))),
         )
         .unwrap();
-        let stream = motor.run(request(&repo)).unwrap();
+        let stream = motor
+            .run_direct_hosted(request(&repo), None, Default::default())
+            .unwrap();
         let id = stream.job_id;
         let release = format!("/v1/leases/{id}/release");
         if in_flight {
@@ -398,7 +404,9 @@ async fn native_runner_refusal_redacts_both_names_from_stream_and_status() {
         Arc::new(NoSsh(AtomicUsize::new(0))),
     )
     .unwrap();
-    let stream = motor.run(request(&repo)).unwrap();
+    let stream = motor
+        .run_direct_hosted(request(&repo), None, Default::default())
+        .unwrap();
     let id = stream.job_id;
     let records = crate::agent_route::agent_stream(stream, 0).await;
     let Some(StreamRecord::Terminal(terminal)) = records.last() else {
@@ -466,6 +474,98 @@ async fn macos_runner_full_rebooks_the_same_submission_before_upload() {
     motor.close().await;
 }
 
+fn draining(job_id: Uuid) -> motor_protocol::Refusal {
+    motor_protocol::Refusal {
+        job_id: Some(job_id),
+        transfer_id: None,
+        reason: RefusalReason::RunnerDraining,
+        disk_full: None,
+        detail: Some("runner is draining for maintenance".into()),
+        retry_after_ms: Some(5_000),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn registered_runner_draining_rebooks_with_original_queue_and_capture() {
+    let _clock = HeldClock::new();
+    for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
+        let h = Harness::new(Behavior::RefuseFirstAdmission(draining)).await;
+        h.run_gate.send_replace(false);
+        h.release_reply_gate.send_replace(false);
+        let (scratch, repo) = committed_repo();
+        let input = repo.join("source");
+        std::fs::write(&input, "original submission\n").unwrap();
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let motor = test_motor(h.config(), &scratch.0.join("state"), ssh.clone()).unwrap();
+        let req = Harness::request(&repo)
+            .with_platform(platform.clone())
+            .with_queue_wait_limit_s(20)
+            .with_submission_key("maintenance-rebook");
+        let stream = motor.submit_agent(req, None, "test:drain").await.unwrap();
+        let id = stream.job_id;
+        let result = tokio::spawn(crate::agent_route::agent_stream(stream, 0));
+        until("the first Run", || h.runs.load(Ordering::SeqCst) == 1).await;
+        std::fs::write(&input, "changed after the first Run\n").unwrap();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let refused_at = tokio::time::Instant::now();
+        h.run_gate.send_replace(true);
+        let release = format!("/v1/leases/{id}/release");
+        until("release of the first booking", || {
+            h.requests.lock().unwrap().contains(&release)
+        })
+        .await;
+        let state = motor.hosted_state(id).unwrap();
+        assert_eq!(state.pending_releases, [id], "{platform:?}");
+        assert_ne!(state.runner_id(id), id);
+        assert!(!motor.storage.job(id).unwrap().submission.unwrap().run_sent);
+
+        tokio::time::advance(Duration::from_millis(4_990)).await;
+        assert_eq!(lease_requests(&h).len(), 1);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        until("the replacement job to complete", || result.is_finished()).await;
+        let records = result.await.unwrap();
+        assert!(matches!(records.last(), Some(StreamRecord::Terminal(t))
+            if t.job_id == id && t.outcome == Outcome::Exit { code: 23 }));
+        let accepted: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                StreamRecord::Accepted(record) => Some(record.job_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(accepted, [id]);
+        assert_rebooked(&h, id);
+        let bookings = lease_requests(&h);
+        assert!(bookings.iter().all(|body| body.avoid_host.is_none()));
+        assert!(h.lease_answers.lock().unwrap()[1].2 >= refused_at + Duration::from_secs(5));
+        {
+            let frames = h.frames.lock().unwrap();
+            let runs: Vec<_> = frames
+                .iter()
+                .filter_map(|frame| match frame {
+                    Frame::Run(run) => Some(run),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(runs[0].queue_wait_limit_s, 20);
+            assert_eq!(runs[1].queue_wait_limit_s, 11);
+            assert_eq!(runs[0].snapshot_commit, runs[1].snapshot_commit);
+            assert_eq!(runs[0].tree_hash, runs[1].tree_hash);
+            let captured = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["show", &format!("{}:source", runs[1].snapshot_commit)])
+                .output()
+                .unwrap();
+            assert!(captured.status.success(), "{captured:?}");
+            assert_eq!(captured.stdout, b"original submission\n");
+        }
+        assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
+        assert_eq!(motor.hosted_state(id).unwrap().pending_releases, [id]);
+        h.release_reply_gate.send_replace(true);
+        motor.close().await;
+    }
+}
+
 fn assert_rebooked(h: &Harness, id: Uuid) {
     let bookings = lease_requests(h);
     assert_eq!(bookings.len(), 2);
@@ -502,6 +602,128 @@ fn assert_rebooked(h: &Harness, id: Uuid) {
         runs,
         [bookings[0].job_id.clone(), bookings[1].job_id.clone()]
     );
+}
+
+#[tokio::test]
+async fn draining_without_matching_admission_proof_is_not_rebooked() {
+    let cases: [(Behavior, Outcome); 4] = [
+        (Behavior::DropRunAck, Outcome::Exit { code: 23 }),
+        (
+            Behavior::RefuseFirstAdmission(|_| draining(Uuid::nil())),
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RunnerDraining,
+            },
+        ),
+        (
+            Behavior::RefuseFirstAdmission(|id| motor_protocol::Refusal {
+                transfer_id: Some(Uuid::now_v7()),
+                ..draining(id)
+            }),
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RunnerDraining,
+            },
+        ),
+        (
+            Behavior::RefuseFirstAdmission(|id| motor_protocol::Refusal {
+                disk_full: Some(motor_protocol::RunnerDiskFull {
+                    free_bytes: 3,
+                    floor_bytes: 100,
+                }),
+                ..draining(id)
+            }),
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::RunnerDiskFull,
+            },
+        ),
+    ];
+    for (behavior, outcome) in cases {
+        let h = Harness::new(behavior).await;
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let stream = motor.run(request(&repo)).unwrap();
+        let id = stream.job_id;
+        assert_eq!(terminal(stream).await.outcome, outcome);
+        assert_eq!(lease_requests(&h).len(), 1);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        if matches!(behavior, Behavior::DropRunAck) {
+            assert!(h
+                .requests
+                .lock()
+                .unwrap()
+                .contains(&format!("/v1/leases/{id}/reattach")));
+        }
+        motor.close().await;
+    }
+}
+
+#[tokio::test]
+async fn drain_after_accepted_does_not_replace_the_admitted_job() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.run_gate.send_replace(false);
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut stream = motor.run(request(&repo)).unwrap();
+    let id = stream.job_id;
+    assert!(matches!(next(&mut stream).await, StreamRecord::Accepted(a) if a.job_id == id));
+    h.after_run_gate
+        .lock()
+        .unwrap()
+        .push(Frame::Refusal(draining(id)));
+    h.run_gate.send_replace(true);
+    assert_eq!(terminal(stream).await.outcome, Outcome::Exit { code: 23 });
+    assert_eq!(lease_requests(&h).len(), 1);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    assert!(!h
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.ends_with("/release")));
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn overflow_admission_drain_remains_final() {
+    let h = Harness::with_host(
+        Behavior::RefuseFirstAdmission(draining),
+        "boat:test-machine",
+    )
+    .await;
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let stream = motor.run(Harness::request(&repo)).unwrap();
+    let id = stream.job_id;
+    let result = terminal(stream).await;
+    assert_eq!(
+        result.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::RunnerDraining
+        }
+    );
+    assert_eq!(result.retry_after_ms, Some(5_000));
+    assert_eq!(lease_requests(&h).len(), 1);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    {
+        let calls = h.requests.lock().unwrap();
+        assert!(calls.contains(&format!("/v1/leases/{id}/finish")));
+        assert!(!calls.iter().any(|path| path.ends_with("/release")));
+    }
+    motor.close().await;
 }
 
 #[tokio::test]
@@ -566,8 +788,17 @@ async fn macos_runner_full_cannot_rebook_after_queue_wait_expires() {
 
 #[tokio::test(start_paused = true)]
 async fn macos_runner_full_resumes_waiting_after_restart() {
+    assert_resumes_waiting_after_restart(Behavior::RefuseFirstRun("runner_full")).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn runner_draining_resumes_pending_release_and_queue_wait_after_restart() {
+    assert_resumes_waiting_after_restart(Behavior::RefuseFirstAdmission(draining)).await;
+}
+
+async fn assert_resumes_waiting_after_restart(behavior: Behavior) {
     let _clock = HeldClock::new();
-    let h = Harness::new(Behavior::RefuseFirstRun("runner_full")).await;
+    let h = Harness::new(behavior).await;
     h.run_gate.send_replace(false);
     h.release_reply_gate.send_replace(false);
     let (scratch, repo) = committed_repo();
@@ -644,6 +875,119 @@ async fn macos_runner_full_resumes_waiting_after_restart() {
         Outcome::Exit { code: 23 }
     );
     assert_rebooked(&h, id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_the_runner_draining_delay() {
+    let _clock = HeldClock::new();
+    let h = Harness::new(Behavior::RefuseFirstAdmission(draining)).await;
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let stream = motor.run(request(&repo)).unwrap();
+    let id = stream.job_id;
+    until("the drain retry wait", || {
+        motor
+            .hosted_lease_wait_status(id, motor.storage.job(id).as_ref())
+            .is_some()
+            && motor.hosted_state(id).unwrap().runner_id(id) != id
+    })
+    .await;
+    let replacement = motor.hosted_state(id).unwrap().runner_id(id);
+    stream.cancel().unwrap();
+    let result = terminal_without_more_time(tokio::spawn(records(stream))).await;
+    assert_eq!(result.outcome, Outcome::Cancelled);
+    assert_eq!(result.ran, Some(Ran::None));
+    assert_eq!(result.job_id, id);
+    motor.wait_hosted_cleanup(id).await;
+    assert_eq!(lease_requests(&h).len(), 1);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    {
+        let requests = h.requests.lock().unwrap();
+        assert!(requests.contains(&format!("/v1/leases/{id}/release")));
+        assert!(!requests.contains(&format!("/v1/leases/{replacement}/release")));
+    }
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn runner_draining_does_not_restart_the_budget() {
+    let _clock = HeldClock::new();
+    for spent in [4, 7] {
+        let h = Harness::new(Behavior::RefuseFirstAdmission(draining)).await;
+        h.run_gate.send_replace(false);
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let stream = motor
+            .run(request(&repo).with_queue_wait_limit_s(7))
+            .unwrap();
+        let id = stream.job_id;
+        let result = tokio::spawn(records(stream));
+        until("the first Run", || h.runs.load(Ordering::SeqCst) == 1).await;
+        tokio::time::advance(Duration::from_secs(spent)).await;
+        h.run_gate.send_replace(true);
+        until("release of the first booking", || {
+            h.requests
+                .lock()
+                .unwrap()
+                .contains(&format!("/v1/leases/{id}/release"))
+        })
+        .await;
+        let reason = if spent == 7 {
+            assert_eq!(motor.hosted_state(id).unwrap().runner_id(id), id);
+            RefusalReason::RunnerDraining
+        } else {
+            assert_ne!(motor.hosted_state(id).unwrap().runner_id(id), id);
+            tokio::time::advance(Duration::from_secs(7 - spent)).await;
+            RefusalReason::QueueWaitExceeded
+        };
+        let result = terminal_without_more_time(result).await;
+        assert_eq!(result.job_id, id);
+        assert_eq!(result.ran, Some(Ran::None));
+        assert_eq!(result.outcome, Outcome::RefusedBeforeStart { reason });
+        if spent == 7 {
+            assert_eq!(result.retry_after_ms, Some(5_000));
+        } else {
+            assert!(result
+                .refusal_detail()
+                .unwrap()
+                .contains("queue wait expired"));
+        }
+        assert_eq!(lease_requests(&h).len(), 1);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        motor.close().await;
+    }
+}
+
+#[tokio::test]
+async fn runner_draining_rebook_requires_a_nonzero_wait() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, _) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    for (wait, eligible) in [(0, false), (1, true)] {
+        let id = Uuid::now_v7();
+        motor.storage.create(id, wait, None, None, false).unwrap();
+        motor.storage.hosted_route(id, h.route.clone()).unwrap();
+        assert_eq!(
+            motor.can_rebook_after_draining(id, Some(QueueBudget::new(wait, 0))),
+            eligible
+        );
+    }
+    motor.close().await;
 }
 
 #[tokio::test]
