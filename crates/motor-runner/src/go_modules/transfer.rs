@@ -41,6 +41,13 @@ pub(super) enum Problem {
 }
 
 pub(super) trait Transport: Sync {
+    fn for_wait(&self, _wait: Duration) -> Result<Option<Self>, Problem>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
+
     fn get(&self, url: Url, wait: Duration) -> Result<impl Response, Problem>;
 }
 
@@ -54,11 +61,18 @@ pub(super) struct Http(blocking::Client);
 
 impl Http {
     pub(super) fn new() -> Result<Self, Problem> {
+        Self::with_wait(MAX_WAIT)
+    }
+
+    fn with_wait(wait: Duration) -> Result<Self, Problem> {
+        // The blocking client timeout bounds each wait. Setting a request
+        // timeout instead would impose a second, total timeout on the body.
         crate::http_client_builder()
             .no_proxy()
             .redirect(redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .connect_timeout(MAX_WAIT)
+            .connect_timeout(wait)
+            .timeout(wait)
             .build()
             .map(Self)
             .map_err(|_| Problem::Transport)
@@ -66,12 +80,16 @@ impl Http {
 }
 
 impl Transport for Http {
-    fn get(&self, url: Url, wait: Duration) -> Result<impl Response, Problem> {
-        self.0
-            .get(url)
-            .timeout(wait)
-            .send()
-            .map_err(|_| Problem::Transport)
+    fn for_wait(&self, wait: Duration) -> Result<Option<Self>, Problem> {
+        if wait == MAX_WAIT {
+            Ok(None)
+        } else {
+            Self::with_wait(wait).map(Some)
+        }
+    }
+
+    fn get(&self, url: Url, _wait: Duration) -> Result<impl Response, Problem> {
+        self.0.get(url).send().map_err(|_| Problem::Transport)
     }
 }
 
@@ -125,9 +143,25 @@ pub(super) fn fetch(
     .map_err(|_| Problem::Internal)?;
     let result = (|| {
         for redirected in [false, true] {
-            let wait = check(control)?.min(MAX_WAIT);
+            // Leave time for a full body read even if waiting for headers
+            // consumes the entire granted wait.
+            let wait = (check(control)? / 2).min(MAX_WAIT);
+            if wait.is_zero() {
+                return Err(Problem::StepLimit);
+            }
             budget.check_start()?;
-            let response = transport.get(url.clone(), wait);
+            let prepared = transport.for_wait(wait);
+            // Building a blocking client waits for its runtime thread to start.
+            // Recheck the deadline before sending with the captured wait.
+            if check(control)? < wait {
+                return Err(Problem::StepLimit);
+            }
+            budget.check_start()?;
+            let prepared = prepared?;
+            let response = prepared
+                .as_ref()
+                .unwrap_or(transport)
+                .get(url.clone(), wait);
             check(control)?;
             let response = response?;
             let status = response.status();
@@ -154,7 +188,6 @@ pub(super) fn fetch(
                 .location()
                 .and_then(storage_redirect)
                 .ok_or(Problem::Redirect)?;
-            budget.finish_transfer(Ok(()));
         }
         Err(Problem::Internal)
     })();
@@ -217,15 +250,17 @@ fn copy(
     loop {
         let want = remaining.clamp(1, BUFFER as u64) as usize;
         let count = budget.read(control, &mut buffer[..want], |buffer| {
-            // Blocking reqwest captures the read timeout when the request is
-            // sent. Do not start a read if that whole wait no longer fits.
+            // The response uses the same blocking wait throughout. Do not
+            // start a read if that whole wait no longer fits.
             if check(control)? < wait {
                 return Err(Problem::StepLimit);
             }
-            let count = response.read(buffer);
-            check(control)?;
-            count.map_err(|_| Problem::Transport)
-        })?;
+            response.read(buffer).map_err(|_| Problem::Transport)
+        });
+        // Account for bytes delivered by the read even if we must discard
+        // them because the operation was stopped while blocked.
+        check(control)?;
+        let count = count?;
         if count == 0 {
             return Ok(());
         }

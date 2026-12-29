@@ -110,7 +110,16 @@ fn cancellation_at_final_publication_rolls_back_the_proxy() {
 }
 
 #[test]
+fn late_request_leaves_room_for_the_captured_body_wait() {
+    check_late_request(true);
+}
+
+#[test]
 fn blocking_read_that_no_longer_fits_stops_before_entering_the_body() {
+    check_late_request(false);
+}
+
+fn check_late_request(wait_fits: bool) {
     let fixture = Fixture::project(true, &[(A, MOD)], &[(A, MOD, true)]);
     let clock = Arc::new(Clock::new());
     let now = || clock.now();
@@ -125,14 +134,24 @@ fn blocking_read_that_no_longer_fits_stops_before_entering_the_body() {
     });
     let time = clock.clone();
     fake.route(url(A, "zip"), move |wait| {
-        assert_eq!(wait, Duration::from_secs(3));
-        time.advance(Duration::from_secs(1));
-        Ok(Reply::body(Unreadable))
+        assert_eq!(wait, Duration::from_secs(2));
+        time.advance(wait);
+        if wait_fits {
+            Ok(Reply::ok(zip(A)))
+        } else {
+            // The caller can resume late even after the header wait ends.
+            time.advance(Duration::from_secs(1));
+            Ok(Reply::body(Unreadable))
+        }
     });
     let result = fixture
         .controlled(&fake, &control, transfer::MAX_DOWNLOADED)
         .unwrap();
-    fixture.assert_outcome(result, &[(A, META)], &["preparation time limit"]);
+    if wait_fits {
+        fixture.assert_outcome(result, &[(A, FULL)], &[]);
+    } else {
+        fixture.assert_outcome(result, &[(A, META)], &["preparation time limit"]);
+    }
     assert!(control.check_setup().is_ok());
     fake.assert_calls(&[url(A, "mod"), url(A, "zip")]);
 }
@@ -146,7 +165,7 @@ impl Read for NearDeadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let count = self.bytes.read(buf)?;
         if count == 0 {
-            self.clock.advance(Duration::from_secs(87));
+            self.clock.advance(Duration::from_secs(86));
         }
         Ok(count)
     }
@@ -217,7 +236,7 @@ fn stalled_headers_and_body_stop_on_cancellation_and_enclosing_expiry() {
                     .unwrap();
             });
             let wait = observed.recv_timeout(GUARD).unwrap();
-            assert_eq!(wait, Duration::from_secs(if expires { 3 } else { 5 }));
+            assert_eq!(wait, Duration::from_secs(if expires { 2 } else { 5 }));
             assert_eq!(active.load(SeqCst), 1);
             let scratch = fixture.home.path().join(".go-proxy-staging/.scratch");
             let bytes = fs::metadata(scratch.join("2")).unwrap().len();
@@ -228,9 +247,17 @@ fn stalled_headers_and_body_stop_on_cancellation_and_enclosing_expiry() {
             if !expires {
                 cancelled.store(true, SeqCst);
             }
-            // The fake server advances exactly one granted blocking wait. The
-            // wall clock is used only as a guard against a hung fixture.
             clock.advance(wait);
+            if expires {
+                assert!(control.check_setup().is_ok());
+                // Let the enclosing deadline actually expire before the worker
+                // resumes. One granted wait alone does not reach that deadline.
+                clock.advance(control.enclosing_deadline - clock.now());
+                assert_eq!(
+                    control.check_setup().unwrap_err().kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
             release.send(()).unwrap();
             let error = result.recv_timeout(GUARD).unwrap().err().unwrap();
             assert_eq!(
@@ -247,6 +274,74 @@ fn stalled_headers_and_body_stop_on_cancellation_and_enclosing_expiry() {
             fixture.assert_files(&[]);
         });
         fake.assert_calls(&[url(A, "mod"), url(A, "zip")]);
+    }
+}
+
+#[test]
+fn client_startup_that_spends_the_remaining_headroom_refuses_to_send() {
+    struct SlowStartup<'a>(&'a Clock);
+    impl Transport for SlowStartup<'_> {
+        fn for_wait(&self, wait: Duration) -> Result<Option<Self>, Problem> {
+            assert_eq!(wait, Duration::from_secs(2));
+            self.0.advance(Duration::from_secs(3));
+            Ok(None)
+        }
+
+        fn get(&self, _: Url, _: Duration) -> Result<impl Response, Problem> {
+            Err::<Reply, _>(Problem::Internal)
+        }
+    }
+
+    let clock = Clock::new();
+    let now = || clock.now();
+    let control = control(&clock, &now, &|| Ok(()), 4);
+    assert_eq!(
+        transfer::fetch(
+            &SlowStartup(&clock),
+            &control,
+            &Budget::new(1),
+            &zip_request(),
+            &mut io::sink(),
+        ),
+        Err(Problem::StepLimit)
+    );
+    assert!(control.check_setup().is_ok());
+}
+
+#[test]
+fn three_failed_storage_hops_trip_the_transfer_cutoff() {
+    let mut fake = Fake::default();
+    fake.route(url(A, "zip"), |_| Ok(Reply::redirect(SIGNED)));
+    fake.route(SIGNED, |_| Err(Problem::Transport));
+    let control = Control::new(&|| Ok(()), Instant::now() + GUARD);
+    let budget = Budget::new(1);
+    let request = zip_request();
+    for expected in [None, None, Some(Problem::TransportCutoff)] {
+        assert_eq!(
+            transfer::fetch(&&fake, &control, &budget, &request, &mut io::sink()),
+            Err(Problem::Transport)
+        );
+        assert_eq!(budget.cutoff(), expected);
+    }
+    assert_eq!(
+        transfer::fetch(&&fake, &control, &budget, &request, &mut io::sink()),
+        Err(Problem::TransportCutoff)
+    );
+    let expected: Vec<_> = (0..3)
+        .flat_map(|_| [url(A, "zip"), SIGNED.into()])
+        .collect();
+    fake.assert_calls(&expected);
+}
+
+fn zip_request() -> Request {
+    Request {
+        kind: RequestKind::Zip,
+        pin: super::super::super::manifest::ModuleVersion {
+            path: A.into(),
+            version: VERSION.into(),
+        },
+        escaped: name::escape_pin(A, VERSION).unwrap(),
+        h1: String::new(),
     }
 }
 
