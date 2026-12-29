@@ -432,17 +432,14 @@ def job_view_script(root, paths, identity, environment, command):
     return "\n".join(lines) + "\n"
 
 
-def verify_android(manifest, scratch=BUILD / "job-view-check", mountinfo=Path("/proc/self/mountinfo")):
-    """Build with the Android tools as the job account, seeing only what a job
-    sees. A package that keeps a file it needs elsewhere, as Debian's OpenJDK
-    does under /etc, then fails the image build rather than every job."""
-    android = load_android_sdk()
+def verify_job_tool(manifest, scratch, mountinfo, label, command):
+    """Exercise tools as the job account with only the system paths jobs see."""
     environment = {**manifest["job_environment"], **manifest["job_environment_by_role"]["tenant"]}
     environment = {name: value for name, value in environment.items() if value is not None}
     environment["HOME"] = "/motor-home"
     scratch.mkdir()
-    script = job_view_script(scratch, android.JOB_SYSTEM_PATHS, manifest["job_identity_by_role"]["tenant"], environment,
-                             ["/usr/bin/python3", str(PREFIX / "parity/android-sdk.py"), "--probe", "--job"])
+    script = job_view_script(scratch, load_android_sdk().JOB_SYSTEM_PATHS,
+                             manifest["job_identity_by_role"]["tenant"], environment, command)
     # The mounts live in this command's own mount namespace and end with it.
     # build-rootfs.sh's namespace is private already, and a chroot's root is no
     # mount point, so unshare must not try to change its propagation.
@@ -450,11 +447,21 @@ def verify_android(manifest, scratch=BUILD / "job-view-check", mountinfo=Path("/
     result = subprocess.run(["unshare", "--mount", "--propagation", "unchanged", "--", "/bin/sh", "-c", script],
                             text=True, stdout=subprocess.PIPE)
     if result.returncode != 0:
-        raise ValueError(f"Android tools fail with a job's view of the image: {result.stdout.strip()}")
+        raise ValueError(f"{label} tools fail with a job's view of the image: {result.stdout.strip()}")
     if any(line.split()[4].startswith(str(scratch)) for line in mountinfo.read_text().splitlines()):
         raise ValueError(f"job view mounts remain below {scratch}")
     shutil.rmtree(scratch)
     return json.loads(result.stdout)
+
+
+def verify_android(manifest, scratch=BUILD / "job-view-check", mountinfo=Path("/proc/self/mountinfo")):
+    return verify_job_tool(manifest, scratch, mountinfo, "Android",
+                           ["/usr/bin/python3", str(PREFIX / "parity/android-sdk.py"), "--probe", "--job"])
+
+
+def verify_go(manifest, scratch=BUILD / "go-job-view-check", mountinfo=Path("/proc/self/mountinfo")):
+    return verify_job_tool(manifest, scratch, mountinfo, "Go",
+                           ["/usr/bin/python3", str(PREFIX / "parity/go-toolchain.py"), "--probe"])
 
 
 def verify(pins):
@@ -473,6 +480,7 @@ def verify(pins):
     inventory["git"] = verify_git(manifest)
     inventory["wasm_opt"] = verify_wasm_opt(manifest)
     inventory["android"] = verify_android(manifest)
+    inventory["go"] = verify_go(manifest)
     inventory["empty_workspace_roots"] = verify_workspace_roots_empty()
     inventory["javascript_setup"] = verify_javascript_setup()
     # Both errors occur during parsing, before a listener or runner can be opened.

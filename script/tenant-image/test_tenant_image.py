@@ -853,6 +853,28 @@ class ImageTests(unittest.TestCase):
         self.assertRegex(str(error), "mounts remain")
         self.assertTrue(view.exists())
 
+    def test_go_is_staged_and_checked_on_the_unprivileged_job_path(self):
+        import inspect
+        self.assertIn('script/runner/go-toolchain.py', image.RUNNER_INPUTS)
+        self.assertIn('shared.tools(manifest, role="tenant")', inspect.getsource(guest.install_tools))
+        self.assertIn('verify_go(manifest)', inspect.getsource(guest.verify))
+        manifest = json.loads((image.REPO / 'script/runner/toolchain.json').read_text())
+        table, scratch = self.root / 'mountinfo', self.root / 'go-view'
+        table.write_text('1 0 0:0 / / rw - ext4 /dev/example rw\n')
+        with mock.patch.object(guest, 'BUILD', image.REPO), \
+             mock.patch.object(guest.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                 [], 0, stdout='{"passed": true}')) as run:
+            self.assertEqual({'passed': True}, guest.verify_go(manifest, scratch, table))
+        argv = run.call_args.args[0]
+        self.assertEqual(['unshare', '--mount', '--propagation', 'unchanged'], argv[:4])
+        self.assertIn(f'mount -o remount,bind,ro {scratch}/usr\n', argv[-1])
+        launch = argv[-1].splitlines()[-1]
+        self.assertTrue(launch.startswith('exec chroot --userspec=999:986 --groups= '), launch)
+        self.assertIn('PATH=/home/ubuntu/.bun/bin:/tenant/cargo-home/bin:/usr/local/bin:/usr/bin:/bin ', launch)
+        self.assertIn('TMPDIR=/motor-home/tmp ', launch)
+        self.assertTrue(launch.endswith('/usr/local/lib/motor/parity/go-toolchain.py --probe'), launch)
+        self.assertFalse(scratch.exists())
+
     def test_job_view_binds_only_the_named_paths_read_only(self):
         folder, file = self.root / "folder", self.root / "etc/file"
         folder.mkdir()
