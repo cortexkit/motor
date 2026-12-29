@@ -857,7 +857,14 @@ class ImageTests(unittest.TestCase):
         import inspect
         self.assertIn('script/runner/go-toolchain.py', image.RUNNER_INPUTS)
         self.assertIn('shared.tools(manifest, role="tenant")', inspect.getsource(guest.install_tools))
-        self.assertIn('verify_go(manifest)', inspect.getsource(guest.verify))
+        self.assertIn(Path('/usr/local/go'), guest.TOOL_TREES)
+        self.assertIn('publish_tool_trees()', inspect.getsource(guest.configure))
+        verify = inspect.getsource(guest.verify)
+        self.assertIn('verify_go(manifest)', verify)
+        self.assertIn('verify_tool_trees()', verify)
+        main = inspect.getsource(guest.main)
+        self.assertLess(main.index('install_tools(pins)'), main.index('configure(pins)'))
+        self.assertLess(main.index('configure(pins)'), main.index('verify(pins)'))
         manifest = json.loads((image.REPO / 'script/runner/toolchain.json').read_text())
         table, scratch = self.root / 'mountinfo', self.root / 'go-view'
         table.write_text('1 0 0:0 / / rw - ext4 /dev/example rw\n')

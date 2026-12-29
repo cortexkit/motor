@@ -26,7 +26,7 @@ AGENT_VALIDATED_PATHS = (Path("/tenant"), Path("/Users"), Path("/home"), PREFIX 
 # they ship root-owned and readable by every account. The tenant runner then
 # finds them readable and skips its startup ACL grant, which on the VM's RAM
 # overlay would copy the whole toolchain up into memory on every boot.
-TOOL_TREES = (PREFIX / "rustup", PREFIX / "cargo", PREFIX / "bun", PREFIX / "android-sdk")
+TOOL_TREES = (PREFIX / "rustup", PREFIX / "cargo", PREFIX / "bun", PREFIX / "android-sdk", Path("/usr/local/go"))
 # The tenant agent binds the tenant's own directories over these before the
 # runner starts, so anything the image put beneath them would vanish at boot.
 TENANT_WORKSPACE_ROOTS = (Path("/home"), Path("/Users"))
