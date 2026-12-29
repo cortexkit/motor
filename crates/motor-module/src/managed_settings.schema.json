@@ -10,7 +10,7 @@
       "title": "Direct runs from local programs",
       "x-ck-level": "advanced",
       "type": "boolean",
-      "description": "Allow local programs running as your user, including terminals and scripts, to start remote jobs. A caller can follow and cancel only jobs it started or whose secret it holds.",
+      "description": "Allow programs running as your user to start remote jobs and use --any to cancel any job from this computer. They can follow only jobs they started or whose secret they have.",
       "default": false
     },
     "direct_exec_max_timeout_secs": {
@@ -53,12 +53,12 @@
       "default": true
     },
     "cancel_other_checkout_requires_force": {
-      "title": "Cancelling another checkout's job needs --force",
+      "title": "Check the checkout before cancelling a job",
       "x-ck-level": "advanced",
       "type": "boolean",
       "x-ck-bound": "raise_only",
       "x-ck-ordering": [false, true],
-      "description": "Ask for --force before cancelling a job that another checkout started.",
+      "description": "Require --force when cancelling a job from outside its original checkout. This check does not apply to --any.",
       "default": true
     },
     "memory_sizes": {
