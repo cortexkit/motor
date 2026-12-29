@@ -120,11 +120,13 @@ pub(super) fn has_mode(file: &Metadata, reported: Option<u32>) -> bool {
 /// Puts `data` at `relative` below `root` in one step, and creates missing
 /// folders. Nothing outside `root` is touched, whatever happens to the folders
 /// meanwhile. Without a `reported_mode` an existing file keeps its permissions.
+/// With `create_only`, publication fails if the name is already in use.
 pub(super) fn install(
     root: &Path,
     relative: &Path,
     data: &mut dyn io::Read,
     reported_mode: Option<u32>,
+    create_only: bool,
 ) -> io::Result<()> {
     let mut directory = open_root(root)?;
     for component in relative.parent().unwrap().components() {
@@ -162,6 +164,9 @@ pub(super) fn install(
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::other(super::NOT_REGULAR));
         }
+        if create_only {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         if reported_mode.is_none() {
             existing_mode = Some(stat.st_mode & 0o7777);
         }
@@ -193,17 +198,20 @@ pub(super) fn install(
         }
         io::copy(data, &mut file)?;
         file.sync_all()?;
-        // renameat replaces the directory entry, never the target of a
-        // symlink swapped in after the no-follow destination check.
-        if unsafe {
-            libc::renameat(
-                directory.as_raw_fd(),
-                temporary.as_ptr(),
-                directory.as_raw_fd(),
-                destination.as_ptr(),
-            )
-        } < 0
-        {
+        let parent = directory.as_raw_fd();
+        let from = temporary.as_ptr();
+        let to = destination.as_ptr();
+        let published = if create_only {
+            // linkat will not overwrite a file created while we were copying.
+            unsafe { libc::linkat(parent, from, parent, to, 0) }
+        } else {
+            // The rename replaces the entry, never the target of a link at it.
+            unsafe { libc::renameat(parent, from, parent, to) }
+        };
+        if published < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if create_only && unsafe { libc::unlinkat(parent, from, 0) } < 0 {
             return Err(io::Error::last_os_error());
         }
         directory.sync_all()

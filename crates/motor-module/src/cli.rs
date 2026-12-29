@@ -1853,7 +1853,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 };
             }
             StreamRecord::Terminal(terminal) => {
-                let files_incomplete = session.returns.finish(terminal.job_id, name, err).await;
+                let files_incomplete = session.returns.finish(&terminal, name, err).await;
                 if let Some(state) = &hosted {
                     let _ = writeln!(
                         err,
