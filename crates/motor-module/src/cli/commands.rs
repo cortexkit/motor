@@ -1,4 +1,9 @@
-use std::path::PathBuf;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+
+use cortexkit_cli_output::{errln, Report};
 
 use super::{ATTACH_DETAILS, CANCEL_DETAILS, EXIT_USAGE, RUN_DETAILS};
 
@@ -320,6 +325,42 @@ impl Command {
         eprintln!("{path}: {message}. Try '{path} --help'.");
         EXIT_USAGE
     }
+
+    pub fn report(self, text: &str) -> u8 {
+        let mut out = Report::new(io::stdout().lock());
+        match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => 0,
+            Err(error) => {
+                errln!("{}: could not write output: {error}", self.spec().path());
+                1
+            }
+        }
+    }
+
+    pub(super) fn json_status(
+        self,
+        mut out: impl Write,
+        mut err: impl Write,
+        value: &impl serde::Serialize,
+        status: u8,
+    ) -> u8 {
+        let written = serde_json::to_writer(&mut out, value).and_then(|()| {
+            writeln!(out)
+                .and_then(|()| out.flush())
+                .map_err(serde_json::Error::io)
+        });
+        if let Err(error) = written {
+            let _ = writeln!(
+                err,
+                "{}: could not write output: {error}",
+                self.spec().path()
+            );
+            // Keep a failed operation's status; a successful operation must
+            // also fail if its result cannot be delivered.
+            return status.max(1);
+        }
+        status
+    }
 }
 
 fn command_for(word: &str) -> Option<Command> {
@@ -362,8 +403,7 @@ pub fn dispatch(mut args: Vec<String>) -> Result<(Command, Vec<String>), u8> {
         })
         .unwrap_or(Command::Top);
     if args.is_empty() || args == ["help"] || has_help(&args, help_command) {
-        print!("{}", help_command.help());
-        return Err(0);
+        return Err(help_command.report(&help_command.help()));
     }
     let level = command.unwrap_or(Command::Top);
     let end = option_words(&args, level).len();
@@ -446,4 +486,42 @@ pub fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, String> {
         return Err("--subc needs a path".into());
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FlushFails(Vec<u8>);
+
+    impl Write for FlushFails {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    #[test]
+    fn structured_status_checks_flush_without_replacing_a_refusal() {
+        for (original, expected) in [(0, 1), (200, 200)] {
+            let mut out = FlushFails::default();
+            let mut err = Vec::new();
+            let code = Command::HostedFenceProbe.json_status(
+                &mut out,
+                &mut err,
+                &serde_json::json!({"status": "refused"}),
+                original,
+            );
+            assert_eq!(code, expected);
+            assert_eq!(out.0, b"{\"status\":\"refused\"}\n");
+            assert_eq!(
+                err,
+                b"ck motor hosted-fence-probe: could not write output: flush failed\n"
+            );
+        }
+    }
 }

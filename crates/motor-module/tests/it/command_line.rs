@@ -1,4 +1,8 @@
-use std::{path::Path, process::Output, time::Duration};
+use std::{
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 
 use cortexkit_test_support::{ckdev_binary, ScratchDir};
 use serde_json::{json, Value};
@@ -69,14 +73,126 @@ impl Cli {
     }
 
     async fn offline(&self, args: &[&str]) -> Output {
+        self.offline_to(args, Stdio::piped()).await
+    }
+
+    async fn output_to(&self, args: &[&str], stdout: Stdio) -> Output {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.command(args)
+                .stdout(stdout)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+                .wait_with_output(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{args:?} did not exit"))
+        .unwrap()
+    }
+
+    async fn offline_to(&self, args: &[&str], stdout: Stdio) -> Output {
         tokio::select! {
             biased;
             connection = self.listener.accept() => panic!("{args:?} contacted the daemon: {connection:?}"),
-            output = tokio::time::timeout(Duration::from_secs(10), self.command(args).output()) => {
-                output.unwrap_or_else(|_| panic!("{args:?} did not exit")).unwrap()
-            }
+            output = self.output_to(args, stdout) => output,
         }
     }
+
+    async fn online_to(&self, args: &[&str], refusal: Option<&str>, stdout: Stdio) -> Output {
+        tokio::select! {
+            () = serve(self, refusal) => unreachable!(),
+            output = self.output_to(args, stdout) => output,
+        }
+    }
+}
+
+fn closed_reader() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    // Close the read end before spawning, so the first write cannot race it.
+    drop(reader);
+    writer.into()
+}
+
+fn assert_output_error(args: &[&str], output: Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+    assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    assert!(!stderr.is_empty(), "{args:?}: no output error diagnostic");
+}
+
+#[tokio::test]
+async fn human_help_version_and_settings_succeed_with_a_closed_reader() {
+    let cli = Cli::new().await;
+    std::fs::write(cli.scratch.path().join("settings.jsonc"), "{}").unwrap();
+    for args in [
+        &[][..],
+        &["run", "--help"],
+        &["--version"],
+        &["--check-settings", "settings.jsonc"],
+    ] {
+        let output = cli.offline_to(args, closed_reader()).await;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    let output = cli.offline(&["--check-settings", "settings.jsonc"]).await;
+    assert_eq!(output.stdout, b"settings ok\n");
+}
+
+#[tokio::test]
+async fn required_documents_fail_without_panicking_if_the_reader_is_closed() {
+    let cli = Cli::new().await;
+    for command in ["--ck-domain", "--causes", "--manifest", "--print-manifest"] {
+        let args = [command];
+        assert_output_error(&args, cli.offline_to(&args, closed_reader()).await);
+    }
+}
+
+#[tokio::test]
+async fn list_distinguishes_human_and_required_output() {
+    let cli = Cli::new().await;
+    let refusal = Some("set `admit_direct_exec` to `true`");
+    let output = cli.online_to(&["list"], refusal, closed_reader()).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    let args = ["list", "--json"];
+    let output = cli.online_to(&args, refusal, Stdio::piped()).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"{\"builds\":[]}\n");
+    assert_output_error(&args, cli.online_to(&args, refusal, closed_reader()).await);
+}
+
+#[tokio::test]
+async fn attach_status_requires_its_json_to_reach_the_reader() {
+    let cli = Cli::new().await;
+    std::fs::write(cli.scratch.path().join("secret"), "private").unwrap();
+    let args = ["attach", JOB, "--status", "--secret-file=secret"];
+    let output = cli.online_to(&args, None, Stdio::piped()).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.ends_with(b"\n"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["job_id"],
+        JOB
+    );
+    assert_output_error(&args, cli.online_to(&args, None, closed_reader()).await);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_full_device_is_an_error_even_for_human_help() {
+    let cli = Cli::new().await;
+    let args = ["--help"];
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = cli.offline_to(&args, full.into()).await;
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("os error 28"),
+        "{output:?}"
+    );
+    assert_output_error(&args, output);
 }
 
 /// The start of [`JOB`], as the list shows it.
