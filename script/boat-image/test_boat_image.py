@@ -187,9 +187,12 @@ class RecipeTests(unittest.TestCase):
         import inspect
         self.assertIn('script/runner/go-toolchain.py', install.RUNNER_INPUTS)
         main = inspect.getsource(install.main)
-        self.assertLess(main.index('base_layout = boat_base_layout()'), main.index('tools(manifest)'))
-        self.assertIn("run('/usr/bin/python3', str(ROOT / 'script/runner/go-toolchain.py'), '--install')",
-                      inspect.getsource(install.tools))
+        self.assertLess(main.index('base_layout = boat_base_layout(preserve_go=args.reapply_prepared_image)'),
+                        main.index('tools(manifest, reuse_go=args.reapply_prepared_image)'))
+        tools = inspect.getsource(install.tools)
+        self.assertIn("go_options = ('--reuse-verified',) if role == 'boat' and reuse_go else ()", tools)
+        self.assertIn("run('/usr/bin/python3', str(ROOT / 'script/runner/go-toolchain.py'), '--install', *go_options)",
+                      tools)
 
     def test_recipe_passes_exact_rustup_component_and_target_argv(self):
         manifest = json.loads(install.PARITY_PATH.read_text())
@@ -367,7 +370,7 @@ class RecipeTests(unittest.TestCase):
             self.assertEqual(install.tool_home(home), {'path': str(home), 'created': True})
         run.assert_called_once_with('install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', str(home))
         main = (HERE / 'install.py').read_text().split('def main():', 1)[1]
-        self.assertLess(main.index('tool_home()'), main.index('tools(manifest)'))
+        self.assertLess(main.index('tool_home()'), main.index('tools(manifest,'))
 
     def test_tool_home_owned_by_another_account_is_refused_with_its_identity(self):
         if os.geteuid() == 0:
@@ -1827,11 +1830,57 @@ class BoatBaseLayoutTests(unittest.TestCase):
         self.assertEqual((again["removed"], again["removed_entries"], again["unlinked"], again["reowned"],
                           self.chowned), ({}, 0, [], [], []))
 
+    def test_prepared_cleanup_leaves_older_image_without_go_ready_for_fresh_install(self):
+        self.apply()
+        self.chowned.clear()
+        paths = ('usr/local/go', 'usr/local/bin/go', 'usr/local/bin/gofmt')
+        self.assertFalse(any(os.path.lexists(self.image / path) for path in paths))
+        self.assertEqual(0, self.apply(preserve_go=True)['removed_entries'])
+        self.assertFalse(any(os.path.lexists(self.image / path) for path in paths))
+        self.assertEqual([], self.chowned)
+
+    def test_prepared_cleanup_refuses_to_mutate_the_go_tree_or_aliases(self):
+        self.apply()
+        self.chowned.clear()
+        go = self.image / 'usr/local/go'
+        go.mkdir()
+        file = go / 'damaged'
+        file.write_text('leave the existing tree intact')
+        alias = self.image / 'usr/local/bin/go'
+        alias.symlink_to('/usr/local/go/bin/go')
+        for path in (go, file, alias, self.image / 'usr/local/bin', self.image / 'usr/local'):
+            with self.subTest(path=path):
+                before = self.snapshot()
+                self.owners[path] = (self.PROVIDER, self.PROVIDER)
+                message = 'refusing to alter a prepared Go installation during provider cleanup'
+                with self.assertRaisesRegex(ValueError, message):
+                    self.apply(preserve_go=True)
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual([], self.chowned)
+                self.owners[path] = (0, 0)
+        self.assertEqual('leave the existing tree intact', file.read_text())
+        self.assertEqual('/usr/local/go/bin/go', os.readlink(alias))
+
+    def test_prepared_cleanup_does_not_unlink_a_go_alias_to_a_removed_provider_tree(self):
+        self.apply()
+        self.chowned.clear()
+        provider = self.image / 'usr/local/rustup'
+        provider.mkdir()
+        self.owners[provider] = (self.PROVIDER, self.PROVIDER)
+        alias = self.image / 'usr/local/bin/gofmt'
+        alias.symlink_to('../rustup/unexpected')
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, 'prepared Go installation during provider cleanup: /usr/local/bin/gofmt'):
+            self.apply(preserve_go=True)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual([], self.chowned)
+        self.assertEqual('../rustup/unexpected', os.readlink(alias))
+
     def test_the_recipe_settles_the_layout_before_installing_and_checks_after(self):
         main = inspect.getsource(install.main)
-        step = main.index("boat_base_layout()")
+        step = main.index("boat_base_layout(")
         self.assertLess(main.index("target_directories()"), step)
-        for later in ("tool_home()", "tools(manifest)", "service_preflight()",
+        for later in ("tool_home()", "tools(manifest,", "service_preflight()",
                       "root_paths.require(root_paths.BOAT_ROOTS)"):
             self.assertLess(step, main.index(later), later)
         self.assertIn("boat_base_layout=base_layout", main)

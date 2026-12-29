@@ -2,12 +2,15 @@
 """Install or exercise the pinned Go toolchain in Linux job images."""
 
 import argparse
+import errno
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -42,16 +45,91 @@ def validate(manifest):
     return archive
 
 
-def install(manifest, image=Path("/")):
+def tree_entries(root):
+    def fail(error):
+        raise error
+
+    yield root
+    for parent, directories, files in os.walk(root, onerror=fail):
+        for name in directories + files:
+            yield Path(parent, name)
+
+
+def safe_installed_mode(path, metadata):
+    mode = stat.S_IMODE(metadata.st_mode)
+    if (metadata.st_uid != 0 or metadata.st_gid != 0
+            or (not stat.S_ISLNK(metadata.st_mode) and mode & 0o7022)):
+        raise ValueError(f"unsafe ownership or permissions on installed Go path: {path}")
+    # ACLs can grant write access that the mode bits alone do not describe.
+    unsafe_attributes = {"system.posix_acl_access", "system.posix_acl_default", "security.capability"}
+    try:
+        attributes = os.listxattr(path, follow_symlinks=False)
+    except OSError as error:
+        if error.errno != errno.EOPNOTSUPP:
+            raise
+        attributes = ()
+    if unsafe_attributes.intersection(attributes):
+        raise ValueError(f"unsafe access attributes on installed Go path: {path}")
+    return mode
+
+
+def compare_tree(staged, installed):
+    expected, actual = staged.lstat(), installed.lstat()
+    mode = safe_installed_mode(installed, actual)
+    kind = stat.S_IFMT(expected.st_mode)
+    if stat.S_IFMT(actual.st_mode) != kind or mode != stat.S_IMODE(expected.st_mode):
+        raise ValueError(f"installed Go path differs in type or mode: {installed}")
+    if kind == stat.S_IFDIR:
+        names = {path.name for path in staged.iterdir()}
+        if names != {path.name for path in installed.iterdir()}:
+            raise ValueError(f"installed Go directory has different entries: {installed}")
+        for name in sorted(names):
+            compare_tree(staged / name, installed / name)
+    elif kind == stat.S_IFLNK:
+        if os.readlink(staged) != os.readlink(installed):
+            raise ValueError(f"installed Go symlink target differs: {installed}")
+    elif kind == stat.S_IFREG:
+        if expected.st_size != actual.st_size or expected.st_nlink != actual.st_nlink:
+            raise ValueError(f"installed Go file differs in size or link count: {installed}")
+        with staged.open("rb") as reference, installed.open("rb") as candidate:
+            for block in iter(lambda: reference.read(1024 * 1024), b""):
+                if candidate.read(len(block)) != block:
+                    raise ValueError(f"installed Go file contents differ: {installed}")
+    else:
+        raise ValueError(f"unsupported path type in the Go archive: {staged}")
+
+
+def verify_install_parents(destination, bin_dir):
+    # Check the directories that lead to the tree and aliases before trusting
+    # any path under them. Do not follow a substituted directory symlink.
+    for directory in (destination.parent.parent, destination.parent, bin_dir):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"installed Go path parent is not a real directory: {directory}")
+        safe_installed_mode(directory, info)
+
+
+def verify_existing(staged, destination, bin_dir):
+    for name in NAMES:
+        alias = bin_dir / name
+        info = alias.lstat()
+        safe_installed_mode(alias, info)
+        if not stat.S_ISLNK(info.st_mode) or os.readlink(alias) != str(ROOT / "bin" / name):
+            raise ValueError(f"installed Go alias differs: {alias}")
+    compare_tree(staged, destination)
+
+
+def install(manifest, image=Path("/"), *, reuse_verified=False):
     if os.geteuid() != 0:
         raise PermissionError("Go image installation must run as root")
     archive = validate(manifest)
     destination = image / ROOT.relative_to("/")
     bin_dir = image / BIN.relative_to("/")
-    # Refuse to overlay an older install or reuse aliases that might still point to it.
-    for path in (destination, *(bin_dir / name for name in NAMES)):
-        if path.exists() or path.is_symlink():
-            raise FileExistsError(f"refusing to overlay an existing Go path: {path}")
+    existing = [path for path in (destination, *(bin_dir / name for name in NAMES))
+                if os.path.lexists(path)]
+    if existing and not reuse_verified:
+        raise FileExistsError(f"refusing to overlay an existing Go path: {existing[0]}")
+    verify_install_parents(destination, bin_dir)
     with tempfile.TemporaryDirectory(prefix=".motor-go-", dir=destination.parent) as temporary:
         work = Path(temporary)
         download = work / "go.tar.gz"
@@ -80,11 +158,17 @@ def install(manifest, image=Path("/")):
         staged = stage / "go"
         if not staged.is_dir() or staged.is_symlink():
             raise ValueError("Go archive does not contain a real go/ directory")
+        for path in tree_entries(staged):
+            if path.is_symlink() and not path.resolve(strict=True).is_relative_to(staged.resolve()):
+                raise ValueError(f"Go archive contains a symlink outside go/: {path}")
         for name in NAMES:
             path = staged / "bin" / name
             if (path.resolve() != staged.resolve() / "bin" / name
                     or not path.is_file() or not os.access(path, os.X_OK)):
                 raise ValueError(f"Go archive lacks an executable bin/{name}")
+        if existing:
+            verify_existing(staged, destination, bin_dir)
+            return
         staged.rename(destination)
     for name in NAMES:
         (bin_dir / name).symlink_to(ROOT / "bin" / name)
@@ -97,7 +181,69 @@ def offline_environment(search_path):
             "GOPROXY": "off", "GOSUMDB": "off", "GOVCS": "*:off", "CGO_ENABLED": "0"}
 
 
-def probe(manifest):
+def job_environment(role):
+    actual = os.environ
+    if actual.get("GOTOOLCHAIN") != "local":
+        raise ValueError(f"job GOTOOLCHAIN must be 'local', got {actual.get('GOTOOLCHAIN')!r}")
+    cwd = Path.cwd()
+    checkout = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), None)
+    if checkout is None:
+        raise ValueError("Go job probe must run from inside its checkout")
+    caller_workspace = actual.get("MOTOR_CALLER_WORKSPACE")
+    if caller_workspace:
+        # A fixed /w checkout runs at a different bind path than the caller
+        # path backend.rs uses in the environment. Both must see the same target.
+        caller = Path(caller_workspace)
+        if (not caller.is_absolute() or not caller.samefile(checkout)
+                or not (caller / "target").samefile(checkout / "target")):
+            raise ValueError("MOTOR_CALLER_WORKSPACE is not an alias of the Go job checkout and target")
+        checkout = caller
+
+    target = checkout / "target"
+    if not target.is_dir():
+        raise ValueError(f"Go job is missing the checkout target directory: {target}")
+    go = target / ".go"
+    expected = {"GOPATH": str(go), "GOCACHE": str(go / "build"), "GOMODCACHE": str(go / "pkg/mod")}
+    affinity = len(os.sched_getaffinity(0))
+    concurrency = os.sysconf("SC_NPROCESSORS_ONLN") if role == "boat" else affinity
+    if concurrency < 1 or (role == "boat" and affinity != concurrency):
+        raise ValueError(f"Go job expected {concurrency} CPUs, affinity has {affinity}")
+    expected["GOMAXPROCS"] = str(concurrency)
+    for name, value in expected.items():
+        if actual.get(name) != value:
+            raise ValueError(f"job {name}: expected {value!r}, got {actual.get(name)!r}")
+
+    # Check the cache directories without filling in missing or incorrect settings.
+    # The standard-library fixture does not necessarily write to the module cache.
+    for path in (target, go, go / "build", go / "pkg", go / "pkg/mod"):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"Go job cache path is not a real directory: {path}")
+        if path.exists() and not os.access(path, os.W_OK | os.X_OK, effective_ids=True):
+            raise PermissionError(f"Go job cache directory is not writable and searchable: {path}")
+    return {name: actual[name] for name in (*expected, "GOTOOLCHAIN")}
+
+
+def verify_job_tool_tree():
+    for path in chain((ROOT.parent, BIN), tree_entries(ROOT)):
+        kind = path.lstat().st_mode
+        if stat.S_ISLNK(kind):
+            if not path.is_relative_to(ROOT) or not path.resolve(strict=True).is_relative_to(ROOT):
+                raise ValueError(f"Go tool tree symlink points outside the installed tree: {path}")
+            # The target is checked at its real path rather than as an alias.
+            continue
+        if stat.S_ISDIR(kind):
+            needed = os.R_OK | os.X_OK
+        elif stat.S_ISREG(kind):
+            needed = os.R_OK
+        else:
+            raise ValueError(f"unexpected path type in the Go tool tree: {path}")
+        if not os.access(path, needed, effective_ids=True):
+            raise PermissionError(f"Go tool tree is not readable/searchable by the job: {path}")
+        if os.access(path, os.W_OK, effective_ids=True):
+            raise PermissionError(f"Go tool tree is writable by the job: {path}")
+
+
+def probe(manifest, *, job=False, role=None):
     """Compile and test only this built-in fixture, as a job user, without network."""
     try:
         if os.geteuid() == 0:
@@ -110,16 +256,22 @@ def probe(manifest):
             if path is None or path != tools[name]["path"] or str(Path(path).resolve()) != tools[name]["realpath"]:
                 raise ValueError(f"{name} does not resolve to the pinned Go tool on the job PATH")
 
+        caches = job_environment(role) if job else None
+        if caches is not None:
+            verify_job_tool_tree()
         with tempfile.TemporaryDirectory(prefix="go-image-check-", dir=os.environ.get("TMPDIR")) as temporary:
             scratch = Path(temporary)
             # Go ignores a go.mod placed directly at the system temp root.
             work = scratch / "module"
             work.mkdir()
-            env = dict(offline_environment(search_path), HOME=temporary, TMPDIR=temporary,
-                       GOPATH=str(scratch / "gopath"), GOCACHE=str(scratch / "build-cache"),
-                       GOMODCACHE=str(scratch / "module-cache"))
-            if "GOMAXPROCS" in os.environ:
-                env["GOMAXPROCS"] = os.environ["GOMAXPROCS"]
+            env = dict(offline_environment(search_path), HOME=temporary, TMPDIR=temporary)
+            if caches is not None:
+                env.update(caches)
+            else:
+                env.update(GOPATH=str(scratch / "gopath"), GOCACHE=str(scratch / "build-cache"),
+                           GOMODCACHE=str(scratch / "module-cache"))
+                if "GOMAXPROCS" in os.environ:
+                    env["GOMAXPROCS"] = os.environ["GOMAXPROCS"]
 
             def run(*args):
                 return subprocess.run(args, cwd=work, env=env, check=True, text=True,
@@ -144,7 +296,7 @@ def probe(manifest):
             run("go", "build", "-o", "imagecheck", ".")
             run("go", "test", "-count=1", ".")
         return {"passed": True, "version": version}
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         detail = (error.stderr or error.stdout) if isinstance(error, subprocess.CalledProcessError) else str(error)
         return {"passed": False, "error": (detail or str(error))[:2000]}
 
@@ -154,10 +306,14 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--install", action="store_true")
     action.add_argument("--probe", action="store_true")
+    parser.add_argument("--reuse-verified", action="store_true",
+                        help="with --install, accept only an unchanged copy of the verified archive")
     args = parser.parse_args()
+    if args.reuse_verified and not args.install:
+        parser.error("--reuse-verified requires --install")
     manifest = json.loads(MANIFEST.read_text())
     if args.install:
-        install(manifest)
+        install(manifest, reuse_verified=args.reuse_verified)
         return 0
     report = probe(manifest)
     print(json.dumps(report, sort_keys=True))

@@ -112,7 +112,8 @@ def binary_version(path, env):
         version_flag = "version" if name == "go" else "--version"
         if name == "go":
             env = go_toolchain.offline_environment(env["PATH"])
-        result = subprocess.run([argv0, version_flag], executable=str(path), env=env,
+        # Host inventory must not run Go in the caller's checkout.
+        result = subprocess.run([argv0, version_flag], executable=str(path), env=env, cwd="/" if name == "go" else None,
                                 text=True, capture_output=True, timeout=30)
         return {"version": (result.stdout + result.stderr).strip(), "exit_code": result.returncode}
     except subprocess.TimeoutExpired:
@@ -392,7 +393,7 @@ def capture(manifest=None, job=False, role="build-server", remote_cache_on=False
         "cargo_registry": seed.capture(os.environ.get('CARGO_HOME', cargo_home) if job else cargo_home, strict=False),
         "llvm_mingw": llvm_mingw.probe(paths, job) if 'llvm-mingw' in specs else None,
         "android_sdk": android_sdk.probe(paths, job) if 'android-sdk' in specs else None,
-        "go_probe": go_toolchain.probe(paths) if job and 'go' in specs else None,
+        "go_probe": go_toolchain.probe(paths, job=True, role=role) if job and 'go' in specs else None,
     }
 
 
@@ -963,7 +964,8 @@ def main():
     modes.add_argument("--from-capture", type=Path, help="refresh measured manifest fields from captured JSON to stdout")
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--role", choices=("build-server", "boat", "tenant", "macos"), default="build-server")
-    parser.add_argument("--job", action="store_true", help="check inside a real Rust job, including PATH and read-only rustup")
+    parser.add_argument("--job", action="store_true", help="check inside a real job, including PATH and read-only rustup; "
+                        "for Go, run inside the checkout with an allocation that fits the job's CPU affinity")
     parser.add_argument("--remote-cache", choices=("on", "off"), default="off",
                         help="with --job: this role's job environment with the remote compile cache switched on or off; every role qualifies in both states")
     parser.add_argument('--gnu-test-sha256', help='for --job: hash of gnutest from the fresh package-qualified host check')

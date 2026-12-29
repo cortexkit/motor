@@ -201,7 +201,7 @@ def running_paths():
 
 
 def boat_base_layout(image=Path("/"), layout=BOAT_BASE_USR_LOCAL, provider_uid=BOAT_BASE_UID, chown=os.lchown,
-                     protected=None):
+                     protected=None, *, preserve_go=False):
     """Apply BOAT_BASE_USR_LOCAL to the image at `image` ("/" when building, a
     fixture directory in tests) and return what changed. The whole tree is
     walked and every owner checked before anything changes, so a refusal
@@ -282,6 +282,26 @@ def boat_base_layout(image=Path("/"), layout=BOAT_BASE_USR_LOCAL, provider_uid=B
             if any(candidate in removed for candidate in (lexical, *lexical.parents)):
                 record = provider_or_root(name_of(entry), entry.lstat(), "unlink")
                 links.append((entry, dict(record, target=target)))
+
+    if preserve_go:
+        go = parity.go_toolchain
+        preserved = {inside(str(path)) for path in (go.ROOT, *(go.BIN / name for name in go.NAMES))}
+        for parent in (inside(str(go.ROOT.parent.parent)), inside(str(go.ROOT.parent)), inside(str(go.BIN))):
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"prepared Go installation parent is not a real directory: {name_of(parent)}")
+        # Refuse the entire cleanup plan if it could alter Go before the
+        # installer compares it with a freshly verified archive.
+        changes = removed | {path for path, _ in links}
+        changes.update(path for path, info, _ in directories
+                       if (info.st_uid, info.st_gid) != (0, 0)
+                       or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022))
+        for path in sorted(changes):
+            if any(path.is_relative_to(saved) or saved.is_relative_to(path) for saved in preserved):
+                raise ValueError(f"refusing to alter a prepared Go installation during provider cleanup: {name_of(path)}")
 
     for entry, record in links:
         entry.unlink()
@@ -554,7 +574,7 @@ def gnu_aliases(manifest):
             alias.symlink_to(target)
 
 
-def tools(manifest, role="boat"):
+def tools(manifest, role="boat", *, reuse_go=False):
     pins = {name: spec["version"].removeprefix("v").removeprefix("nats-server: v")
             for name, spec in manifest["tools"].items() if "version" in spec}
     pins["rustup"] = manifest["rustup"]
@@ -595,7 +615,10 @@ def tools(manifest, role="boat"):
             "/usr/bin/x86_64-w64-mingw32-" + name + "-win32")
     gnu_aliases(manifest)
     run('/usr/bin/python3', str(ROOT / 'script/runner/install-binaryen.py'), str(PARITY_PATH))
-    run('/usr/bin/python3', str(ROOT / 'script/runner/go-toolchain.py'), '--install')
+    # A prepared Boat image can keep the exact pinned Go tree, but a fresh
+    # tenant image must not come with any existing Go paths.
+    go_options = ('--reuse-verified',) if role == 'boat' and reuse_go else ()
+    run('/usr/bin/python3', str(ROOT / 'script/runner/go-toolchain.py'), '--install', *go_options)
     # Ubuntu 24.04's git is older than the build server's and behaves
     # differently; build the server's release ahead of it on PATH. The
     # anonymous ls-remote below then also exercises the build's https support.
@@ -807,6 +830,8 @@ def main():
     parser.add_argument('--git-seed-bundles', type=Path, help="the export's bundles folder")
     parser.add_argument('--git-seed-sha256', help='independently recorded SHA-256 of the Git seed manifest')
     parser.add_argument("--apt-preflight-only", action="store_true", help="record official archive index reachability without changing the guest")
+    parser.add_argument("--reapply-prepared-image", action="store_true",
+                        help="preserve an existing Go installation and compare it with the verified archive")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("apply as root")
@@ -867,12 +892,12 @@ def main():
     # Before the tool installers write under /usr/local, so every entry the
     # provider's sandbox account owns there is Boat's, never ours; the
     # root-owned path check after the service preflight then covers the rest.
-    base_layout = boat_base_layout()
+    base_layout = boat_base_layout(preserve_go=args.reapply_prepared_image)
     home = tool_home()
     run('/usr/bin/python3', str(HERE / 'motor-boat-credentials.py'), '--output', '/srv/build/boat-provider-audit.json')
     # Check the administrative path and firewall transaction before long tool builds.
     run('/usr/bin/python3', str(HERE / 'motor-boat-network'), '--check', '--template', str(ROOT / 'script/runner/motor-net.nft'))
-    tools(manifest)
+    tools(manifest, reuse_go=args.reapply_prepared_image)
     seed_inventory = parity.seed.install(args.cargo_seed_manifest, args.cargo_seed_archive,
                                          args.cargo_seed_sha256, manifest['cargo_home'])
     (BUILD / 'cargo-seed.json').write_text(json.dumps(seed_manifest, indent=2) + '\n')
