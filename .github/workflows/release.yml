@@ -1,8 +1,8 @@
 name: Release
 
-# Builds the packages of ck-motor for macOS arm64, and for Linux and Windows on
-# x64 and arm64. A manual run signs and notarizes the Mac app, checks all five
-# packages and keeps them as artifacts. A tag `v<version>` also uploads them to a draft
+# Builds the packages of ck-motor for macOS, Linux and Windows on x64 and arm64.
+# A manual run signs and notarizes both Mac apps, checks all six packages and
+# keeps them as artifacts. A tag `v<version>` also uploads them to a draft
 # release. Nothing here publishes: a person reads the draft and publishes it.
 on:
   push:
@@ -95,6 +95,9 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+          - target: darwin-x64
+            runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-musl
@@ -228,7 +231,7 @@ jobs:
       - name: Make, sign and notarize the macOS app
         id: app
         if: runner.os == 'macOS'
-        uses: &macos-app cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
+        uses: &macos-app cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: motor
           program: ${{ env.RELEASE_DIR }}/ck-motor
@@ -291,15 +294,30 @@ jobs:
           if-no-files-found: error
 
   start-on-oldest-macos:
-    name: Start the macOS app on macOS 15
+    name: Start the macOS app on macOS 15 (${{ matrix.arch }})
     needs: [verify, build]
-    # The oldest macOS that CortexKit supports. The app is built on the newest.
-    runs-on: macos-15
+    # Test each app natively on the oldest macOS that CortexKit supports.
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+            arch: arm64
+          - runner: macos-15-intel
+            target: darwin-x64
+            arch: x86_64
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
-          name: build-darwin-arm64
+          name: build-${{ matrix.target }}
           path: package
 
       # The mark says that a browser downloaded the app, so macOS checks it with
@@ -308,15 +326,21 @@ jobs:
         working-directory: package
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          MACOS_ARCH: ${{ matrix.arch }}
         run: |
           set -euxo pipefail
           sw_vers
-          shasum -a 256 --check ck-motor-darwin-arm64.zip.sha256
-          ditto -x -k ck-motor-darwin-arm64.zip .
+          [[ "$(uname -m)" == "$MACOS_ARCH" ]]
+          archive="ck-motor-$RELEASE_TARGET.zip"
+          shasum -a 256 --check "$archive.sha256"
+          ditto -x -k "$archive" .
+          program=CortexKit.app/Contents/MacOS/ck-motor
+          python3 ../scripts/release/assets.py check-macos "$program" "$MACOS_ARCH"
           xattr -rw com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" CortexKit.app
           spctl --assess --type execute --verbose=2 CortexKit.app
-          CortexKit.app/Contents/MacOS/ck-motor --version | grep -F "$RELEASE_REVISION"
-          CortexKit.app/Contents/MacOS/ck-motor --manifest | python3 -m json.tool > /dev/null
+          "$program" --version | grep -F "$RELEASE_REVISION"
+          "$program" --manifest | python3 -m json.tool > /dev/null
 
   assemble:
     name: Verify all packages and write the release manifest
