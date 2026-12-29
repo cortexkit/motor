@@ -1106,6 +1106,15 @@ who holds it. A restart chooses the copy again too. Tests:
 `a_copy_that_stays_in_use_is_left_after_three_answers`,
 `a_build_resumed_after_a_restart_takes_a_free_copy`.
 
+If a registered server refuses a waiting job for maintenance (`runner_draining`)
+before acceptance, ck-motor requests a new booking under the same `queue_key`.
+The job keeps its ID, captured files and remaining wait time. The refusal must
+identify that exact request. This rule does not apply to a job already accepted,
+a lost reply, a request with no wait time left, an operator probe or a job on
+a rented Boat sandbox. Tests: `registered_runner_draining_rebooks_with_original_queue_and_capture`,
+`draining_without_matching_admission_proof_is_not_rebooked` and
+`runner_draining_does_not_restart_the_budget`.
+
 `ck motor first` works for Linux, macOS and Windows builds, each within its
 platform's line (test: `macos_and_windows_builds_go_first_too`).
 While the broker keeps room for a build put first that way, the
