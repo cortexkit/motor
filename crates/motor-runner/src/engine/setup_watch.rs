@@ -98,10 +98,15 @@ impl Drop for WatchedSetup {
 
 impl Runner {
     pub(super) fn begin_setup(&self, inner: &mut Inner, id: Uuid, since_ms: u64) {
+        // Give blocking calls a monotonic upper bound before starting the
+        // setup thread. The watchdog still handles cancellations and clock jumps.
+        let now = std::time::Instant::now();
+        let elapsed = Duration::from_millis(self.now().saturating_sub(since_ms));
+        let deadline = now + self.core.config.setup_limits.total.saturating_sub(elapsed);
         inner.setups.insert(
             id,
             ActiveSetup {
-                control: Arc::new(SetupControl::new()),
+                control: Arc::new(SetupControl::with_deadline(deadline)),
                 since_ms,
                 stopped_ms: None,
                 overdue_reported_ms: None,

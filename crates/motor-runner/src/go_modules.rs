@@ -58,6 +58,7 @@ impl<'a> Control<'a> {
         stop: &'a (dyn Fn() -> io::Result<()> + Sync),
         enclosing_deadline: Instant,
     ) -> Self {
+        let enclosing_deadline = crate::setup_control::clamp_deadline(enclosing_deadline);
         Self {
             stop,
             now: &Instant::now,

@@ -374,6 +374,37 @@ fn cancellation_during_planning_is_not_an_advisory() {
 }
 
 #[test]
+fn dispatch_deadline_survives_the_handoff_to_download_threads() {
+    use crate::setup_control::{self, SetupControl};
+
+    let start = Instant::now();
+    let dispatch = start + Duration::from_secs(60);
+    let platform = start + Duration::from_secs(20);
+    let setup = Arc::new(SetupControl::with_deadline(dispatch));
+    let go = setup_control::scope(setup.clone(), || {
+        let _step = setup_control::enter("prepare Go dependencies");
+        assert_eq!(setup.step(), setup_control::Step::InstallingPackages);
+        let shorter = Control::new(&|| Ok(()), platform);
+        assert_eq!(shorter.deadline, platform);
+        Control::new(&|| Ok(()), start + Duration::from_secs(900))
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(go.deadline, dispatch);
+            assert_eq!(go.enclosing_deadline, dispatch);
+        });
+    });
+    let expired = Arc::new(SetupControl::with_deadline(start));
+    setup_control::scope(expired, || {
+        let go = Control::new(&|| Ok(()), platform);
+        assert!(
+            matches!(go.check(), Err(InputError::Stopped(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+    });
+    assert_eq!(Control::new(&|| Ok(()), platform).deadline, platform);
+}
+
+#[test]
 fn setup_stop_is_visible_on_a_thread_without_setup_scope() {
     use crate::setup_control::{self, SetupControl, StopReason};
 

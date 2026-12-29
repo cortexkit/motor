@@ -73,6 +73,7 @@ impl Step {
                 Self::SnapshottingSiblings
             }
             "prepare javascript dependencies"
+            | "prepare Go dependencies"
             | "prepare sibling snapshot javascript dependencies"
             | "JavaScript install" => Self::InstallingPackages,
             "fetch cargo dependencies" | "Cargo prefetch" | "dependency_mirror" => {
@@ -140,6 +141,7 @@ struct State {
 pub(crate) struct SetupControl {
     state: Mutex<State>,
     changed: Condvar,
+    deadline: Option<Instant>,
 }
 
 impl SetupControl {
@@ -152,6 +154,14 @@ impl SetupControl {
                 commands: BTreeMap::new(),
             }),
             changed: Condvar::new(),
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::new()
         }
     }
 
@@ -274,6 +284,14 @@ impl Drop for InStep {
 /// without a subprocess call this between two files.
 pub(crate) fn check() -> io::Result<()> {
     stop_check()()
+}
+
+/// A platform can have a shorter limit of its own. It cannot give back time
+/// already spent copying files or waiting for the setup thread to start.
+pub(crate) fn clamp_deadline(platform: Instant) -> Instant {
+    current()
+        .and_then(|control| control.deadline)
+        .map_or(platform, |deadline| deadline.min(platform))
 }
 
 /// Capture the current preparation's stop state for checks on worker threads.
