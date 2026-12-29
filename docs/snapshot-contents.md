@@ -426,14 +426,16 @@ commits are left to the job's Cargo to fetch. Linux jobs have network access
 [by default](module.md#linux-network-access), even when the caller doesn't
 request it. A `git+file://` source in a
 captured `Cargo.lock` refuses the job before a lease is requested or anything is
-uploaded, even when the job has network access. The refusal names the package
-and source; use an HTTPS or SSH Git URL, or a path dependency. Tests:
+uploaded, even when the job has network access. The refusal names the package,
+the main or numbered sibling checkout, and the relative path to `Cargo.lock`.
+It omits the local URL. Use an HTTPS or SSH Git URL or a path dependency. Tests:
 `transfer_bundles_twice_with_git_dependency` (`snapshot.rs`),
 `run_lockfile_source_is_commit_not_worktree`,
 `old_runner_without_capability_receives_no_dependency_chunks`,
 `cached_dependency_is_offered_without_changing_snapshot`, and
 `locked_git_fetch_failure_refuses_before_upload` (`git_dependencies.rs`);
-`local_git_dependency_refuses_before_requesting_a_lease`
+`local_git_dependency_refuses_before_requesting_a_lease` and
+`local_git_dependency_identifies_the_sibling_with_the_nested_lockfile`
 (`snapshot_detail_tests.rs`);
 `offline_locked_git_dependency_is_fetched_and_reused` (`snapshot.rs`).
 

@@ -2031,7 +2031,7 @@ struct LocalGitSource {
 impl LocalGitSource {
     fn detail(&self, index: usize, checkout: &Path) -> String {
         const PREFIX: &str = "git dependency ";
-        const ADVICE: &str = " uses a local file:// source, which a remote build cannot reach; use an https:// or ssh:// git URL, or a path dependency. Found in ";
+        const ADVICE: &str = " uses a local file:// source that the server cannot reach. Use an https:// or ssh:// Git URL or a path dependency. Found in ";
         const LOCKFILE: &str = ", lockfile ";
         // Hosted terminals can prefix this detail with a placement label and a refusal code.
         const DETAIL_MAX: usize = REFUSAL_DETAIL_MAX_BYTES - 64;
@@ -2057,11 +2057,7 @@ impl LocalGitSource {
         let lockfile = shorten_refusal_part(
             refusal_path(&self.lockfile),
             DETAIL_MAX - detail.len(),
-            if cfg!(windows) {
-                r"…\\Cargo.lock"
-            } else {
-                "…/Cargo.lock"
-            },
+            "…/Cargo.lock",
         );
         detail + &lockfile
     }
@@ -3932,7 +3928,7 @@ mod tests {
         assert!(detail.contains(r"nested\n\u{1b}"), "{detail}");
         assert!(detail.contains("Cargo.lock"), "{detail}");
         assert!(
-            detail.contains("use an https:// or ssh:// git URL, or a path dependency."),
+            detail.contains("Use an https:// or ssh:// Git URL or a path dependency."),
             "{detail}"
         );
         assert!(!detail.chars().any(char::is_control), "{detail:?}");

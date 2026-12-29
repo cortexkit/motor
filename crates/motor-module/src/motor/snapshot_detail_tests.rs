@@ -142,7 +142,10 @@ fn assert_local_git_refusal(
     let detail = terminal
         .refusal_detail()
         .expect("dependency refusal detail");
-    let lock: String = lock.to_string_lossy().escape_debug().collect();
+    let lock: String = crate::local_files::to_git(lock)
+        .to_string_lossy()
+        .escape_debug()
+        .collect();
     for expected in [
         "local-trust-kit",
         checkout,
