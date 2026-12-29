@@ -260,6 +260,36 @@ fn rejects_size_and_entry_limits_before_expansion() {
 }
 
 #[test]
+fn zip64_directory_has_the_same_go_digest_and_entry_limit() {
+    // A streaming writer can choose ZIP64 before it knows the archive size.
+    // Change only the directory footer, leaving the same one-file Go module.
+    let mut zip = zip_bytes(&[(A, ALPHA)], "");
+    let start = signature(&zip, b"PK\x01\x02") as u64;
+    let end = signature(&zip, b"PK\x05\x06") as u64;
+    let mut classic = zip.split_off(end as usize);
+    classic[8..20].fill(0xff);
+    zip.extend_from_slice(b"PK\x06\x06");
+    zip.extend_from_slice(&44u64.to_le_bytes());
+    zip.extend_from_slice(&[45, 0, 45, 0]);
+    zip.extend_from_slice(&[0; 8]); // Both disk numbers are zero.
+    let counts = zip.len();
+    for field in [1, 1, end - start, start] {
+        zip.extend_from_slice(&field.to_le_bytes());
+    }
+    zip.extend_from_slice(b"PK\x06\x07");
+    zip.extend_from_slice(&0u32.to_le_bytes());
+    zip.extend_from_slice(&end.to_le_bytes());
+    zip.extend_from_slice(&1u32.to_le_bytes());
+    zip.extend_from_slice(&classic);
+    assert_eq!(verify(&zip, A_H1), Ok(()));
+
+    for offset in [counts, counts + 8] {
+        zip[offset..offset + 8].copy_from_slice(&(MAX_ENTRIES as u64 + 1).to_le_bytes());
+    }
+    assert_eq!(verify(&zip, A_H1), Err(VerifyError::ArtifactLimit));
+}
+
+#[test]
 fn rejects_central_directory_undercount() {
     let mut zip = zip_bytes(&[(A, ALPHA), (B, ALPHA)], "");
     let end = signature(&zip, b"PK\x05\x06");
