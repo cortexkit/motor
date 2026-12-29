@@ -196,6 +196,7 @@ mod tests {
                 ("gopath".into(), r"C:\custom-go".into()),
                 ("GoModCache".into(), r"C:\custom-go\pkg\mod".into()),
                 ("GoMaxProcs".into(), "1".into()),
+                ("goProxy".into(), "direct".into()),
             ]),
         };
         let (line, block) = bash_launch(
@@ -204,6 +205,7 @@ mod tests {
             BTreeMap::from([
                 ("Motor_Job_Command".into(), "profile override".into()),
                 ("GoCache".into(), r"C:\Users\motor-job\go-build".into()),
+                ("GoProxy".into(), "https://proxy.invalid".into()),
                 ("Path".into(), r"C:\Users\motor-job\bin".into()),
             ]),
             r"C:\Program Files\Git\mingw64\bin",
@@ -228,6 +230,7 @@ mod tests {
         let (_, env) = launch("go version");
         for (key, value) in [
             ("GOTOOLCHAIN", "local"),
+            ("GOPROXY", "off"),
             ("GOPATH", r"C:\t\.go"),
             ("GOCACHE", r"C:\t\.go\build"),
             ("GOMODCACHE", r"C:\t\.go\pkg\mod"),
@@ -241,6 +244,8 @@ mod tests {
         let mut path = env["PATH"].split(';');
         assert!(path.any(|entry| entry == r"C:\Go\bin"));
         assert!(path.any(|entry| entry == r"C:\Users\motor-job\bin"));
+        assert!(!env.contains_key("GOSUMDB"));
+        assert!(!env.contains_key("GONOSUMDB"));
     }
 
     #[cfg(unix)]
