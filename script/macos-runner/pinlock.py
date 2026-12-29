@@ -16,7 +16,7 @@ AGENT_COMMIT = "9298bd384aa1b8aea1703ad33efd4aaa1d963974"
 
 
 def seed(server):
-    chains = parity.rust_toolchains(server, rebuild=True, include_rune=True)
+    chains = parity.rust_toolchains(server, rebuild=True, include_rune=True, include_intel=True)
     for spec in chains.values():
         spec.update(rustc_verbose=PENDING, sha256=PENDING)
     bins = {name: copy.deepcopy(spec) for name, spec in server["cargo_binaries"].items()
@@ -73,7 +73,7 @@ def pending(value, path=""):
     return [path] if value == PENDING else []
 
 
-def require_ready(manifest, *, require_go=False):
+def require_ready(manifest, *, require_rebuild=False):
     missing = pending(manifest)
     if missing or manifest.get("release_status") != "reviewed":
         raise ValueError("macOS pin lock is not reviewed; measure, review and commit the candidate first: " + ", ".join(missing))
@@ -82,7 +82,7 @@ def require_ready(manifest, *, require_go=False):
     for source in [*manifest["sources"].values(), *(row["source"] for row in manifest["cargo_installs"] if "git" in row)]:
         if not parity.sha256(source.get("sha256")):
             raise ValueError("invalid source SHA-256")
-    if parity.validate_go(manifest, required=require_go):
+    if parity.validate_rebuild_pins(manifest, required=require_rebuild):
         for name in parity.GO_TOOLS:
             if not parity.sha256(manifest["tools"][name].get("sha256")):
                 raise ValueError("missing measured Go tool SHA-256: " + name)

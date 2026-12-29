@@ -15,6 +15,8 @@ PREFIX = "/opt/motor"
 REBUILD_RUST = "1.100.0-" + HOST
 REBUILD_RUSTC = "rustc 1.100.0 (0ef1bc386 2026-11-09)"
 REBUILD_CARGO = "cargo 1.100.0 (3acc79c0c 2026-11-05)"
+INTEL_TARGET = "x86_64-apple-darwin"
+INTEL_STD = "rust-std-" + INTEL_TARGET
 RUNE_RUST = "1.99.1-" + HOST
 WASM_TARGET = "wasm32-unknown-unknown"
 CMAKE_VERSION = "cmake version 4.2.3"
@@ -67,6 +69,20 @@ def validate_go(manifest, *, required=False):
     if manifest.get("job_environment_by_role", {}).get("macos") != rebuild_environment():
         raise ValueError("invalid pinned macOS Go job environment")
     return True
+
+
+def validate_rebuild_pins(manifest, *, required=False):
+    # New images already require Go. The installed pre-Go image has Rust 1.100.0
+    # without Intel support, so only Go-enabled rebuilds require both Intel pins.
+    with_go = validate_go(manifest, required=required)
+    chains = manifest.get("rust_toolchains", {})
+    expected = [REBUILD_RUST] if with_go else []
+    for key, pin in (("targets", INTEL_TARGET), ("components", INTEL_STD)):
+        owners = [name for name, spec in chains.items() for value in spec.get(key, []) if value == pin]
+        if owners != expected:
+            raise ValueError(f"invalid macOS Intel Rust {key} pin: {pin} must be pinned only on "
+                             "Rust 1.100.0 in a Go-enabled rebuild")
+    return with_go
 
 
 def build_account_lock_problem(user, name="motorbuild"):
@@ -153,7 +169,7 @@ def macos_components(server_components, rebuild=False):
                        not in PENDING_MACOS_COMPONENTS))
 
 
-def rust_toolchains(server, rebuild=False, *, include_rune=False):
+def rust_toolchains(server, rebuild=False, *, include_rune=False, include_intel=False):
     """Project Linux pins, retaining live-image exceptions only outside a rebuild."""
     chains = {}
     for name, spec in server["rust_toolchains"].items():
@@ -171,6 +187,9 @@ def rust_toolchains(server, rebuild=False, *, include_rune=False):
         if REBUILD_RUST in chains and chains[REBUILD_RUST] != expected:
             raise ValueError("Rust 1.100.0 differs from the rebuild pins")
         chains[REBUILD_RUST] = dict(expected, cargo=REBUILD_CARGO)
+        if include_intel:
+            chains[REBUILD_RUST].update(targets=[HOST, INTEL_TARGET],
+                                        components=sorted([*expected["components"], INTEL_STD]))
     if include_rune:
         chains[RUNE_RUST] = {
             "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
@@ -195,7 +214,8 @@ def validate(manifest, server, *, require_rune=False):
     if require_rune and RUNE_RUST not in chains:
         raise ValueError("missing Rust 1.99.1 pins for the new macOS image")
     rebuild = REBUILD_RUST in chains
-    expected = rust_toolchains(server, rebuild=rebuild, include_rune=RUNE_RUST in chains)
+    with_go = validate_rebuild_pins(manifest)
+    expected = rust_toolchains(server, rebuild=rebuild, include_rune=RUNE_RUST in chains, include_intel=with_go)
     projected = {name: {key: row.get(key) for key in ("rustc", "targets", "components", *(["cargo"] if name == REBUILD_RUST else []))}
                  for name, row in chains.items()}
     if projected != expected:
@@ -215,7 +235,6 @@ def validate(manifest, server, *, require_rune=False):
         raise ValueError("stable must be copied from the pinned numbered release")
     if manifest.get("cargo_home") != PREFIX + "/cargo" or manifest.get("rustup_home") != PREFIX + "/rustup":
         raise ValueError("invalid macOS Rust installation paths")
-    with_go = validate_go(manifest)
     if not with_go and manifest.get("job_environment_by_role", {}).get("macos") != ENVIRONMENT:
         raise ValueError("invalid pinned macOS job environment")
     expected_bins = {name for name in server["cargo_binaries"] if not name.startswith("sccache")}
@@ -282,6 +301,18 @@ def go_job_smoke(tools, env):
             raise ValueError("gofmt did not format the Go fixture")
         output(go, "build", "-o", "image-check", ".", env=smoke_env, cwd=root, timeout=120)
         output(go, "test", "-count=1", ".", env=smoke_env, cwd=root, timeout=120)
+
+
+def rust_intel_job_archs(rustc, env):
+    # Link a std program with the pinned compiler and system SDK. Inspect the
+    # binary without executing it: the image only supports Intel cross-compilation.
+    smoke_env = {name: env[name] for name in ("HOME", "PATH", "TMPDIR")}
+    with tempfile.TemporaryDirectory(prefix="rust-intel-image-check-", dir=smoke_env["TMPDIR"]) as tmp:
+        root = Path(tmp)
+        (root / "main.rs").write_text('fn main() { println!("motor image check"); }\n')
+        output(rustc, "--target", INTEL_TARGET, "main.rs", "-o", "image-check",
+               env=smoke_env, cwd=root, timeout=120)
+        return output("/usr/bin/lipo", "-archs", "image-check", env=smoke_env, cwd=root)
 
 
 def job_value(expected):
@@ -368,6 +399,16 @@ def capture(manifest, job=False):
         "installed_manifest_sha256": manifest_digest(json.loads(Path(PREFIX + "/toolchain.json").read_text())),
     }
     if job and "go" in manifest["tools"]:
+        if (result["rustup_writable"] is False and payloads.get(REBUILD_RUST)
+                and INTEL_TARGET in toolchains[REBUILD_RUST]["targets"]
+                and all(name in env for name in ("HOME", "TMPDIR"))):
+            try:
+                rustc = str(rustup_home / "toolchains" / REBUILD_RUST / "bin/rustc")
+                result["rust_intel_archs"] = rust_intel_job_archs(rustc, env)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                result["rust_intel_archs"] = f"failed: {error}"
+                if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                    result["rust_intel_archs"] += ": " + error.stderr.strip()
         root = Path(PREFIX) / "go"
         result["go_writable"] = writable_tree(root) if root.is_dir() and not root.is_symlink() else None
         if (result["go_writable"] is False and all(tools.get(name) for name in GO_TOOLS)
@@ -434,6 +475,7 @@ def differences(manifest, actual, job=False):
                 equal("job " + name, job_value(expected), observed)
         equal("job rustup home writable", False, actual.get("rustup_writable"))
         if "go" in manifest["tools"]:
+            equal("job Rust 1.100.0 Intel Mach-O architecture", "x86_64", actual.get("rust_intel_archs"))
             equal("job Go installation writable", False, actual.get("go_writable"))
             equal("job Go smoke (gofmt, build, test)", "passed", actual.get("go_smoke"))
     return errors
