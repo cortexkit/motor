@@ -261,16 +261,7 @@ fn prepare_with_go(
             &plan.tree_hash,
             cwd,
             caller_path::host(&cargo_home),
-        )
-        .map_err(|error| {
-            // Go preparation sanitizes transport errors. Recover the typed
-            // setup stop so cancellation uses the usual quiet exit path.
-            if error.kind() == io::ErrorKind::Interrupted {
-                setup_control::check().err().unwrap_or(error)
-            } else {
-                error
-            }
-        })?;
+        )?;
         go_proxy::check_transport(&cargo_home, outcome, &mut warnings)?;
     }
     // Everything the job receives is staged now. This is the only time the
