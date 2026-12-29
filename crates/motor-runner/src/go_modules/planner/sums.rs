@@ -1,8 +1,5 @@
 use super::super::{
-    manifest::ModuleVersion,
-    name::{canonical_version, public_path},
-    snapshot::SumFile,
-    Control, InputError,
+    manifest::ModuleVersion, name::valid_pin, snapshot::SumFile, Control, InputError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::BTreeMap;
@@ -42,7 +39,8 @@ impl Sums {
     }
 
     fn add_line(&mut self, line: &str) {
-        let mut fields = line.split_ascii_whitespace();
+        // Go uses strings.Fields; ignoring a Unicode-separated row can miss a conflict.
+        let mut fields = line.split_whitespace();
         let (Some(path), Some(version), Some(hash), None) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
@@ -54,7 +52,7 @@ impl Sums {
         let (version, metadata) = version
             .strip_suffix("/go.mod")
             .map_or((version, false), |version| (version, true));
-        if !canonical_version(version) || !public_path(path) {
+        if !valid_pin(path, version) {
             return;
         }
         let pair = self
@@ -101,6 +99,51 @@ impl Sum {
         match self {
             Self::Exact(hash) => Some(format!("h1:{}", STANDARD.encode(hash))),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModuleVersion, Sum, Sums};
+
+    const H1: &str = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const OTHER_H1: &str = "h1://////////////////////////////////////////8=";
+
+    #[test]
+    fn unicode_whitespace_conflicts_poison_both_artifacts() {
+        let pin = ModuleVersion {
+            path: "github.com/Owner/repo".into(),
+            version: "v1.2.3".into(),
+        };
+        let mut sums = Sums::default();
+        sums.add_line(&format!("{} {} {H1}", pin.path, pin.version));
+        sums.add_line(&format!("{} {}/go.mod {H1}", pin.path, pin.version));
+        let pair = sums.get(&pin).unwrap();
+        assert!(pair.zip.usable() && pair.metadata.usable());
+
+        sums.add_line(&format!(
+            "{}\u{a0}{}\u{2003}{OTHER_H1}",
+            pin.path, pin.version
+        ));
+        sums.add_line(&format!(
+            "{}\u{2003}{}/go.mod\u{a0}{OTHER_H1}",
+            pin.path, pin.version
+        ));
+        let pair = sums.get(&pin).unwrap();
+        assert!(matches!(pair.zip, Sum::Unusable));
+        assert!(matches!(pair.metadata, Sum::Unusable));
+    }
+
+    #[test]
+    fn invalid_pins_do_not_register_sums() {
+        let mut sums = Sums::default();
+        let mismatched = "github.com/Owner/repo/v2";
+        let too_long = format!("github.com/{}/repo", "A".repeat(128));
+        for path in [mismatched, &too_long] {
+            sums.add_line(&format!("{path} v1.2.3 {H1}"));
+            sums.add_line(&format!("{path} v1.2.3/go.mod {H1}"));
+            assert!(!sums.contains_path(path), "{path}");
         }
     }
 }
