@@ -91,7 +91,9 @@ To keep jobs offline unless they request access, turn off only `/linux_jobs_onli
 ck motor run --net -- cargo fetch
 ```
 
-Turn off `/network_routing` to block all internet access. Remote Builds then refuses jobs that request it. Leaving out `--net` uses your settings. There is no flag to take a single job offline. Windows and macOS jobs are always offline.
+Turn off `/network_routing` to block internet access for build commands. Remote Builds then refuses jobs that request it. Leaving out `--net` uses your settings. There is no flag to take a single job offline. Windows and macOS commands are always offline.
+
+**Offline applies to the command.** Before it starts, the server can still download dependencies. See [Go projects](#go-projects) and [JavaScript projects](#javascript-projects).
 
 ### Tools that a build finds
 
@@ -130,6 +132,12 @@ ck motor run -- go test ./...
 ```
 
 The build uses the installed compiler (`GOTOOLCHAIN=local`). If `go.mod` or `go.work` requires a newer version, Go reports that requirement instead of downloading a compiler.
+
+For an offline command, the server prepares public modules from the `go.mod` that applies to the starting directory, or from the modules listed in `go.work`. Start the build in that directory rather than changing directories inside the command. The server checks each module archive and its `go.mod` against the project's `go.sum` or `go.work.sum`. It makes the verified files available through a local `GOPROXY`. It does not edit your project.
+
+**Module names and versions can reach `proxy.golang.org`.** The server requests pinned requirements, including indirect ones, not every entry in `go.sum`. It cannot tell from a name alone whether a repository is private. To avoid those requests, include the required source and `vendor/modules.txt` in the checkout. The server does not sign in to private registries.
+
+If the server cannot verify a dependency, it leaves it out and shows a warning. A build that needs it can still use a cached copy. If the cache is empty, check the module and checksum files on your computer and include any missing entries before you submit the build again.
 
 Go keeps compiled packages and downloaded modules under `target/.go` on the build machine. Another build can reuse them if it gets the same checkout copy. A different machine or a cleared build folder can start with an empty cache. To see the paths in a build, run `go env GOCACHE GOMODCACHE`.
 
