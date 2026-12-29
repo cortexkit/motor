@@ -4,6 +4,7 @@
 
 mod manifest;
 mod name;
+mod planner;
 mod snapshot;
 
 #[cfg(test)]
@@ -72,4 +73,5 @@ pub(crate) enum InputError {
     Limit,
     Syntax,
     Snapshot,
+    UnexpectedCompletion,
 }

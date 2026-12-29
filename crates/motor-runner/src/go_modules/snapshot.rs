@@ -1,5 +1,5 @@
 use super::{
-    manifest::{self, Destination, Kind, Local, Manifest},
+    manifest::{self, Kind, Local, Manifest},
     Control, InputError,
 };
 use crate::{
@@ -88,7 +88,7 @@ impl<'a> Reader<'a> {
         };
         Ok(Some(Selected {
             workspace: None,
-            unavailable_local: unavailable_replacement(&main.manifest),
+            unavailable_local: false,
             modules: vec![main],
             sums,
         }))
@@ -99,17 +99,14 @@ impl<'a> Reader<'a> {
             path: dir.join("go.work"),
             manifest: self.parse(&entry, Kind::Workspace(dir))?,
         };
-        let mut unavailable_local = unavailable_replacement(&workspace.manifest);
+        let mut unavailable_local = false;
         let mut modules = Vec::new();
         let mut unique = BTreeSet::new();
         for member in &workspace.manifest.uses {
             self.control.check()?;
             match member {
                 Local::InSnapshot(dir) if unique.insert(dir) => match self.module(dir, true)? {
-                    Some(module) => {
-                        unavailable_local |= unavailable_replacement(&module.manifest);
-                        modules.push(module);
-                    }
+                    Some(module) => modules.push(module),
                     None => unavailable_local = true,
                 },
                 Local::Unavailable(_) => unavailable_local = true,
@@ -272,11 +269,4 @@ fn git_path(path: &Path) -> Result<String, InputError> {
         git.push_str(name);
     }
     Ok(git)
-}
-
-fn unavailable_replacement(manifest: &Manifest) -> bool {
-    manifest
-        .replaces
-        .values()
-        .any(|destination| matches!(destination, Destination::Local(Local::Unavailable(_))))
 }

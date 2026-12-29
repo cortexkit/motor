@@ -20,14 +20,14 @@ use std::{
 const MOD: &str =
     "module example.org/project\ngo 1.24\nrequire github.com/Owner/dep v1.2.3 // indirect\n";
 
-struct Repo {
+pub(super) struct Repo {
     root: ScratchDir,
     git_dir: PathBuf,
     tree: String,
 }
 
 impl Repo {
-    fn new(files: &[(&str, &str)]) -> Self {
+    pub(super) fn new(files: &[(&str, &str)]) -> Self {
         let root = ScratchDir::new("go-snapshot-inputs");
         git(root.path(), &["init", "--quiet"]);
         for (path, text) in files {
@@ -44,7 +44,7 @@ impl Repo {
         }
     }
 
-    fn reader<'a>(&'a self, control: &'a Control<'a>) -> Reader<'a> {
+    pub(super) fn reader<'a>(&'a self, control: &'a Control<'a>) -> Reader<'a> {
         Reader::new(caller_path::host(&self.git_dir), &self.tree, control)
     }
 
@@ -68,7 +68,7 @@ fn git(path: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim_end().into()
 }
 
-fn control(stop: &(dyn Fn() -> io::Result<()> + Sync)) -> Control<'_> {
+pub(super) fn control(stop: &(dyn Fn() -> io::Result<()> + Sync)) -> Control<'_> {
     Control::new(stop, Instant::now() + Duration::from_secs(60))
 }
 
@@ -228,7 +228,7 @@ fn replacement_paths_are_lazy_and_nonmember_policy_is_ignored() {
     let control = control(&|| Ok(()));
     let mut reader = repo.reader(&control);
     let selected = reader.select(Path::new("app")).unwrap().unwrap();
-    assert!(selected.unavailable_local);
+    assert!(!selected.unavailable_local);
     assert_eq!(selected.sums.len(), 1);
     assert_eq!(selected.sums[0].bytes, b"active");
     let replacement = selected.modules[0]

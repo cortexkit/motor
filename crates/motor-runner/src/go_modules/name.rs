@@ -1,5 +1,7 @@
 //! Pure validation and escaping for names that can reach the public proxy.
 
+use std::cmp::Ordering;
+
 const PRIVATE_SUFFIXES: &[&str] = &[
     "local",
     "localhost",
@@ -105,6 +107,56 @@ pub(super) fn decimal(value: &str) -> bool {
 
 pub(super) fn canonical_number(value: &str) -> bool {
     decimal(value) && (value.len() == 1 || !value.starts_with('0'))
+}
+
+/// Compares canonical versions like Go's semver.Compare, ignoring build
+/// metadata. Pseudo-versions use the same prerelease ordering as other versions.
+pub(super) fn compare_versions(a: &str, b: &str) -> Ordering {
+    fn parts(version: &str) -> (&str, Option<&str>) {
+        let version = version.strip_prefix('v').unwrap_or(version);
+        let version = version.strip_suffix("+incompatible").unwrap_or(version);
+        version
+            .split_once('-')
+            .map_or((version, None), |(release, pre)| (release, Some(pre)))
+    }
+
+    fn number(a: &str, b: &str) -> Ordering {
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    }
+
+    let (a, a_pre) = parts(a);
+    let (b, b_pre) = parts(b);
+    for (a, b) in a.split('.').zip(b.split('.')) {
+        let order = number(a, b);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            let mut a = a.split('.');
+            let mut b = b.split('.');
+            loop {
+                let order = match (a.next(), b.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
+                    (Some(a), Some(b)) => match (decimal(a), decimal(b)) {
+                        (true, true) => number(a, b),
+                        (true, false) => Ordering::Less,
+                        (false, true) => Ordering::Greater,
+                        (false, false) => a.cmp(b),
+                    },
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
+    }
 }
 
 /// The two components are validated independently. Only the proxy layout can
