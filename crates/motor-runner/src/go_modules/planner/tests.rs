@@ -113,8 +113,11 @@ fn modern_requires_only_reachable_full_pins_including_indirects() {
         (first.escaped.path.as_str(), first.escaped.version.as_str()),
         ("github.com/!owner/main", v)
     );
-    plan.complete_mod(&first, Some(b"require github.com/org/stale v1.0.0\n"))
-        .unwrap();
+    plan.complete_mod(
+        &first,
+        Some(b"go 1.17\nrequire github.com/org/stale v1.0.0\n"),
+    )
+    .unwrap();
     assert_requests(
         drain(&mut plan, |_| Some(MODERN)),
         &[

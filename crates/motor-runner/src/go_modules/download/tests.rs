@@ -329,6 +329,71 @@ fn bad_names_and_sums_do_not_block_independent_full_version() {
 }
 
 #[test]
+fn modern_build_supplies_legacy_verification_metadata_without_extra_archives() {
+    let child = "github.com/org/child";
+    let unused = "github.com/org/unused";
+    let old = format!("go 1.16\nrequire {B} {VERSION}\n");
+    let modern = format!("go 1.24\nrequire {child} {VERSION}\n");
+    let fixture = Fixture::project(
+        false,
+        &[(A, &old)],
+        &[
+            (A, &old, true),
+            (B, &modern, false),
+            (child, MOD, true),
+            (unused, MOD, true),
+        ],
+    );
+    let mut fake = Fake::default();
+    fake.mod_ok(A, &old);
+    fake.mod_ok(B, &modern);
+    fake.mod_ok(child, MOD);
+    fake.zip_ok(A);
+    fixture.assert_outcome(
+        fixture.run(&fake),
+        &[(A, FULL), (B, META), (child, META)],
+        &[],
+    );
+    fake.assert_calls(&[
+        url(A, "mod"),
+        url(A, "zip"),
+        url(B, "mod"),
+        url(child, "mod"),
+    ]);
+}
+
+#[test]
+fn legacy_edge_revisits_an_explicit_pin_without_a_second_fetch() {
+    let child = "github.com/org/child";
+    let old = format!("require {A} {VERSION}\n");
+    let modern = format!("go 1.24\nrequire {child} {VERSION}\n");
+    for pinned in [true, false] {
+        let mut pins = vec![(A, modern.as_str(), true), (B, old.as_str(), true)];
+        if pinned {
+            pins.push((child, MOD, false));
+        }
+        let fixture = Fixture::project(false, &[(A, &modern), (B, &old)], &pins);
+        let mut fake = Fake::default();
+        fake.mod_ok(A, &modern);
+        fake.mod_ok(B, &old);
+        fake.zip_ok(A);
+        fake.zip_ok(B);
+        let mut expected = vec![url(A, "mod"), url(B, "mod"), url(A, "zip"), url(B, "zip")];
+        let mut files = vec![(A, FULL), (B, FULL)];
+        let mut warnings = Vec::new();
+        if pinned {
+            fake.mod_ok(child, MOD);
+            expected.push(url(child, "mod"));
+            files.push((child, META));
+        } else {
+            warnings.push("missing or conflicting checksum");
+        }
+        fixture.assert_outcome(fixture.run(&fake), &files, &warnings);
+        fake.assert_calls(&expected);
+    }
+}
+
+#[test]
 fn bad_artifacts_preserve_verified_metadata_only_in_graph_mode() {
     for graph in [false, true] {
         let fixture = Fixture::project(
