@@ -258,26 +258,12 @@ fn prepare(
         motor_macvm::clone_image(&vm.image, &paths.clone)?;
         build_disk_in(config, &entry)?;
         let nonce = Uuid::now_v7().simple().to_string();
-        let share = |host: &Path, tag: String, guest: String| ShareLocation {
-            host: host.to_path_buf(),
-            tag,
-            guest: guest.into(),
-        };
-        let job = JobVmConfig::new(JobVmRequest {
-            clone: paths.clone.clone(),
-            nonce_disk: paths.nonce.clone(),
-            workspace: share(
-                &staged.workspace,
-                "workspace".into(),
-                setup.request.workspace_key.clone(),
-            ),
-            siblings: sibling_shares(&setup.request.workspace_key, &staged)?,
-            cargo_home: share(
-                &staged.cargo_home,
-                "cargo-home".into(),
-                motor_macvm::CARGO_HOME.into(),
-            ),
-        })?;
+        let job = job_vm_config(
+            &staged,
+            &setup.request.workspace_key,
+            &paths.clone,
+            &paths.nonce,
+        )?;
         motor_macvm::create_job_nonce_disk(
             &paths.nonce,
             &nonce,
@@ -328,6 +314,29 @@ fn prepare(
         staging,
         mtimes,
     )
+}
+
+pub(super) fn job_vm_config(
+    staged: &Staged,
+    workspace: &str,
+    clone: &Path,
+    nonce_disk: &Path,
+) -> io::Result<JobVmConfig> {
+    JobVmConfig::new(JobVmRequest {
+        clone: clone.to_path_buf(),
+        nonce_disk: nonce_disk.to_path_buf(),
+        workspace: ShareLocation {
+            host: staged.workspace.clone(),
+            tag: "workspace".into(),
+            guest: workspace.into(),
+        },
+        siblings: sibling_shares(workspace, staged)?,
+        cargo_home: ShareLocation {
+            host: staged.cargo_home.clone(),
+            tag: "cargo-home".into(),
+            guest: motor_macvm::CARGO_HOME.into(),
+        },
+    })
 }
 
 fn sibling_shares(workspace: &str, staged: &Staged) -> io::Result<Vec<ShareLocation>> {

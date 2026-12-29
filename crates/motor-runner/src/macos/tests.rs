@@ -6,6 +6,8 @@ use std::{
     os::unix::fs::{symlink, PermissionsExt},
 };
 
+mod go_proxy;
+
 /// Creates a sparse build disk of the real size whose first bytes are `marker`,
 /// so a test can tell disks apart without reading 128 GiB.
 pub(super) fn write_build_disk(path: &Path, marker: &[u8]) {
@@ -1429,7 +1431,12 @@ fn whole_prep_deadline_can_expire_before_fetch_process_starts() {
     let request = f.request();
     let error = f
         .staging
-        .prepare_with_timeout(&request, Cancellation::default(), Duration::ZERO)
+        .prepare_with_timeout(
+            &request,
+            Cancellation::default(),
+            Duration::ZERO,
+            go_modules::prepare,
+        )
         .err()
         .unwrap();
     assert!(error.to_string().contains("timed out"));
