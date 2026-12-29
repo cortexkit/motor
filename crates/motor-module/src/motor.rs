@@ -2,6 +2,7 @@ use crate::{
     allowed_env,
     caller_paths::CALLER,
     diagnostics::{record_unreachable, UnreachableStep},
+    hosted::queue_budget::QueueBudget,
     snapshot::{self, Snapshots},
     storage::{Job, JobAttribution, JobLease, Storage},
     transport::{Channel, Incoming, InstanceConnector},
@@ -1281,6 +1282,28 @@ impl Motor {
         )
         .await
     }
+
+    fn can_rebook_after_draining(&self, id: Uuid, budget: Option<QueueBudget>) -> bool {
+        budget.is_some_and(|budget| !budget.is_spent())
+            && self.storage.job(id).is_some_and(|job| {
+                job.local_terminal.is_none()
+                    && job.remote_terminal.is_none()
+                    && job
+                        .submission
+                        .as_ref()
+                        .is_none_or(|record| record.accepted.is_none())
+                    && job.hosted_route_ref().is_some_and(|state| {
+                        !state.hosted_test
+                            && !state.boat_only
+                            && state.terminal.is_none()
+                            // Only submissions with a caller-provided key save
+                            // an acceptance receipt. A prior upload rebook also
+                            // proves the runner accepted the job.
+                            && state.upload_rebooks.unwrap_or_default() == 0
+                    })
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_snapshot_for_caller(
         &self,
@@ -1322,6 +1345,9 @@ impl Motor {
         let mut caller_placement = None;
         // A fresh broker booking still belongs to the same submission.
         let mut budget = resume_placement.map(|saved| saved.budget);
+        // The runner's retry hint applies to the next live booking. Recovery
+        // uses the same saved queue budget and default delay as a full runner.
+        let mut draining_retry_after_ms = None;
         // The packed files, with the server's answer that they were packed for.
         let mut packed = None;
         let mut packed_too_long = 0;
@@ -1331,6 +1357,7 @@ impl Motor {
             let client = state.map(|state| {
                 self.hosted_client(state)
                     .with_progress(progress.clone())
+                    .with_draining_retry_after(draining_retry_after_ms.take())
                     .with_captured_paths(snapshots.paths.clone())
                     .with_cancellation(id, self.storage.clone(), wake.clone())
             });
@@ -1799,8 +1826,8 @@ impl Motor {
             }
             let runner_id = run.job_id;
             if let Some(budget) = &mut budget {
-                // A server that turns Run away as full kept the job waiting for
-                // room until then. One that accepts it counts for itself.
+                // A server that turns Run away kept the job waiting for room
+                // until then. One that accepts it counts for itself.
                 budget.run();
             }
             if let Err(error) = channel.send(Frame::Run(run)).await {
@@ -1815,20 +1842,37 @@ impl Motor {
             let admission = channel.next().await;
             // Only a refusal of this Run, before Accepted or upload, proves that
             // the booking can be released without losing a possibly running job.
-            if registered_host
-                && matches!(&admission, Ok(Incoming::Frame(Frame::Refusal(refusal)))
-                if refusal.job_id == Some(runner_id)
-                    && refusal.transfer_id.is_none()
-                    && refusal.reason == RefusalReason::RunnerFull
-                    && refusal.disk_full.is_none())
-            {
+            let rebook = match &admission {
+                Ok(Incoming::Frame(Frame::Refusal(refusal)))
+                    if registered_host
+                        && refusal.job_id == Some(runner_id)
+                        && refusal.transfer_id.is_none()
+                        && refusal.disk_full.is_none() =>
+                {
+                    use crate::hosted::AdmissionRebook;
+                    match refusal.reason {
+                        RefusalReason::RunnerFull => Some(AdmissionRebook::Full),
+                        RefusalReason::RunnerDraining
+                            if !resume_placement.is_some_and(|saved| !saved.only_waiting)
+                                && self.can_rebook_after_draining(id, budget) =>
+                        {
+                            draining_retry_after_ms = refusal.retry_after_ms;
+                            Some(AdmissionRebook::Draining)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(rebook) = rebook {
                 drop(channel);
                 let state = self.hosted_state(id).expect("hosted Run has a booking");
                 self.hosted_client(state)
-                    .rebook_after_runner_full(
+                    .rebook_after_admission_refusal(
                         id,
                         &self.storage,
                         budget.map(|budget| budget.saved()),
+                        rebook,
                     )
                     .map_err(|error| io::Error::other(error.detail()))?;
                 continue;

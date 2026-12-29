@@ -129,7 +129,10 @@ async fn hosted_runner_refusals_preserve_typed_code_reason_and_detail() {
         if reason != RefusalReason::RunnerFull {
             let id = Uuid::now_v7();
             motor.storage.create(id, 30, None, None, false).unwrap();
-            motor.storage.hosted_route(id, h.route.clone()).unwrap();
+            let mut route = h.route.clone();
+            // A probe reports draining immediately even when the caller can wait.
+            route.hosted_test = reason == RefusalReason::RunnerDraining;
+            motor.storage.hosted_route(id, route).unwrap();
             let path = repo.to_str().unwrap();
             let snapshots = Arc::new(
                 Snapshots::build(&motor.config, path, path, &[], root.path(), id, None).unwrap(),
