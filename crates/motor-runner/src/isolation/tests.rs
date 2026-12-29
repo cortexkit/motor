@@ -3788,6 +3788,39 @@ fn mapped_sibling_mounts_refuse_missing_snapshots() {
     );
 }
 
+#[test]
+fn git_ignores_the_go_cache_but_not_other_untracked_files() {
+    let f = Fixture::new();
+    let home = f.scratch.join("go-home");
+    ignore_go_cache(&home).unwrap();
+    workspace::git(&f.workspace, &["init", "-q"]).unwrap();
+    let target = f.workspace.join("target");
+    fs::create_dir_all(target.join(".go/build")).unwrap();
+    fs::write(target.join(".go/build/output"), "cached").unwrap();
+    let status = || {
+        let output = Command::new("git")
+            .current_dir(&f.workspace)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                "target",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(status(), "");
+    fs::write(target.join("other"), "not cached").unwrap();
+    assert_eq!(status(), "?? target/other\n");
+}
+
 /// The job's Git config names the workspace and every place a sibling is
 /// mounted, the canonical path and the `../<name>` alias, exactly and without
 /// a wildcard.

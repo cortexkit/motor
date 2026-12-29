@@ -2998,6 +2998,14 @@ fn safe_directories(workspace: &Path, sibling_mounts: &[(String, PathBuf)]) -> V
         .collect()
 }
 
+// Go checks Git status when stamping a binary. Its own cache must not mark
+// clean sources as modified, even in projects without a target/ ignore rule.
+fn ignore_go_cache(home: &Path) -> io::Result<()> {
+    let git = home.join(".config/git");
+    fs::create_dir_all(&git)?;
+    fs::write(git.join("ignore"), "/target/.go/\n")
+}
+
 /// Adds one `safe.directory` entry per directory to the Git config file
 /// `config`, the job's global config (`$HOME/.gitconfig`). Git reads this
 /// setting only from global, system or command-line config, never from a
@@ -3394,6 +3402,7 @@ impl Sandbox {
             safe.push(fixed.checkout.clone());
         }
         write_safe_directories(&host_home.join(".gitconfig"), &safe)?;
+        ignore_go_cache(&host_home)?;
         prepare_job_home(&host_home)?;
         let shared_cargo = shared_cargo_home(cargo_home)?;
         let rustup = PathBuf::from(

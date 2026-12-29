@@ -1410,6 +1410,19 @@ pub(crate) fn job_environment(
     // Sandbox::command enforces these even when the local compiler cache is off.
     #[cfg(target_os = "linux")]
     if config.isolate_jobs {
+        // A Go module may be nested or selected by go.work. Give every job the
+        // paths, but let Go itself create files as the job account. The fixed
+        // Rust target mount need not exist in a Go-only checkout.
+        let go = job_path(prepared.target).join(".go");
+        for (name, path) in [
+            ("GOCACHE", go.join("build")),
+            ("GOMODCACHE", go.join("pkg/mod")),
+            ("GOPATH", go),
+        ] {
+            env.insert(name.into(), path.to_string_lossy().into_owned());
+        }
+        env.insert("GOTOOLCHAIN".into(), "local".into());
+        env.insert("GOMAXPROCS".into(), concurrency.to_string());
         env.insert("CARGO_HOME".into(), crate::compile_cache::CARGO_HOME.into());
         crate::isolation::cargo_offline_environment(&mut env, r.network == Some(Network::Outbound));
         // The launch adds these too; keep this map the environment the job
