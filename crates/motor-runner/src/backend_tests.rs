@@ -89,6 +89,42 @@ fn job_environment_sets_cargo_defaults_for_network_access() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn go_caches_stay_in_the_checkout_build_folder_even_without_a_root_manifest() {
+    let scratch = ScratchDir::new("go-job-cache");
+    let mut config = Config::new(scratch.join("state"), "main");
+    config.isolate_jobs = true;
+    let mut setup = setup(&scratch);
+    setup.request.base_commit = Some("source".into());
+    for key in [
+        "GOPATH",
+        "GOCACHE",
+        "GOMODCACHE",
+        "GOTOOLCHAIN",
+        "GOMAXPROCS",
+        "CARGO_TARGET_DIR",
+    ] {
+        setup.request.env.insert(key.into(), "/not-the-job".into());
+    }
+    let target = scratch.join("target");
+    let inputs = local_inputs(&target);
+    let trees = trees(&config);
+    for mixed in [false, true] {
+        if mixed {
+            fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
+        }
+        let env = job_environment(&config, &trees, &setup, &inputs, 3).unwrap();
+        let root = target.join(".go");
+        assert_eq!(Path::new(&env["GOPATH"]), root);
+        assert_eq!(Path::new(&env["GOCACHE"]), root.join("build"));
+        assert_eq!(Path::new(&env["GOMODCACHE"]), root.join("pkg/mod"));
+        assert_eq!(env["GOTOOLCHAIN"], "local");
+        assert_eq!(env["GOMAXPROCS"], "3");
+        assert!(!root.exists(), "only the job may populate its cache");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_boat_job_defaults_to_every_core_of_its_machine() {
     let scratch = ScratchDir::new("job-environment-concurrency");
     let mut config = Config::new(scratch.join("state"), "main");
@@ -104,6 +140,7 @@ fn a_boat_job_defaults_to_every_core_of_its_machine() {
         let inputs = local_inputs(&target);
         let env = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
         assert_eq!(env["RUST_TEST_THREADS"], threads);
+        assert_eq!(env["GOMAXPROCS"], threads);
         assert_eq!(env["NEXTEST_TEST_THREADS"], threads);
         assert_eq!(env["CARGO_BUILD_JOBS"], "3", "the caller's value stays");
     }
@@ -314,6 +351,10 @@ fn launched_units_carry_cargo_settings_and_cross_toolchains_on_every_role() {
                 }
                 assert!(!launched.is_empty());
                 assert_eq!(launched["CARGO_BUILD_JOBS"], "7");
+                assert_eq!(launched["GOMAXPROCS"], "7");
+                assert_eq!(launched["GOTOOLCHAIN"], "local");
+                assert!(launched["GOCACHE"].ends_with("/target/.go/build"));
+                assert!(launched["GOMODCACHE"].ends_with("/target/.go/pkg/mod"));
                 assert_eq!(
                     launched.contains_key("CC_aarch64_pc_windows_gnullvm"),
                     mingw
