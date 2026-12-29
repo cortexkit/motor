@@ -156,6 +156,25 @@ class QualificationReadinessTests(unittest.TestCase):
         self.assertLess(script.index("[IO.FileMode]::CreateNew"), script.index("[UnauthorizedAccessException]"))
         self.assertLess(script.index("[UnauthorizedAccessException]"), script.index("[IO.File]::Delete("))
 
+    def test_go_file_protection_only_accepts_access_denied(self):
+        script = base64.b64decode(JOBS.GO_PROTECTION_CHECK.split()[-1]).decode("utf-16le")
+        _, separator, probe = script.partition("foreach ($path in ")
+        self.assertTrue(separator, "Go qualification must probe existing files, not just directories")
+        self.assertEqual(re.findall(r"'([^']+)'", probe.splitlines()[0]), [
+            r"C:\Go\bin\go.exe", r"C:\Go\bin\gofmt.exe",
+            r"C:\Go\pkg\tool\windows_amd64\compile.exe", r"C:\Go\src\fmt\print.go",
+        ])
+        self.assertIn('if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Go install file is missing: $path" }', probe)
+        self.assertIn("try { $file = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) }", probe)
+        self.assertRegex(probe, r"catch \{\s+if \(\$_\.Exception\.GetBaseException\(\) -is \[UnauthorizedAccessException\]\) \{ continue \}\s+throw\s+\}")
+        self.assertIn('$file.Dispose()\n    throw "Go install file is writable: $path"', probe)
+        self.assertEqual(re.findall(r"\$file\.(\w+)\(", probe), ["Dispose"])
+        self.assertNotIn("[IO.File]::Delete(", probe)
+        self.assertLess(len(JOBS.GO_PROTECTION_CHECK), 8000)
+
+    def test_go_env_check_avoids_bash_4_case_conversion(self):
+        self.assertNotRegex(JOBS.GO_CHECK, r"\$\{go_env[,^]")
+
     @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash Go check")
     def test_go_check_rejects_wrong_native_environment_and_failed_steps(self):
         stubs = r"""
@@ -184,16 +203,19 @@ pwsh() {
         native = "\n".join((r"C:\Go", r"C:\t\.go", r"C:\t\.go\build", r"C:\t\.go\pkg\mod", "local"))
         for reported, variables, failure, passes in (
             (version, native, "", True), (version + "\r", native.replace("\n", "\r\n") + "\r", "", True),
-            (version, native.lower(), "", True),
+            (version, native.lower(), "", True), (version, native.upper(), "", True),
             (version.replace("1.27.5", "1.27.50"), native, "", False),
             (version.replace("windows/amd64", "windows/arm64"), native, "", False),
             (version, native.replace(r"C:\Go", r"C:\unexpected\Go"), "", False),
+            (version, native.replace("\\.go\n", "\\other\n"), "", False),
             (version, native.replace(r"C:\t\.go\build", r"C:\unexpected\build"), "", False),
+            (version, native.replace(r"\pkg\mod", r"\pkg\*"), "", False),
             (version, native.replace("local", "auto"), "", False),
+            (version, native + "\nextra", "", False),
             *((version, native, step, False) for step in ("version", "env", "protection", "gofmt", "build", "test")),
         ):
             with self.subTest(reported=reported, variables=variables, failure=failure):
-                environment = dict(os.environ, GO_VERSION=reported, GO_ENV_REPORT=variables, FAIL_AT=failure, GOTOOLCHAIN="local",
+                environment = dict(os.environ, BASH_COMPAT="3.2", GO_VERSION=reported, GO_ENV_REPORT=variables, FAIL_AT=failure, GOTOOLCHAIN="local",
                                    GOPATH=r"C:\t\.go", GOCACHE=r"C:\t\.go\build", GOMODCACHE=r"C:\t\.go\pkg\mod")
                 result = subprocess.run(["bash", "-c", stubs + JOBS.GO_CHECK], cwd=self.root,
                                         capture_output=True, text=True, env=environment)

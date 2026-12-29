@@ -332,7 +332,18 @@ foreach ($directory in @('C:\Go', 'C:\Go\bin', 'C:\Go\src')) {
     try { $file.Dispose() } finally { [IO.File]::Delete($marker) }
     throw "Go install directory is writable: $directory"
 }
-Write-Output 'Go and gofmt resolve under C:\Go\bin; job writes are denied in Go, bin and src'
+foreach ($path in @('C:\Go\bin\go.exe', 'C:\Go\bin\gofmt.exe', 'C:\Go\pkg\tool\windows_amd64\compile.exe', 'C:\Go\src\fmt\print.go')) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Go install file is missing: $path" }
+    # Request a write handle without changing the existing file.
+    try { $file = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) }
+    catch {
+        if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { continue }
+        throw
+    }
+    $file.Dispose()
+    throw "Go install file is writable: $path"
+}
+Write-Output 'Go and gofmt resolve under C:\Go\bin; job writes to Go directories and files are denied'
 """
 GO_PROTECTION_CHECK = "pwsh -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(GO_PROTECTION_SCRIPT.encode("utf-16le")).decode("ascii")
 # Exercise the compiler and test runner without requiring any external modules.
@@ -344,11 +355,16 @@ printf '%s\n' "$go_version"
 test "${go_version%$'\r'}" = 'go version go1.27.5 windows/amd64' || exit 1
 go_env=$(go env GOROOT GOPATH GOCACHE GOMODCACHE GOTOOLCHAIN) || exit $?
 go_env=${go_env//$'\r'/}
-test "${go_env,,}" = 'c:\go
+# Scope case-insensitive matching to the report, including on Bash 3.2.
+(shopt -s nocasematch || exit $?
+case "$go_env" in
+'c:\go
 c:\t\.go
 c:\t\.go\build
 c:\t\.go\pkg\mod
-local' || { printf 'unexpected go env (GOROOT, GOPATH, GOCACHE, GOMODCACHE, GOTOOLCHAIN):\n%s\n' "$go_env" >&2; exit 1; }
+local') ;;
+*) printf 'unexpected go env (GOROOT, GOPATH, GOCACHE, GOMODCACHE, GOTOOLCHAIN):\n%s\n' "$go_env" >&2; exit 1 ;;
+esac) || exit $?
 
 probe=$(mktemp -d "$PWD/.motor-go.XXXXXX") || exit $?
 cd "$probe" || exit $?
