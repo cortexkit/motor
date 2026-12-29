@@ -183,6 +183,14 @@ class RecipeTests(unittest.TestCase):
                       (HERE / 'install.py').read_text())
         self.assertIn('"wasm-opt": ["wasm-opt", "--version"]', (HERE / 'install.py').read_text())
 
+    def test_pinned_go_installs_only_after_provider_layout_cleanup(self):
+        import inspect
+        self.assertIn('script/runner/go-toolchain.py', install.RUNNER_INPUTS)
+        main = inspect.getsource(install.main)
+        self.assertLess(main.index('base_layout = boat_base_layout()'), main.index('tools(manifest)'))
+        self.assertIn("run('/usr/bin/python3', str(ROOT / 'script/runner/go-toolchain.py'), '--install')",
+                      inspect.getsource(install.tools))
+
     def test_recipe_passes_exact_rustup_component_and_target_argv(self):
         manifest = json.loads(install.PARITY_PATH.read_text())
         with patch.object(install, 'run', return_value='') as run:

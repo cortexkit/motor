@@ -69,14 +69,13 @@ TOOL_HOME = Path("/home/ubuntu")
 # layout before the tool installers write under /usr/local, by one rule rather
 # than a list of the provider's trees: Ubuntu's skeleton directories stay and
 # become root's, and every other entry the sandbox account owns there is
-# removed. Boat's base carries toolchains the image never uses this way (Go,
-# rustup and Cargo trees, a Ruby install under include/, lib/ and bin/); the
-# build server has none of them, and jobs mount /usr read-only, so removing
-# them keeps them out of job view as on the build server. The runner, the
+# removed. Boat's base carries provider Go, Rust and Ruby toolchains that
+# jobs must not inherit. The recipe installs its pinned Go only after this
+# cleanup; it does not reuse any of the provider tree. The runner, the
 # endpoint and jobs take Rust from RUSTUP_HOME=/home/ubuntu/.rustup and
 # CARGO_HOME=/srv/build/cargo-home (jobs: /motor-home/cargo), and the
-# toolchain manifest names no Go or Ruby. An entry owned by any account other
-# than root or BOAT_BASE_UID refuses the build before anything changes. Root's
+# toolchain manifest names no Ruby. An entry owned by any account other than
+# root or BOAT_BASE_UID refuses the build before anything changes. Root's
 # own entries stay where they are, except inside a removed provider directory
 # or as a PATH symlink into one, so a remaining root-owned entry that is
 # unsafe fails the root-owned path check by name.
@@ -596,6 +595,7 @@ def tools(manifest, role="boat"):
             "/usr/bin/x86_64-w64-mingw32-" + name + "-win32")
     gnu_aliases(manifest)
     run('/usr/bin/python3', str(ROOT / 'script/runner/install-binaryen.py'), str(PARITY_PATH))
+    run('/usr/bin/python3', str(ROOT / 'script/runner/go-toolchain.py'), '--install')
     # Ubuntu 24.04's git is older than the build server's and behaves
     # differently; build the server's release ahead of it on PATH. The
     # anonymous ls-remote below then also exercises the build's https support.
