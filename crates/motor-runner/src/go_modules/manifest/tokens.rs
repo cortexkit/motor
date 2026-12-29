@@ -21,6 +21,56 @@ impl Token<'_> {
     }
 }
 
+// For dependency statement structure, a quoted word hides its contents. Scan
+// escape boundaries without decoding escapes in directives Go doesn't use.
+pub(super) fn raw_word<'a>(line: &mut &'a str) -> Result<Option<&'a str>, InputError> {
+    let text = line.trim_start_matches([' ', '\t', '\r']);
+    if text.is_empty() || text.starts_with("//") {
+        return Ok(None);
+    }
+    let end = match text.as_bytes()[0] {
+        b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' => 1,
+        quote @ (b'"' | b'`') => quoted_end(text, char::from(quote))?,
+        _ => {
+            let mut end = text.len();
+            for (index, ch) in text.char_indices() {
+                if ch == '/' && text[index..].starts_with("/*") {
+                    return Err(InputError::Syntax);
+                }
+                if matches!(
+                    ch,
+                    ' ' | '\t' | '\r' | '(' | ')' | '[' | ']' | '{' | '}' | ','
+                ) || ch == '/' && text[index..].starts_with("//")
+                {
+                    end = index;
+                    break;
+                }
+                if ch.is_control() || ch.is_whitespace() {
+                    return Err(InputError::Syntax);
+                }
+            }
+            end
+        }
+    };
+    let (word, rest) = text.split_at(end);
+    *line = rest;
+    Ok(Some(word))
+}
+
+fn quoted_end(text: &str, quote: char) -> Result<usize, InputError> {
+    let mut chars = text.char_indices();
+    chars.next();
+    while let Some((index, ch)) = chars.next() {
+        if ch == quote {
+            return Ok(index + 1);
+        }
+        if ch == '\\' && quote == '"' {
+            chars.next();
+        }
+    }
+    Err(InputError::Syntax)
+}
+
 pub(super) fn lex(mut line: &str) -> Result<Vec<Token<'_>>, InputError> {
     let mut tokens = Vec::new();
     loop {
