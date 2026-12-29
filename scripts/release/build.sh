@@ -70,7 +70,7 @@ esac
 # so its example writes the object file here.
 link=()
 if [[ -n "$suffix" ]]; then
-  cargo install cortexkit-windows-program-info --version =0.1.0 --locked \
+  cargo install cortexkit-windows-program-info --version =0.1.2 --locked \
     --example object --root target/program-info
   package=$(cargo pkgid -p motor-module)
   target/program-info/bin/object ck-motor "Remote Builds" "${package##*[#@]}" "${target%%-*}" \
