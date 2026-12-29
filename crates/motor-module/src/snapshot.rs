@@ -730,12 +730,7 @@ struct CaptureChange {
 
 impl CaptureChange {
     fn refusal_detail(&self) -> String {
-        let path: String = if self.path.as_os_str().is_empty() {
-            ".".into()
-        } else {
-            // Keep a path containing a newline from splitting the refusal detail.
-            self.path.to_string_lossy().escape_debug().collect()
-        };
+        let path = refusal_path(&self.path);
         let mut detail = format!("{CHECKOUT_CHANGED}: {} {path}", self.kind.as_str());
         let mut end = detail.len().min(REFUSAL_DETAIL_MAX_BYTES);
         while !detail.is_char_boundary(end) {
@@ -743,6 +738,15 @@ impl CaptureChange {
         }
         detail.truncate(end);
         detail
+    }
+}
+
+fn refusal_path(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        // Keep a path containing a newline from splitting the refusal detail.
+        path.to_string_lossy().escape_debug().collect()
     }
 }
 
@@ -1662,7 +1666,7 @@ impl Snapshots {
             })
             .check(hash.clone())?;
         let mut git_dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for checkout in std::iter::once(&main).chain(&snapshots) {
+        for (index, checkout) in std::iter::once(&main).chain(&snapshots).enumerate() {
             let sources =
                 lockfile_sources(checkout.git_dir(), &checkout.commit).map_err(|error| {
                     Failure {
@@ -1673,10 +1677,10 @@ impl Snapshots {
                         ),
                     }
                 })?;
-            if let Some(check) = sources.local_source_refusal {
+            if let Some(refusal) = sources.local_source_refusal {
                 return Err(Failure {
                     tree_hash: hash,
-                    check,
+                    check: refusal.detail(index, &checkout.path),
                 });
             }
             for (url, commits) in sources.commits_by_url {
@@ -2016,10 +2020,66 @@ pub(crate) fn valid_dependency_commit(commit: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct LockfileSources {
     pub(crate) commits_by_url: BTreeMap<String, Vec<String>>,
-    local_source_refusal: Option<String>,
+    local_source_refusal: Option<LocalGitSource>,
+}
+
+struct LocalGitSource {
+    package: String,
+    lockfile: PathBuf,
+}
+
+impl LocalGitSource {
+    fn detail(&self, index: usize, checkout: &Path) -> String {
+        const PREFIX: &str = "git dependency ";
+        const ADVICE: &str = " uses a local file:// source, which a remote build cannot reach; use an https:// or ssh:// git URL, or a path dependency. Found in ";
+        const LOCKFILE: &str = ", lockfile ";
+        // Hosted terminals can prefix this detail with a placement label and a refusal code.
+        const DETAIL_MAX: usize = REFUSAL_DETAIL_MAX_BYTES - 64;
+
+        let kind = if index == 0 {
+            "main checkout".into()
+        } else {
+            format!("sibling checkout #{index}")
+        };
+        let label_max =
+            (DETAIL_MAX - PREFIX.len() - ADVICE.len() - kind.len() - 1 - LOCKFILE.len()) / 4;
+        // The detail is also logged. Identify the checkout by its basename and
+        // position in the request, without including its absolute path.
+        let name = refusal_path(
+            checkout
+                .file_name()
+                .map(Path::new)
+                .unwrap_or(Path::new(".")),
+        );
+        let name = shorten_refusal_part(name, label_max, "…");
+        let package = shorten_refusal_part(self.package.escape_debug().collect(), label_max, "…");
+        let detail = format!("{PREFIX}{package}{ADVICE}{kind} {name}{LOCKFILE}");
+        let lockfile = shorten_refusal_part(
+            refusal_path(&self.lockfile),
+            DETAIL_MAX - detail.len(),
+            if cfg!(windows) {
+                r"…\\Cargo.lock"
+            } else {
+                "…/Cargo.lock"
+            },
+        );
+        detail + &lockfile
+    }
+}
+
+fn shorten_refusal_part(mut text: String, max_bytes: usize, suffix: &str) -> String {
+    if text.len() > max_bytes {
+        text.truncate(text.floor_char_boundary(max_bytes - suffix.len()));
+        text.push_str(suffix);
+    }
+    text
 }
 
 pub(crate) fn parse_lockfile(lock: &str) -> io::Result<LockfileSources> {
+    parse_lockfile_at(lock, Path::new("Cargo.lock"))
+}
+
+fn parse_lockfile_at(lock: &str, path: &Path) -> io::Result<LockfileSources> {
     let lock: toml::Value = toml::from_str(lock).map_err(io::Error::other)?;
     let mut sources = LockfileSources::default();
     for package in lock
@@ -2035,29 +2095,32 @@ pub(crate) fn parse_lockfile(lock: &str) -> io::Result<LockfileSources> {
         else {
             continue;
         };
-        if source
+        let local = source
             .split_once(':')
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
-        {
-            sources.local_source_refusal.get_or_insert_with(|| {
-                let name = package
-                    .get("name")
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or("<unnamed>");
-                let url = source.split(['?', '#']).next().unwrap();
-                format!(
-                    "git dependency {} uses a local file:// source, which a remote build cannot reach; use an https:// or ssh:// git URL, or a path dependency. Source: {}",
-                    name.escape_debug(),
-                    url.escape_debug(),
-                )
-            });
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+        if local {
+            sources
+                .local_source_refusal
+                .get_or_insert_with(|| LocalGitSource {
+                    package: package
+                        .get("name")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or("<unnamed>")
+                        .into(),
+                    lockfile: path.into(),
+                });
         }
+        // The local-source refusal already explains the problem without logging the URL.
         let Some((url, commit)) = source.rsplit_once('#') else {
-            tracing::warn!(source, "git dependency has no locked commit");
+            if !local {
+                tracing::warn!(source, "git dependency has no locked commit");
+            }
             continue;
         };
         if !valid_dependency_commit(commit) {
-            tracing::warn!(source, "git dependency has an invalid locked commit");
+            if !local {
+                tracing::warn!(source, "git dependency has an invalid locked commit");
+            }
             continue;
         }
         let url = url.split('?').next().unwrap();
@@ -2117,7 +2180,7 @@ pub(crate) fn lockfile_sources(path: &Path, commit: &str) -> io::Result<Lockfile
         // Read by blob ID so a lockfile in a non-UTF-8 directory needs no path conversion.
         let object = std::str::from_utf8(object).map_err(io::Error::other)?;
         let content = git(path, &["cat-file", "blob", object])?;
-        match parse_lockfile(&content) {
+        match parse_lockfile_at(&content, &lock) {
             Ok(nested) => {
                 sources.local_source_refusal =
                     sources.local_source_refusal.or(nested.local_source_refusal);
@@ -3836,6 +3899,55 @@ mod tests {
             })
             .collect();
         assert_eq!(serde_json::Value::from(found), vectors["sources"]);
+    }
+
+    #[test]
+    fn local_git_dependency_detail_bounds_paths_and_does_not_log_the_source() {
+        let captured = crate::logging::Captured::default();
+        let _guard = crate::logging::scoped(captured.clone());
+        let url = "file://fixture:private-token@localhost/private-source/dep";
+        let lockfile = Path::new("nested\n\u{1b}")
+            .join("é".repeat(REFUSAL_DETAIL_MAX_BYTES))
+            .join("Cargo.lock");
+        let mut content = String::new();
+        for source in [
+            format!("{url}?token=private-query"),
+            format!("{url}#invalid-private-commit"),
+            "https://example.invalid/unlocked".into(),
+        ] {
+            content.push_str(&format!(
+                "[[package]]\nname='dependency'\nversion='0.1.0'\nsource='git+{source}'\n"
+            ));
+        }
+        let detail = parse_lockfile_at(&content, &lockfile)
+            .unwrap()
+            .local_source_refusal
+            .unwrap()
+            .detail(2, Path::new("hidden-parent").join("repo\tname").as_path());
+        assert!(detail.len() <= REFUSAL_DETAIL_MAX_BYTES, "{detail}");
+        assert!(
+            detail.contains(r"sibling checkout #2 repo\tname"),
+            "{detail}"
+        );
+        assert!(detail.contains(r"nested\n\u{1b}"), "{detail}");
+        assert!(detail.contains("Cargo.lock"), "{detail}");
+        assert!(
+            detail.contains("use an https:// or ssh:// git URL, or a path dependency."),
+            "{detail}"
+        );
+        assert!(!detail.chars().any(char::is_control), "{detail:?}");
+        let logs = captured.text();
+        assert!(logs.contains("https://example.invalid/unlocked"), "{logs}");
+        for forbidden in [
+            "hidden-parent",
+            "private-token",
+            "/private-source/dep",
+            "private-query",
+            "invalid-private-commit",
+        ] {
+            assert!(!detail.contains(forbidden), "{detail}");
+            assert!(!logs.contains(forbidden), "{logs}");
+        }
     }
 
     // macOS refuses file names that are not UTF-8, and Windows has none.

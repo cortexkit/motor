@@ -32,15 +32,6 @@ async fn local_git_dependency_refuses_before_requesting_a_lease() {
 
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
-    // Names must not match values from the test process's environment (CI sets
-    // owner and repository variables), which refusal details redact.
-    let url = "file:///caller/repos/shared-crates";
-    let commit = "a".repeat(40);
-    std::fs::write(
-        repo.join("Cargo.lock"),
-        format!("version=4\n[[package]]\nname='local-trust-kit'\nversion='0.1.0'\nsource='git+{url}?rev={commit}#{commit}'\n"),
-    )
-    .unwrap();
     let mut config = h.config();
     config.network_routing = true;
     let motor = crate::hosted_salt::tests::motor(
@@ -50,13 +41,97 @@ async fn local_git_dependency_refuses_before_requesting_a_lease() {
     )
     .unwrap();
 
-    let request = Harness::request(&repo).with_network(Network::Outbound);
+    for lock in [nested_lockfile(), PathBuf::from("Cargo.lock")] {
+        write_lockfile(&repo, &lock, true);
+        let request = Harness::request(&repo).with_network(Network::Outbound);
+        let (_, terminal) = records(motor.run(request).unwrap()).await;
+        assert_local_git_refusal(&terminal, "main checkout repo", &lock, &[&repo]);
+        std::fs::remove_file(repo.join(lock)).unwrap();
+    }
+    assert_no_remote_requests(&h);
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn local_git_dependency_identifies_the_sibling_with_the_nested_lockfile() {
+    use crate::hosted::{
+        boat_tests::{committed_repo, records},
+        tests::harness::{Behavior, Harness, NoSsh},
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let (_first_scratch, first) = committed_repo();
+    let (_second_scratch, second) = committed_repo();
+    assert_ne!(first, second);
+    assert_eq!(first.file_name(), second.file_name());
+    let lock = nested_lockfile();
+    write_lockfile(&repo, &lock, false);
+    write_lockfile(&first, &lock, false);
+    write_lockfile(&second, &lock, true);
+    let motor = crate::hosted_salt::tests::motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+
+    let request = Harness::request(&repo).with_siblings(vec![
+        first.to_str().unwrap().into(),
+        second.to_str().unwrap().into(),
+    ]);
     let (_, terminal) = records(motor.run(request).unwrap()).await;
+    assert_local_git_refusal(
+        &terminal,
+        "sibling checkout #2 repo",
+        &lock,
+        &[&repo, &first, &second],
+    );
+    assert_no_remote_requests(&h);
+    motor.close().await;
+}
+
+fn nested_lockfile() -> PathBuf {
+    Path::new("fixtures").join("local-build").join("Cargo.lock")
+}
+
+const LOCAL_DEPENDENCY_URL: &str =
+    "file://private-user:private-token@localhost/private-checkout/dep-secret.git";
+
+fn write_lockfile(repo: &Path, lock: &Path, local: bool) {
+    if lock != Path::new("Cargo.lock") {
+        std::fs::create_dir_all(repo.join(lock.parent().unwrap())).unwrap();
+        std::fs::write(
+            repo.join(lock.with_file_name("Cargo.toml")),
+            "[workspace]\n",
+        )
+        .unwrap();
+    }
+    let mut content = "version=4\n".to_owned();
+    if local {
+        let commit = "a".repeat(40);
+        content.push_str(&format!(
+            "[[package]]\nname=\"local-trust-kit\\t\\u001B\"\nversion='0.1.0'\nsource='git+{LOCAL_DEPENDENCY_URL}?rev=hidden-revision#{commit}'\n"
+        ));
+    }
+    std::fs::write(repo.join(lock), content).unwrap();
+}
+
+fn assert_no_remote_requests(h: &crate::hosted::tests::harness::Harness) {
     assert!(
         h.lease_bodies.lock().unwrap().is_empty(),
         "requested a lease"
     );
     assert!(h.frames.lock().unwrap().is_empty(), "contacted the runner");
+}
+
+fn assert_local_git_refusal(
+    terminal: &TerminalRecord,
+    checkout: &str,
+    lock: &Path,
+    repos: &[&Path],
+) {
     assert_eq!(
         terminal.outcome,
         Outcome::RefusedBeforeStart {
@@ -67,16 +142,38 @@ async fn local_git_dependency_refuses_before_requesting_a_lease() {
     let detail = terminal
         .refusal_detail()
         .expect("dependency refusal detail");
+    let lock: String = lock.to_string_lossy().escape_debug().collect();
     for expected in [
         "local-trust-kit",
-        url,
+        checkout,
+        &lock,
         "https://",
         "ssh://",
         "path dependency",
     ] {
         assert!(detail.contains(expected), "missing {expected} in {detail}");
     }
-    motor.close().await;
+    for forbidden in [
+        LOCAL_DEPENDENCY_URL,
+        "private-user",
+        "private-token",
+        "/private-checkout/dep-secret.git",
+        "hidden-revision",
+    ] {
+        assert!(
+            !detail.contains(forbidden),
+            "leaked {forbidden} in {detail}"
+        );
+    }
+    for repo in repos {
+        let parent = repo.parent().unwrap().to_str().unwrap();
+        let escaped: String = parent.escape_debug().collect();
+        assert!(
+            !detail.contains(parent) && !detail.contains(&escaped),
+            "{detail}"
+        );
+    }
+    assert!(!detail.chars().any(char::is_control), "{detail:?}");
 }
 
 #[tokio::test]
