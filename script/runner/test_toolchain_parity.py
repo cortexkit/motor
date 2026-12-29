@@ -82,6 +82,13 @@ class ModulePageTests(unittest.TestCase):
         self.assertEqual(self.linux_list['rust_default'].split('-', 1)[0],
                          self.macos_list['rust_default'].split('-', 1)[0])
 
+    def test_go_version_matches_the_job_images(self):
+        version = self.linux_list['windows_tools']['go']['version']
+        self.assertEqual(self.linux_list['tools']['go']['version'],
+                         f'go version go{version} linux/amd64')
+        self.assertIn(version, self.lines['Go'])
+        self.assertIn(f'Go {version}', self.macos)
+
     def test_tool_versions_are_the_installed_ones(self):
         tools = self.linux_list['tools']
         crates = {crate['crate']: crate['version'] for crate in self.linux_list['cargo_installs']

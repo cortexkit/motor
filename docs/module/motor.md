@@ -100,13 +100,14 @@ A build can't install programs on the server: there is no `sudo` and no `apt`, a
 On Linux:
 
 - **Rust:** 1.91.0, 1.92.0, 1.96.0, 1.99.0, 1.99.1 and 1.100.0, which is the default, and `stable`, which is 1.99.0. 1.92.0 and `stable` have no Clippy and no rustfmt. Also cargo-nextest 0.9.152, wasm-bindgen 0.2.126, worker-build 0.8.7 and wasm-opt.
+- **Go:** 1.27.5, including `gofmt`.
 - **JavaScript:** Node.js 24.21.0, npm 11.19.0, pnpm 11.1.2 and Bun 1.4.4.
 - **C and C++:** GCC, Clang, LLD, CMake, GDB, pkg-config, musl and MinGW-w64 for Windows programs.
 - **Android:** OpenJDK 21, the Android SDK with platform 37.2 and build tools 37.0.0, and NDK 29.0.14206865. Overflow machines have none of these; see [Linux](#linux).
 - **Libraries with headers:** among others `libssl-dev`, `libsqlite3-dev`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libwayland-dev`, `libfontconfig-dev`, `libasound2-dev`, `libncurses-dev`, `libxml2-dev`, `liblzma-dev` and `libuv1-dev`.
 - **Others:** Git, Python 3, `ripgrep`, `rsync`, `curl`, `wget`, `zip`, `unzip`, `zstd`, `sqlite3`, `strace` and `xvfb`.
 
-On Windows: Rust 1.99.0, which is the default and `stable`, and 1.100.0. On macOS: the same Rust versions as on Linux.
+On Windows: Rust 1.99.0, which is the default and `stable`, and 1.100.0. On macOS: the same Rust versions as on Linux. Both systems include Go 1.27.5 and `gofmt`.
 
 If your project has a `rust-toolchain.toml`, write one of these versions there, with all three numbers:
 
@@ -118,6 +119,19 @@ channel = "1.100.0"
 `1.100` without the last number, `nightly` or a target that isn't installed can't be used: the build tries to download it and fails.
 
 If a Linux build needs a tool of your own, run it with network access, unpack the tool below `target/` and call it by its path. `target/` stays with the checkout for the next builds. For something that only this build needs, `$TMPDIR` does as well.
+
+### Go projects
+
+Run the usual commands from the module directory:
+
+```sh
+ck motor run -- go build ./...
+ck motor run -- go test ./...
+```
+
+The build uses the installed compiler (`GOTOOLCHAIN=local`). If `go.mod` or `go.work` requires a newer version, Go reports that requirement instead of downloading a compiler.
+
+Go keeps compiled packages and downloaded modules under `target/.go` on the build machine. Another build can reuse them if it gets the same checkout copy. A different machine or a cleared build folder can start with an empty cache. To see the paths in a build, run `go env GOCACHE GOMODCACHE`.
 
 ### JavaScript projects
 
