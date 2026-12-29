@@ -128,6 +128,7 @@ async fn human_help_version_and_settings_succeed_with_a_closed_reader() {
     for args in [
         &[][..],
         &["run", "--help"],
+        &["doctor", "--help"],
         &["--version"],
         &["--check-settings", "settings.jsonc"],
     ] {
