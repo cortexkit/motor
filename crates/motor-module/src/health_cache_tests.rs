@@ -207,22 +207,23 @@ fn account_summary_excludes_claims_and_distinguishes_auth_from_connection() {
         ("ok", Some(204), "signed in", "ok"),
         ("ok", Some(302), "signed in", "unavailable"),
         ("ok", Some(400), "signed in", "unavailable"),
-        (
-            "ok",
-            Some(403),
-            "not signed in; sign in with ck",
-            "unavailable",
-        ),
+        ("ok", Some(403), "not confirmed", "unavailable"),
         ("ok", Some(503), "signed in", "unavailable"),
         ("ok", None, "signed in", "unavailable"),
         (
             "transient",
             None,
-            "not confirmed; retry sign-in",
+            "not confirmed; Remote Builds will check again",
             "unavailable",
         ),
         (
             "not_found",
+            None,
+            "not checked; Remote Builds lacks permission to use the account",
+            "unavailable",
+        ),
+        (
+            "auth_required",
             None,
             "not signed in; sign in with ck",
             "unavailable",
@@ -405,7 +406,12 @@ fn an_unanswered_first_check_asks_nobody_to_sign_in() {
         &cache,
         start + window - Duration::from_secs(1)
     ));
-    assert!(asks_for_sign_in(&cache, start + window));
+    assert!(!asks_for_sign_in(&cache, start + window));
+    assert!(cache
+        .report(start + window)
+        .detail
+        .unwrap()
+        .contains("sign-in: not confirmed"));
     // A definite answer counts at once.
     cache.update(Some(true), start);
     cache.account =
@@ -532,19 +538,27 @@ fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
             "sign_in",
         ),
         (
-            "no sign-in yet",
+            "the vault refused the program before checking sign-in",
             checked("not_found", None, None),
             ok,
-            signed_out,
-            "sign_in_required",
+            "Remote Builds doesn't have permission to use your CortexKit account. Check the Remote Builds installation.",
+            "account_permission_missing",
+            "permission",
+        ),
+        (
+            "broker refusal does not establish sign-out",
+            checked("ok", Some(403), None),
+            ok,
+            no_check,
+            "sign_in_unconfirmed",
             "sign_in",
         ),
         (
-            "sign-in refused",
-            checked("ok", Some(403), None),
+            "invalid account reply",
+            checked("invalid", None, None),
             ok,
-            signed_out,
-            "sign_in_required",
+            no_check,
+            "sign_in_unconfirmed",
             "sign_in",
         ),
         (

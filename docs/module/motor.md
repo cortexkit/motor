@@ -690,7 +690,9 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **"This account isn't enabled for Remote Builds".** The client is installed, but this account has no server access. Reinstalling the client won't change that. If you have another account with access, use `ck account login` to switch.
 
-**"Builds need a CortexKit account", or `hosted_account_not_found`.** Check `ck account status` first. If you are signed out, run `ck account login`. If you are already signed in, the CortexKit credential vault may not recognize Remote Builds as a program allowed to use your account. Check `ck health motor` and the installed version before changing accounts.
+**"Builds need a CortexKit account", or `hosted_account_auth_required`.** Sign in with `ck account login`.
+
+**`hosted_account_not_found`.** Remote Builds does not have permission to use your account. The vault checks this permission before it checks whether you are signed in. Signing in again does not grant permission. Check that you installed the official Remote Builds package, then run `ck health motor`.
 
 **"the vault is locked since this computer started", or `hosted_vault_locked`.** Your sign-in is fine. On a computer without an open keyring, the vault that keeps it has a password, which somebody has to type after each restart. Run `ck auth unlock`. Builds that already wait in line go on then. See [On a server, from cron](#on-a-server-from-cron).
 
@@ -720,7 +722,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`result not fetched yet`.** The build has ended or should have, but its server turns your computer away for now, for example just after the server itself restarted. Don't start the build again: Remote Builds keeps asking, and calls the result lost only if the server still refuses after at least an hour. You can close the window meanwhile and get the result later with `ck motor attach JOB_ID`.
 
-**`snapshot_failed`.** The snapshot couldn't be captured, most often because untracked files total more than 2 GiB. The refusal names the largest files. Add build output and other large files to `.gitignore`, or delete them.
+**`snapshot_failed`.** If the branch has no commits, make a first commit in the checkout named in the message. This can be a sibling project. If untracked files total more than 2 GiB, the refusal names the largest files. Exclude build output with `.gitignore`.
 
 **Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. Spaces and letters such as `ü` are fine, but a Linux job can't run in a folder whose path has a colon, a quotation mark, an apostrophe or a backslash. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).
 

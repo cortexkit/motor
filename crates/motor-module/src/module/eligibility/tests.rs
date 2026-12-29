@@ -255,6 +255,7 @@ async fn a_vault_that_never_recognises_the_module_gives_the_refusal_after_the_wi
     .await;
     assert_eq!(eligibility_answer(&handler)["eligible"], Value::Null);
     let text = health_text(&handler).await;
-    assert!(text.contains("not signed in; sign in with ck"), "{text}");
+    assert!(text.contains("Remote Builds lacks permission"), "{text}");
+    assert!(!text.contains("sign in with ck"), "{text}");
     handler.shutdown().await;
 }

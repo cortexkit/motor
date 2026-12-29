@@ -48,6 +48,30 @@ async fn hosted_check_maps_vault_refusals_exactly_without_private_text() {
 }
 
 #[tokio::test]
+async fn identity_change_keeps_the_reason_the_account_disappeared() {
+    for (first, second) in [
+        ("auth_required", "not_found"),
+        ("not_found", "auth_required"),
+    ] {
+        let vault = FakeVault::new(vec![
+            Ok(account_token("account")),
+            Ok(refusal(first)),
+            Ok(refusal(second)),
+        ]);
+        let tokens = vault.client();
+        assert!(tokens.fetch(true).await.1.is_ok());
+        for expected in [first, second] {
+            assert!(tokens.fetch(true).await.1.is_err());
+            let result = sample(Some(&tokens), &crate::Config::default(), false).await;
+            assert_eq!(result.check.status, expected);
+            assert!(result.eligible.is_none());
+            assert!(result.check.claims.is_none());
+        }
+        assert_eq!(vault.requests.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
     let logs = crate::logging::Captured::default();
     let _guard = crate::logging::scoped(logs.clone());

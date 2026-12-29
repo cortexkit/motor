@@ -900,6 +900,12 @@ impl Error {
                 }
             };
             format!("{}: {detail}", self.code())
+        } else if self == Self::AccountNotFound {
+            format!(
+                "{}: {}",
+                self.code(),
+                crate::causes::ACCOUNT_PERMISSION_MESSAGE
+            )
         } else if self == Self::AccountAuthRequired {
             format!("{}: a person must run `ck account login`", self.code())
         } else if self == Self::ClientTooOld {

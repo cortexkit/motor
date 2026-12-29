@@ -25,6 +25,12 @@ pub(crate) const ACCOUNT_NOT_ENABLED: Reason = Reason::new(
     Group::PERMISSION,
     "The current account does not have access to Remote Builds. Sign in with an account that does.",
 );
+pub(crate) const ACCOUNT_PERMISSION_MESSAGE: &str = "Remote Builds doesn't have permission to use your CortexKit account. Check the Remote Builds installation.";
+pub(crate) const ACCOUNT_PERMISSION_MISSING: Reason = Reason::new(
+    "account_permission_missing",
+    Group::PERMISSION,
+    ACCOUNT_PERMISSION_MESSAGE,
+);
 pub(crate) const ACCOUNT_UNAVAILABLE: Reason = Reason::new(
     "account_unavailable", Group::CONNECTION,
     "The account service could not provide a sign-in. Check the connection while Remote Builds tries again.",
@@ -101,6 +107,7 @@ pub fn list() -> CauseList {
     let mut list = CauseList::new("motor");
     for reason in [
         ACCOUNT_NOT_ENABLED,
+        ACCOUNT_PERMISSION_MISSING,
         ACCOUNT_UNAVAILABLE,
         BUILD_SERVICE_UNAVAILABLE,
         CHECKING_SIGN_IN,

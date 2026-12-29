@@ -145,7 +145,8 @@ async fn check_with_probe(
     let mut changes = tokens.subscribe_identity();
     let observed = changes.borrow().clone();
     if !refresh && observed.account.is_none() {
-        return Sample::refused(observed, Error::AccountNotFound);
+        let reason = observed.refusal.unwrap_or(Error::AccountInvalid);
+        return Sample::refused(observed, reason);
     }
     let (mut identity, bearer) = tokens.fetch_ready(refresh).await;
     let mut token = match bearer {

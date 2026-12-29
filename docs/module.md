@@ -607,7 +607,12 @@ account health check and eligibility. New and resumed jobs wait within their
 queue-wait budget and can be cancelled meanwhile. After the 30 seconds, or once
 the vault has handed out a token, a refused token is final. The placement key has
 its own connection, so it keeps its 30 seconds until it has been read once. An
-account that isn't signed in is reported at once. Tests:
+account that isn't signed in is reported at once. The vault checks the program's
+permission before checking sign-in. A final `not_found` reports missing permission
+(`hosted_account_not_found`), not a signed-out user. Only `auth_required` asks
+the user to sign in. Tests:
+`identity_change_keeps_the_reason_the_account_disappeared`,
+`every_state_without_builds_has_a_sentence_and_keeps_its_status`,
 `a_run_waits_until_the_vault_recognises_the_module`,
 `a_run_is_refused_when_the_vault_still_refuses_after_the_window`,
 `a_resumed_job_waits_until_the_vault_recognises_the_module`,

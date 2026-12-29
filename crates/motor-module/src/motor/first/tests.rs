@@ -91,6 +91,18 @@ async fn the_broker_gets_the_queue_key_and_its_count_comes_back() {
     assert!(rig.motor.storage.job(id).unwrap().went_first);
 }
 
+#[test]
+fn missing_permission_does_not_ask_for_another_login() {
+    let id = ID.parse().unwrap();
+    let refused = broker_refusal(
+        id,
+        FirstError::SignIn(crate::hosted::Error::AccountNotFound),
+    );
+    assert_eq!(refused.code, "motor_first_sign_in");
+    assert_eq!(refused.message, crate::causes::ACCOUNT_PERMISSION_MESSAGE);
+    assert!(!refused.message.contains("ck account login"));
+}
+
 #[tokio::test]
 async fn every_broker_refusal_is_one_plain_sentence() {
     let rig = Rig::new().await;

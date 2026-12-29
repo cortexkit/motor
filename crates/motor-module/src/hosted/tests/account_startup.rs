@@ -82,7 +82,7 @@ async fn a_run_is_refused_when_the_vault_still_refuses_after_the_window() {
     let waits = [1, 2, 4, 8, 8, 8].map(|seconds| (TOKEN_WAIT, seconds));
     let terminal = run(&motor, &repo, &waits).await;
     assert_eq!(terminal.outcome, refused);
-    assert_eq!(terminal.refusal_detail(), Some("hosted_account_not_found"));
+    assert_eq!(terminal.refusal_detail(), Some("hosted_account_not_found: Remote Builds doesn't have permission to use your CortexKit account. Check the Remote Builds installation."));
 
     let (scratch, repo) = committed_repo();
     let vault = FakeVault::new(vec![]);

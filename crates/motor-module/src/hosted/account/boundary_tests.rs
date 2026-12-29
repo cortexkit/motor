@@ -28,7 +28,7 @@ async fn hosted_account_refusals_are_typed_no_run_and_keep_retry_delay() {
             RefusalReason::RunnerAuthenticationFailed,
             "hosted_account_not_found",
             None,
-            "hosted_account_not_found",
+            "hosted_account_not_found: Remote Builds doesn't have permission to use your CortexKit account. Check the Remote Builds installation.",
         ),
         (
             refusal("auth_required"),

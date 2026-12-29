@@ -137,6 +137,10 @@ fn broker_refusal(id: Uuid, error: FirstError) -> Refusal {
             "motor_first_sign_in",
             "the build broker needs a signed-in account; run `ck account login`",
         ),
+        FirstError::SignIn(crate::hosted::Error::AccountNotFound) => refusal(
+            "motor_first_sign_in",
+            crate::causes::ACCOUNT_PERMISSION_MESSAGE,
+        ),
         FirstError::SignIn(error) => refusal(
             "motor_first_sign_in",
             format!("signing in to the build broker failed ({})", error.code()),

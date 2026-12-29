@@ -57,6 +57,9 @@ struct LastTransient {
 pub(crate) struct AccountIdentity {
     pub(crate) revision: u64,
     pub(crate) account: Option<Arc<str>>,
+    // A job can clear the identity before the health sampler runs. Preserve
+    // the refusal so that the sampler need not ask for a second token.
+    pub(super) refusal: Option<Error>,
 }
 impl AccountTokens {
     pub fn new(connection: PathBuf, module_id: String) -> Self {
@@ -177,7 +180,7 @@ impl AccountTokens {
         let bearer = match token {
             Ok(token) => {
                 *self.starting.lock().unwrap() = None;
-                self.observe_account(Some(&token.account));
+                self.observe_account(Ok(&token.account));
                 let bearer = token.jwt.clone();
                 *cached = Some(token);
                 Ok(bearer)
@@ -190,7 +193,7 @@ impl AccountTokens {
             }
             Err(error) => {
                 if matches!(error, Error::AccountNotFound | Error::AccountAuthRequired) {
-                    self.observe_account(None);
+                    self.observe_account(Err(error));
                 }
                 Err(error)
             }
@@ -203,12 +206,15 @@ impl AccountTokens {
         (self.identity.borrow().clone(), bearer)
     }
 
-    fn observe_account(&self, account: Option<&str>) {
+    fn observe_account(&self, observation: Result<&str, Error>) {
+        let account = observation.ok();
+        let refusal = observation.err();
         self.identity.send_if_modified(|identity| {
-            if identity.account.as_deref() == account {
+            if identity.account.as_deref() == account && identity.refusal == refusal {
                 return false;
             }
             identity.account = account.map(Arc::from);
+            identity.refusal = refusal;
             // A -> B -> A must still invalidate a reply from the first A.
             identity.revision += 1;
             true

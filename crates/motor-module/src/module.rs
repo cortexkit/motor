@@ -2270,7 +2270,7 @@ mod health_tests {
         );
         assert_eq!(
             report.metrics.unwrap()["connection"]["sign_in"],
-            "not confirmed; retry sign-in"
+            "not confirmed; Remote Builds will check again"
         );
         handler.shutdown().await;
     }

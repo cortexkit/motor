@@ -1978,6 +1978,14 @@ fn settle_named(
     let message = match (&terminal.killed, &terminal.outcome) {
         // The first thing a new user meets: what to do comes before the codes.
         (_, Outcome::RefusedBeforeStart { .. })
+            if detail.and_then(|s| s.split(':').next()) == Some("hosted_account_not_found") =>
+        {
+            Some(format!(
+                "refused before start: {} (hosted_account_not_found, job_id={id})",
+                crate::causes::ACCOUNT_PERMISSION_MESSAGE
+            ))
+        }
+        (_, Outcome::RefusedBeforeStart { .. })
             if detail.is_some_and(|detail| detail.starts_with("hosted_account_auth_required")) =>
         {
             Some(format!(
@@ -3905,6 +3913,10 @@ mod tests {
                     crate::hosted::Error::AccountAuthRequired.detail(),
                 ),
                 format!("ck motor run: refused before start: builds need a CortexKit account. Sign in with `ck account login`, then start the job again (hosted_account_auth_required, job_id={id})\n"),
+            ),
+            (
+                refused.clone().with_refusal_detail(crate::hosted::Error::AccountNotFound.detail()),
+                format!("ck motor run: refused before start: Remote Builds doesn't have permission to use your CortexKit account. Check the Remote Builds installation. (hosted_account_not_found, job_id={id})\n"),
             ),
             (
                 refused.with_refusal_detail("runner_sign_grant_refused"),

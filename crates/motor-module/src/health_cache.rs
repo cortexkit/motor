@@ -46,8 +46,9 @@ pub(crate) fn availability(status: &str, reason: Option<&str>) -> Value {
 const VAULT_LOCKED: &str =
     "not confirmed; the vault is locked since this computer started; run `ck auth unlock`";
 const NOT_SIGNED_IN: &str = "not signed in; sign in with ck";
-const NOT_CONFIRMED: &str = "not confirmed; sign in with ck";
-const RETRY_SIGN_IN: &str = "not confirmed; retry sign-in";
+const NOT_CONFIRMED: &str = "not confirmed";
+const PERMISSION_MISSING: &str = "not checked; Remote Builds lacks permission to use the account";
+const CHECK_RETRY: &str = "not confirmed; Remote Builds will check again";
 
 /// Why no build can start now: for a platform in the operator's detail, and the one
 /// sentence that `ck health` and the app show instead of "Running normally". The
@@ -80,6 +81,11 @@ const SIGNED_OUT: Hindrance = Hindrance {
     translation: causes::SIGN_IN_REQUIRED,
     reason: "sign in with ck, then retry",
     summary: "Builds need a CortexKit account. Sign in with `ck account login`",
+};
+const NO_PERMISSION: Hindrance = Hindrance {
+    translation: causes::ACCOUNT_PERMISSION_MISSING,
+    reason: "Remote Builds lacks permission to use the account; check the installation",
+    summary: causes::ACCOUNT_PERMISSION_MESSAGE,
 };
 const NO_ACCOUNT_SERVICE: Hindrance = Hindrance {
     translation: causes::ACCOUNT_UNAVAILABLE,
@@ -124,9 +130,12 @@ pub(crate) fn account_health(check: crate::hosted::check::Check, enabled: Option
             // The account gave a token.
             CLIENT_TOO_OLD | CLOCK_IS_BEHIND => "signed in",
             "ok" if !refused => "signed in",
-            "transient" => RETRY_SIGN_IN,
+            "transient" => CHECK_RETRY,
             "vault_locked" => VAULT_LOCKED,
-            _ => NOT_SIGNED_IN,
+            // Permission is checked before the vault looks for a sign-in.
+            "not_found" => PERMISSION_MISSING,
+            "auth_required" => NOT_SIGNED_IN,
+            _ => NOT_CONFIRMED,
         },
         "broker": if accepted { "ok" } else { "unavailable" },
         "enabled": enabled,
@@ -200,13 +209,14 @@ impl HealthCache {
         } else {
             match connection["sign_in"].as_str() {
                 Some(VAULT_LOCKED) => Some(LOCKED),
-                Some(RETRY_SIGN_IN) => Some(NO_ACCOUNT_SERVICE),
-                Some(NOT_CONFIRMED) => Some(NO_CHECK),
+                Some(CHECK_RETRY) => Some(NO_ACCOUNT_SERVICE),
+                Some(PERMISSION_MISSING) => Some(NO_PERMISSION),
+                Some(NOT_SIGNED_IN) => Some(SIGNED_OUT),
                 Some("signed in") if connection["broker"] != "ok" => Some(NO_BROKER),
                 Some("signed in") => account
                     .filter(|account| account["enabled"] == false)
                     .map(|_| NOT_ENABLED),
-                _ => Some(SIGNED_OUT),
+                _ => Some(NO_CHECK),
             }
         };
         // The tenant read confirms the bearer, not fleet capacity or lease
