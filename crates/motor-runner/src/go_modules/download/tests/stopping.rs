@@ -44,6 +44,22 @@ fn control<'a>(
 }
 
 #[test]
+fn engine_stop_keeps_its_type_without_forwarding_arbitrary_error_text() {
+    use crate::setup_control::{self, SetupControl, StopReason};
+    let setup = Arc::new(SetupControl::new());
+    let stop = setup_control::scope(setup.clone(), setup_control::stop_check);
+    setup.stop(StopReason::JobEnded);
+    let control = Control::new(&stop, Instant::now() + GUARD);
+    assert!(setup_control::is_stopped(
+        &check_setup(&control).unwrap_err()
+    ));
+    let err = input_warning(&control, control.check().unwrap_err()).unwrap_err();
+    assert!(setup_control::is_stopped(&err));
+    let unknown = stop_error(io::Error::new(io::ErrorKind::Interrupted, SIGNED));
+    assert_eq!(unknown.to_string(), "Go preparation stopped");
+}
+
+#[test]
 fn step_cutoff_keeps_verified_graph_metadata_and_discards_scratch() {
     let fixture = Fixture::project(true, &[(A, MOD)], &[(A, MOD, true)]);
     let clock = Arc::new(Clock::new());
