@@ -622,11 +622,19 @@ pub fn valid_closed_gone(subjects: &[String]) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Revocation {
     pub job_id: String,
-    #[serde(with = "revocation_expiry")]
+    #[serde(with = "epoch_millis")]
     pub until_ms: u64,
 }
 
-mod revocation_expiry {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedDeadline {
+    pub job_id: String,
+    #[serde(with = "epoch_millis")]
+    pub until_ms: u64,
+}
+
+mod epoch_millis {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
@@ -636,8 +644,8 @@ mod revocation_expiry {
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         let value = String::deserialize(deserializer)?;
         let number = value.parse::<u64>().map_err(serde::de::Error::custom)?;
-        if number.to_string() != value || number > 9_007_199_254_740_991 {
-            return Err(serde::de::Error::custom("noncanonical revocation expiry"));
+        if number.to_string() != value || number > super::MAX_SAFE_INTEGER {
+            return Err(serde::de::Error::custom("noncanonical epoch milliseconds"));
         }
         Ok(number)
     }
@@ -657,9 +665,31 @@ pub struct HeartbeatReply {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "deadlines"
+    )]
+    pub deadlines: Option<Vec<ConfirmedDeadline>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "revocations"
     )]
     pub revoked: Option<Vec<Revocation>>,
+}
+
+fn deadlines<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<ConfirmedDeadline>>, D::Error> {
+    let rows = Vec::<ConfirmedDeadline>::deserialize(deserializer)?;
+    let mut ids = std::collections::BTreeSet::new();
+    if rows.is_empty()
+        || rows.len() > 64
+        || rows
+            .iter()
+            .any(|row| !crate::valid_job_id(&row.job_id) || !ids.insert(&row.job_id))
+    {
+        return Err(serde::de::Error::custom("invalid deadline list"));
+    }
+    Ok(Some(rows))
 }
 
 /// Reads the fence independently of legacy heartbeat reply fields. A malformed

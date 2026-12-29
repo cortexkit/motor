@@ -514,8 +514,8 @@ After authentication and schema validation, checks proceed in this order:
 2. Check for an existing job of the account, also one that ended long ago. A release marker takes precedence and gives 409
    `job_released`, even after settlement. Otherwise a settled job is 409 `job_finished`; a reserved
    job ever reported `admitted` or `started` is 409 `job_admitted`. Otherwise an identical lease hash
-   returns 201 on the same reservation, with a fresh `run` token for this requester's key, until ten
-   minutes after the booking (see [A place that nobody uses](#unused-place)). A
+   returns 201 on the same reservation, with a fresh `run` token for this requester's key. If the
+   host has never listed the job, that ends ten minutes after the booking (see [A place that nobody uses](#unused-place)). A
    different hash is 409 `job_conflict`. For an account that is [paid from credit](#paid-from-credit), each
    such 201 needs credit. These replies do not reserve again. With no row and no
    Boat provisioning record for the job, a closed account's lease is refused 403
@@ -701,8 +701,8 @@ Without this limit an account could renew its tokens for ever and hold places on
   longer lists it: it may have started and ended between two heartbeats. A move to another host asks that host anew.
 - A Boat job is admitted when it is booked, so it is never released in this way either.
 - The ten minutes count from the booking, which is also when the first run token was issued. Neither a repeated
-  lease nor a [replace](#post-v1leasesjob_idreplace) starts them anew. The last token issued before stays valid
-  for its five minutes, and a host that admits the job with it cancels the release.
+  lease nor a [replace](#post-v1leasesjob_idreplace) starts them anew. The last token issued before the ten minutes
+  are over stays valid for its five minutes, and a host that admits the job with it cancels the release.
 - While the broker itself is out of reach, and for 60 seconds after it is heard again, no job is released in
   this way, because its host may have listed it and had no chance to say so. The job stays booked until then.
 - So a client can get 409 `job_released` for a lease, a replace or a reattach of a booking that nobody released.
@@ -1465,7 +1465,7 @@ lease re-request and replace, but not reattach.
 Success is **200**. With `HOST_REVOKE_FENCE` off, when the host's stored latest snapshot after this heartbeat is draining, the
 reply is exactly `{"ignored":[<job_id>…],"closed_subjects":[<subject>…],"draining":true}`, in that
 member order. Otherwise it is exactly `{"ignored":[<job_id>…],"closed_subjects":[<subject>…]}`,
-including hosts that never send the field. A host waits for the `draining: true` echo before
+including hosts that never send the field. The switches below add `deadlines` and `revoked`. A host waits for the `draining: true` echo before
 waiting for its existing leases to finish. `ignored` lists strings in entry order.
 
 `closed_subjects` lists open erasure orders first, whether or not the heartbeat names the
@@ -1524,6 +1524,29 @@ UUIDv7 grammar. A non-array, excess length or duplicate is 400 `bad_request` wit
 `field: "revoked_ack.job_id"`. It is authenticated and signed as part of the exact body bytes,
 and accepted and ignored with the switch off. With the switch off every heartbeat reply is
 byte-identical to the reply without this field, including omission of `revoked`.
+
+<a id="confirmed-deadlines"></a>**Confirmed deadlines.** With the broker's `HEARTBEAT_DEADLINES` switch on, a
+successful reply names the [deadline](#placement-deadlines-and-metering) of each job that the host has taken, so
+that a host doesn't end a run earlier than the broker expects its report:
+
+```text
+{"ignored":[],"closed_subjects":[],"deadlines":[{"job_id":"…","until_ms":"1800000300000"}],"revoked":[]}
+```
+
+- `until_ms` is the deadline that the broker has stored, as a **canonical decimal string of Unix milliseconds** on the
+  broker's clock. From then on the broker may settle the job as lost, so the time for the usage report has to come off it.
+- There is one entry for each job that this same heartbeat lists as `admitted` or `started`, in the order of
+  `running`. A `reserved` job has none, nor has one that is settled, on another host by now, listed twice, or named in
+  `ignored` or `revoked` of the same reply.
+- For one job on one host the value never goes back. It can be older than the stored one, but never later.
+- **A missing entry says nothing, and so does a missing member.** The host keeps the latest value it has had for the job.
+  The member is left out when it would be empty and while the switch is off.
+- The first heartbeat that says `started` gets the final value in its reply.
+- A deadline that was stored stays valid if the broker goes back to an earlier version, which only stops confirming
+  new ones.
+
+The member stands after `draining` and before `revoked`. `test-vectors/runners/heartbeat-deadlines.json` has the
+signed exchanges of a job with a long upload and a run of 12 seconds, and one with the switch off.
 
 With `HOST_REVOKE_FENCE=true`, every successful heartbeat reply appends **`revoked`** as its
 last member, including an empty array when none is pending:
@@ -1873,10 +1896,12 @@ machine come in between. So while the job's host lists it in its heartbeats, the
   that says `started`, less its `elapsed_ms`. That heartbeat fixes the deadline. No later one moves it, however long
   the host goes on listing the job: `elapsed_ms` stops at the job's limit, so a start computed anew would
   move along with the clock.
-- `admitted`, before any `started`: `received + max_s × 1000 + 600000`, with the receive time of the latest
-  heartbeat. The broker moves the deadline in steps of at least 300000 ms, so it can be up to that much earlier.
+- `admitted`, before any `started`: `received + max_s × 1000 + 600000`, with the receive time of the first heartbeat
+  that finds the deadline no more than `max_s × 1000 + 300000` ahead. So the deadline moves in steps of 300000 ms or
+  a little more, and between two heartbeats it always leaves room for a whole run and nearly five minutes more.
 
-Neither moves it past `token_expires_at_ms + max_s × 1000 + 7200000`, with the job's last run token: an
+Neither moves it past `token_expires_at_ms + max_s × 1000 + 7200000`, with the job's last run token, and the last
+step up to there can be a shorter one: an
 upload can take about two hours before it costs the build a part of its time. `elapsed_ms` counts as at most
 `max_s × 1000` here. `reserved` moves nothing. A job that its host no longer lists keeps the deadline it has.
 
