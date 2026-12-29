@@ -24,6 +24,7 @@ mod filesystem;
 mod fork_adoption;
 #[cfg(unix)]
 mod git_seed;
+mod go_modules;
 mod hold;
 #[cfg(target_os = "linux")]
 mod isolation;

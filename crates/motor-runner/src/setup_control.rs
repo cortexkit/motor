@@ -273,7 +273,13 @@ impl Drop for InStep {
 /// Fails once this thread's preparation was stopped. Loops that work for long
 /// without a subprocess call this between two files.
 pub(crate) fn check() -> io::Result<()> {
-    match current().and_then(|control| control.stopped()) {
+    stop_check()()
+}
+
+/// Capture the current preparation's stop state for checks on worker threads.
+pub(crate) fn stop_check() -> impl Fn() -> io::Result<()> + Send + Sync {
+    let control = current();
+    move || match control.as_ref().and_then(|control| control.stopped()) {
         Some(stopped) => Err(stopped.into()),
         None => Ok(()),
     }
@@ -342,7 +348,7 @@ pub(crate) fn lock_file(file: &std::fs::File) -> io::Result<()> {
 /// command with everything it started.
 pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
     match current() {
-        Some(control) => run(Some(&control), command, None, None),
+        Some(control) => run(Some(&control), command, None, Bounds::default()),
         None => command.output(),
     }
 }
@@ -354,20 +360,70 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
 /// path it is given ("CRLF will be replaced by LF"). It then stops reading
 /// until somebody reads its warnings.
 pub(crate) fn output_with_input(command: &mut Command, input: &[u8]) -> io::Result<Output> {
-    run(current().as_deref(), command, Some(input), None)
+    run(
+        current().as_deref(),
+        command,
+        Some(input),
+        Bounds::default(),
+    )
 }
 
 /// [`output`] with a limit of its own, which holds outside a preparation too.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
-    run(current().as_deref(), command, None, Some(limit))
+    let bounds = Bounds {
+        deadline: Some(Instant::now() + limit),
+        ..Bounds::default()
+    };
+    run(current().as_deref(), command, None, bounds)
+}
+
+/// Reads only bounded stdout, without retaining diagnostics from untrusted input.
+/// An explicit stop check also works when there is no thread-local preparation.
+pub(crate) fn output_bounded(
+    command: &mut Command,
+    deadline: Instant,
+    max_bytes: usize,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Output> {
+    let bounds = Bounds {
+        deadline: Some(deadline),
+        stdout: Some(max_bytes),
+        check: Some(check),
+    };
+    run(current().as_deref(), command, None, bounds)
+}
+
+#[derive(Default)]
+struct Bounds<'a> {
+    deadline: Option<Instant>,
+    stdout: Option<usize>,
+    check: Option<&'a dyn Fn() -> io::Result<()>>,
+}
+
+impl Bounds<'_> {
+    fn check(&self) -> io::Result<()> {
+        if let Some(check) = self.check {
+            check()?;
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command deadline reached",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn run(
     control: Option<&SetupControl>,
     command: &mut Command,
     input: Option<&[u8]>,
-    limit: Option<Duration>,
+    bounds: Bounds<'_>,
 ) -> io::Result<Output> {
     if let Some(stopped) = control.and_then(SetupControl::stopped) {
         return Err(stopped.into());
@@ -377,18 +433,20 @@ fn run(
     } else {
         command.stdin(Stdio::null());
     }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    bounds.check()?;
+    command
+        .stdout(Stdio::piped())
+        .stderr(if bounds.stdout.is_some() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
     let mut process = Process::spawn(command)?;
     let (events, received) = mpsc::channel();
     let registration = control.map(|control| control.register(&events));
-    let result = process.attach(&events, input).and_then(|()| {
-        collect(
-            &mut process,
-            &received,
-            input.is_some(),
-            limit.map(|limit| (Instant::now() + limit, limit)),
-        )
-    });
+    let result = process
+        .attach(&events, input, bounds.stdout)
+        .and_then(|()| collect(&mut process, &received, input.is_some(), &bounds));
     drop(registration);
     match result {
         Ok((stdout, stderr, written)) => {
@@ -418,12 +476,13 @@ fn collect(
     process: &mut Process,
     received: &mpsc::Receiver<Event>,
     has_input: bool,
-    deadline: Option<(Instant, Duration)>,
+    bounds: &Bounds<'_>,
 ) -> io::Result<Collected> {
-    let (mut stdout, mut stderr) = (None, None);
+    let (mut stdout, mut stderr) = (None, bounds.stdout.map(|_| Vec::new()));
     let mut written = (!has_input).then_some(Ok(()));
     let mut exited = false;
     loop {
+        bounds.check()?;
         if exited && stdout.is_some() && stderr.is_some() && written.is_some() {
             return Ok((
                 stdout.unwrap_or_default(),
@@ -431,8 +490,14 @@ fn collect(
                 written.unwrap_or(Ok(())),
             ));
         }
-        let remaining =
-            deadline.map(|(deadline, _)| deadline.saturating_duration_since(Instant::now()));
+        let remaining = bounds
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let remaining = if bounds.check.is_some() {
+            Some(remaining.map_or(LOCK_RETRY, |time| time.min(LOCK_RETRY)))
+        } else {
+            remaining
+        };
         let event = match process.poll_interval(remaining) {
             Some(wait) => received.recv_timeout(wait).ok(),
             None => received.recv().ok(),
@@ -449,14 +514,6 @@ fn collect(
         #[cfg(windows)]
         if !exited {
             exited = process.exited()?;
-        }
-        if let Some((deadline, limit)) = deadline {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("command did not end within {limit:?}"),
-                ));
-            }
         }
     }
 }
@@ -475,6 +532,26 @@ fn read_all(mut pipe: impl Read) -> io::Result<Vec<u8>> {
     pipe.read_to_end(&mut bytes).map(|_| bytes)
 }
 
+fn read_bounded(mut pipe: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; max_bytes];
+    let mut len = 0;
+    while len < max_bytes {
+        let count = pipe.read(&mut bytes[len..])?;
+        if count == 0 {
+            break;
+        }
+        len += count;
+    }
+    if len == max_bytes && pipe.read(&mut [0])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "command output exceeds its byte limit",
+        ));
+    }
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
 struct Process {
     #[cfg(unix)]
     child: std::process::Child,
@@ -483,15 +560,27 @@ struct Process {
 }
 
 impl Process {
-    fn attach(&mut self, events: &mpsc::Sender<Event>, input: Option<&[u8]>) -> io::Result<()> {
+    fn attach(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        input: Option<&[u8]>,
+        max_bytes: Option<usize>,
+    ) -> io::Result<()> {
         #[cfg(unix)]
         self.watch_exit(events.clone())?;
         let stdout = self.child.stdout.take().expect("piped stdout");
         let sender = events.clone();
-        on_thread(move || drop(sender.send(Event::Stdout(read_all(stdout)))))?;
-        let stderr = self.child.stderr.take().expect("piped stderr");
-        let sender = events.clone();
-        on_thread(move || drop(sender.send(Event::Stderr(read_all(stderr)))))?;
+        on_thread(move || {
+            let bytes = match max_bytes {
+                Some(limit) => read_bounded(stdout, limit),
+                None => read_all(stdout),
+            };
+            drop(sender.send(Event::Stdout(bytes)));
+        })?;
+        if let Some(stderr) = self.child.stderr.take() {
+            let sender = events.clone();
+            on_thread(move || drop(sender.send(Event::Stderr(read_all(stderr)))))?;
+        }
         if let Some(input) = input {
             let mut stdin = self.child.stdin.take().expect("piped stdin");
             let input = input.to_vec();

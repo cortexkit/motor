@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 pub(crate) mod dependencies;
@@ -390,8 +391,7 @@ pub(crate) fn sharing_tree_listings<T>(work: impl FnOnce() -> T) -> T {
 /// tree's ID determines what it contains, so it doesn't matter which repository
 /// a kept listing came from. A name such as `HEAD` is always looked up.
 pub(crate) fn tree_entries(objects: &Path, tree: &str) -> io::Result<Arc<Vec<u8>>> {
-    let kept = TREE_LISTINGS.with_borrow(|kept| kept.as_ref()?.get(tree).cloned());
-    if let Some(entries) = kept {
+    if let Some(entries) = kept_tree_entries(tree) {
         return Ok(entries);
     }
     #[cfg(test)]
@@ -408,6 +408,157 @@ pub(crate) fn tree_entries(objects: &Path, tree: &str) -> io::Result<Arc<Vec<u8>
         });
     }
     Ok(entries)
+}
+
+/// A setup-thread listing already paid for by another step. A miss does no I/O.
+pub(crate) fn kept_tree_entries(tree: &str) -> Option<Arc<Vec<u8>>> {
+    TREE_LISTINGS.with_borrow(|kept| kept.as_ref()?.get(tree).cloned())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TreeEntry {
+    pub(crate) mode: String,
+    pub(crate) kind: String,
+    pub(crate) oid: String,
+}
+
+impl TreeEntry {
+    pub(crate) fn is_regular(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755") && self.kind == "blob"
+    }
+}
+
+/// Query one exact Git path, without descending into a matched tree or using
+/// pathspec magic. Git walks only the directories above the candidate.
+pub(crate) fn snapshot_path_entry(
+    objects: paths::HostPath<'_>,
+    tree: &str,
+    path: &str,
+    deadline: Instant,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Option<TreeEntry>> {
+    if !valid_snapshot_oid(tree) || path.is_empty() || path.starts_with('/') {
+        return Err(invalid("invalid snapshot query"));
+    }
+    let listing = snapshot_output(
+        objects,
+        &["ls-tree", "-z", "--full-tree", tree, "--", path],
+        deadline,
+        // One exact name plus space for its mode, kind and full object ID.
+        path.len().saturating_add(100),
+        check,
+    )?;
+    snapshot_listing_entry(&listing, path, check)
+}
+
+/// Look for the exact path in either kind of listing. Do not select arbitrarily
+/// if a malformed tree has more than one entry with the same name.
+pub(crate) fn snapshot_listing_entry(
+    listing: &[u8],
+    path: &str,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Option<TreeEntry>> {
+    let mut found = None;
+    for (index, record) in listing.split(|&byte| byte == 0).enumerate() {
+        if index % 256 == 0 {
+            check()?;
+        }
+        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        if &record[tab + 1..] != path.as_bytes() {
+            continue;
+        }
+        let header =
+            std::str::from_utf8(&record[..tab]).map_err(|_| invalid("invalid snapshot entry"))?;
+        let mut fields = header.split(' ');
+        match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            &found,
+        ) {
+            (Some(mode), Some(kind), Some(oid), None, None) if valid_snapshot_oid(oid) => {
+                found = Some(TreeEntry {
+                    mode: mode.into(),
+                    kind: kind.into(),
+                    oid: oid.into(),
+                });
+            }
+            _ => return Err(invalid("invalid or duplicate snapshot entry")),
+        }
+    }
+    Ok(found)
+}
+
+/// Read raw blob contents only after checking type and size. The subprocess
+/// output reader independently enforces the checked size.
+pub(crate) fn snapshot_blob_bounded(
+    objects: paths::HostPath<'_>,
+    oid: &str,
+    max_bytes: usize,
+    deadline: Instant,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    if !valid_snapshot_oid(oid) {
+        return Err(invalid("invalid snapshot blob id"));
+    }
+    let read =
+        |option, max| snapshot_output(objects, &["cat-file", option, oid], deadline, max, check);
+    if read("-t", 8)? != b"blob\n" {
+        return Err(invalid("snapshot entry is not a blob"));
+    }
+    let size = read("-s", 32)?;
+    let size = std::str::from_utf8(&size)
+        .ok()
+        .and_then(|size| size.trim().parse::<u64>().ok())
+        .ok_or_else(|| invalid("invalid snapshot blob size"))?;
+    if size > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "snapshot blob exceeds its byte limit",
+        ));
+    }
+    let bytes = read("blob", size as usize)?;
+    if bytes.len() as u64 != size {
+        return Err(invalid("snapshot blob has an unexpected size"));
+    }
+    Ok(bytes)
+}
+
+fn valid_snapshot_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn snapshot_output(
+    objects: paths::HostPath<'_>,
+    args: &[&str],
+    deadline: Instant,
+    max_bytes: usize,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    let mut command = change_scan_command(objects.as_path());
+    command
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            key.eq_ignore_ascii_case("PATH") || key.eq_ignore_ascii_case("SYSTEMROOT")
+        }))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .arg("--git-dir=.")
+        .arg("--literal-pathspecs")
+        .args(args);
+    let output = crate::setup_control::output_bounded(&mut command, deadline, max_bytes, check)?;
+    if !output.status.success() {
+        return Err(invalid("snapshot object is unavailable"));
+    }
+    Ok(output.stdout)
 }
 
 /// Enumerate the files of the entire snapshot from the trusted object
