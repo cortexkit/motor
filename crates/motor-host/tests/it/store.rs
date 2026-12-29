@@ -24,6 +24,7 @@ fn lease(job: &str, state: LeaseState) -> Lease {
         highest_seq: 7,
         refusal: None,
         ignored: true,
+        confirmed_deadline_ms: None,
     }
 }
 

@@ -867,6 +867,14 @@ impl Host {
                 }
             }
         }
+        #[cfg(unix)]
+        if status == 200
+            && request.path.ends_with("/heartbeat")
+            && reply.get("deadlines").is_some()
+            && matches!(self.settings, crate::config::HostSettings::PerJob(_))
+        {
+            crate::state::jobs::billing_window::confirm(&mut next, &request.body, reply);
+        }
         if let Some(index) = next
             .outbox
             .iter()

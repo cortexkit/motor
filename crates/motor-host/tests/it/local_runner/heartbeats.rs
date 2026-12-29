@@ -378,6 +378,7 @@ fn warm_hashes_are_scoped_to_attributable_accounts_in_runner_order() {
                     highest_seq: 0,
                     refusal: None,
                     ignored: false,
+                    confirmed_deadline_ms: None,
                 },
             );
         }

@@ -51,6 +51,10 @@ pub struct Lease {
     /// entry in `revocations` has expired.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignored: bool,
+    /// Only a broker reply can extend the time to report usage. A restart or
+    /// a broker that omits the field must not undo an earlier confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_deadline_ms: Option<u64>,
 }
 
 impl Lease {
@@ -805,6 +809,7 @@ impl Host {
                     highest_seq: old.as_ref().map_or(0, |l| l.highest_seq),
                     refusal: None,
                     ignored: false,
+                    confirmed_deadline_ms: None,
                 },
             );
             self.save(next)?;

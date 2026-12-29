@@ -344,6 +344,179 @@ fn terminal_of(runtime: &Runtime) -> Option<Value> {
     host.snapshot.billing.get(JOB)?.terminal.clone()
 }
 
+fn acknowledge_deadline(host: &mut Host, at: u64, until: Option<u64>) {
+    let hb = host.heartbeat(at, 1000, true);
+    host.queue_heartbeat("host", &hb, at).unwrap();
+    let request = host.snapshot.outbox.last().unwrap().clone();
+    let mut reply = json!({"ignored":[], "closed_subjects":[]});
+    if let Some(until) = until {
+        reply["deadlines"] = json!([{"job_id":JOB, "until_ms":until.to_string()}]);
+    }
+    assert!(host.finish_request_at(&request, 200, &reply, at).unwrap());
+}
+
+#[test]
+fn a_confirmed_deadline_survives_restart_and_a_broker_rollback() {
+    let (runtime, _, storage) = fixture();
+    let directory = storage.root.path().join("deadline-journal");
+    let reopen = |runtime: &Runtime| {
+        let (journal, snapshot) = crate::store::SqliteJournal::open(&directory).unwrap();
+        let mut host = runtime.host.lock().unwrap();
+        *host = Host::new(host.settings.clone(), snapshot, Box::new(journal));
+    };
+    reopen(&runtime);
+    delivered_job(&runtime, LONG_RUN_S);
+    let at = BILLING_ISSUED_S * 1000 + 1_200_000;
+    let confirmed = LONG_GIVE_UP_MS + 900_000;
+    {
+        let mut host = runtime.host.lock().unwrap();
+        acknowledge_deadline(&mut host, at, Some(confirmed));
+        assert_eq!(
+            billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+            LONG_GIVE_UP_MS,
+            "a reserved job cannot extend its checkout wait"
+        );
+        let event =
+            serde_json::from_value(json!({"event_seq":1,"event":"admitted","jti":JOB})).unwrap();
+        host.event(JOB, &event, at).unwrap();
+        acknowledge_deadline(&mut host, at, Some(confirmed));
+        assert_eq!(
+            billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+            confirmed
+        );
+    }
+    drop(runtime);
+    let (runtime, _, _) = fixture();
+    reopen(&runtime);
+    let mut host = runtime.host.lock().unwrap();
+    acknowledge_deadline(&mut host, at + 1, None);
+    acknowledge_deadline(&mut host, at + 2, Some(confirmed - 1));
+    assert_eq!(
+        billing_window::last_finish_ms(&host.snapshot.leases[JOB]),
+        confirmed - 60_000
+    );
+    let started = at + 300_000;
+    host.job_started(JOB, started).unwrap();
+    let end = started + LONG_RUN_S * 1000;
+    acknowledge_deadline(&mut host, started, Some(end + 600_000));
+    let execution = &host.snapshot.per_job.executions[JOB];
+    assert!(runtime
+        .expired_job_deadline(&host, execution, end - 1)
+        .is_none());
+    let stop = runtime
+        .expired_job_deadline(
+            &host,
+            execution,
+            end + crate::billing::BACKSTOP_CANCEL_GRACE_MS,
+        )
+        .unwrap();
+    assert_eq!(stop.limit_source, "claim_runtime_limit");
+    assert_eq!(stop.measured_from_ms, Some(started));
+}
+
+#[test]
+fn a_confirmation_needs_a_matching_admitted_heartbeat_and_a_valid_deadline() {
+    let (runtime, _, _) = fixture();
+    delivered_job(&runtime, LONG_RUN_S);
+    let mut host = runtime.host.lock().unwrap();
+    let at = BILLING_ISSUED_S * 1000 + 1_200_000;
+    let reserved = host.heartbeat(at, 1000, true);
+    host.queue_heartbeat("host", &reserved, at).unwrap();
+    let old = host.snapshot.outbox.last().unwrap().clone();
+    let event =
+        serde_json::from_value(json!({"event_seq":1,"event":"admitted","jti":JOB})).unwrap();
+    host.event(JOB, &event, at).unwrap();
+    let cap = LONG_GIVE_UP_MS + 6_600_000;
+    let reply = json!({"ignored":[], "closed_subjects":[], "deadlines":[{"job_id":JOB,"until_ms":cap.to_string()}]});
+    host.finish_request_at(&old, 200, &reply, at).unwrap();
+    assert_eq!(
+        billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+        LONG_GIVE_UP_MS
+    );
+    acknowledge_deadline(&mut host, at, Some(cap + 1));
+    assert_eq!(
+        billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+        LONG_GIVE_UP_MS
+    );
+    let admitted = host.heartbeat(at, 1000, true);
+    let mut repeated = admitted.clone();
+    repeated.running.push(admitted.running[0].clone());
+    host.queue_heartbeat("host", &repeated, at).unwrap();
+    let duplicate = host.snapshot.outbox.last().unwrap().clone();
+    host.finish_request_at(&duplicate, 200, &reply, at).unwrap();
+    assert_eq!(
+        billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+        LONG_GIVE_UP_MS
+    );
+    host.queue_heartbeat("host", &admitted, at).unwrap();
+    let request = host.snapshot.outbox.last().unwrap().clone();
+    for bad in [
+        Value::Null,
+        json!([]),
+        json!([{"job_id":JOB,"until_ms":cap}]),
+        json!([{"job_id":JOB,"until_ms":format!("0{cap}")}]),
+        json!([reply["deadlines"][0], reply["deadlines"][0]]),
+        json!([{"job_id":JOB2,"until_ms":cap.to_string()},reply["deadlines"][0]]),
+    ] {
+        let mut malformed = reply.clone();
+        malformed["deadlines"] = bad;
+        host.finish_request_at(&request, 200, &malformed, at)
+            .unwrap();
+        assert_eq!(
+            billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+            LONG_GIVE_UP_MS
+        );
+    }
+    host.finish_request_at(&request, 503, &reply, at).unwrap();
+    assert_eq!(
+        billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+        LONG_GIVE_UP_MS
+    );
+    let mut withdrawn = reply;
+    withdrawn["ignored"] = json!([JOB]);
+    host.finish_request_at(&request, 200, &withdrawn, at)
+        .unwrap();
+    assert!(host.snapshot.leases[JOB].ignored);
+    assert_eq!(
+        billing_window::window_end_ms(&host.snapshot.leases[JOB]),
+        LONG_GIVE_UP_MS
+    );
+}
+
+#[test]
+fn a_short_command_can_still_start_after_a_long_confirmed_upload() {
+    let (runtime, _, _) = fixture();
+    delivered_job(&runtime, 12);
+    let start = BILLING_ISSUED_S * 1000;
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let event =
+            serde_json::from_value(json!({"event_seq":1,"event":"admitted","jti":JOB})).unwrap();
+        host.event(JOB, &event, start).unwrap();
+    }
+    for step in 1..=5 {
+        let now = start + step * 300_000;
+        assert!(!runtime.end_unfinished_upload(JOB, now).unwrap());
+        let mut host = runtime.host.lock().unwrap();
+        acknowledge_deadline(&mut host, now, Some(now + 612_000));
+    }
+    let actual_start = start + 1_799_000;
+    let mut host = runtime.host.lock().unwrap();
+    host.job_started(JOB, actual_start).unwrap();
+    let execution = &host.snapshot.per_job.executions[JOB];
+    assert!(runtime
+        .expired_job_deadline(&host, execution, actual_start + 11_999)
+        .is_none());
+    let stop = runtime
+        .expired_job_deadline(
+            &host,
+            execution,
+            actual_start + 12_000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS,
+        )
+        .unwrap();
+    assert_eq!(stop.limit_source, "claim_runtime_limit");
+}
+
 fn assert_never_started(runtime: &Runtime, detail: &str) {
     let terminal = terminal_of(runtime).unwrap();
     assert_eq!(
