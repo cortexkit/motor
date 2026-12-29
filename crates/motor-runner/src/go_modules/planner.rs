@@ -31,7 +31,7 @@ pub(super) enum RequestKind {
     Zip,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Request {
     pub(super) kind: RequestKind,
     pub(super) pin: ModuleVersion,

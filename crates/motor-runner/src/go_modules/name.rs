@@ -162,7 +162,7 @@ pub(super) fn compare_versions(a: &str, b: &str) -> Ordering {
 /// The two components are validated independently. Only the proxy layout can
 /// introduce `@v` or file extensions, and the escape is injective even on a
 /// case-insensitive filesystem because literal `!` is not a valid input.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EscapedPin {
     pub(super) path: String,
     pub(super) version: String,
