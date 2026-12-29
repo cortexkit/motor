@@ -328,9 +328,17 @@ fn verification_problem(error: VerifyError) -> Problem {
 }
 
 fn check_setup(control: &Control<'_>) -> io::Result<()> {
-    control
-        .check_setup()
-        .map_err(|error| io::Error::new(error.kind(), "Go preparation stopped"))
+    control.check_setup().map_err(stop_error)
+}
+
+fn stop_error(error: io::Error) -> io::Error {
+    // The setup watchdog uses a typed stop to distinguish cancellation from
+    // a failure. Only that type is safe to forward without removing details.
+    if crate::setup_control::is_stopped(&error) {
+        error
+    } else {
+        io::Error::new(error.kind(), "Go preparation stopped")
+    }
 }
 
 fn staging_error(_: io::Error) -> io::Error {
@@ -343,7 +351,7 @@ fn internal_error() -> io::Error {
 
 fn input_warning(control: &Control<'_>, error: InputError) -> io::Result<&'static str> {
     match error {
-        InputError::Stopped(error) => Err(io::Error::new(error.kind(), "Go preparation stopped")),
+        InputError::Stopped(error) => Err(stop_error(error)),
         InputError::StepLimit => {
             check_setup(control)?;
             Ok(problem_label(Problem::StepLimit))
