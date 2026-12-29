@@ -143,9 +143,10 @@ def install_numbered_rust(manifest, rustup, env):
 
 
 def provision(manifest, scratch, measure):
-    parity.validate_go(manifest, required=True)
-    if not measure:
-        pinlock.require_ready(manifest, require_go=True)
+    if measure:
+        parity.validate_rebuild_pins(manifest, required=True)
+    else:
+        pinlock.require_ready(manifest, require_rebuild=True)
     clt = clt_verify()
     if not measure and clt != manifest["clt"]["version"]:
         raise ValueError("Command Line Tools version differs")
@@ -307,7 +308,7 @@ def drop_build_access(build_user, home, sudoers=Path("/etc/sudoers.d/motorbuild"
 
 def seal(manifest, build_user, scratch):
     import pwd
-    pinlock.require_ready(manifest, require_go=True)
+    pinlock.require_ready(manifest, require_rebuild=True)
     manifest_sha = parity.digest(HERE / "toolchain.json")
     clt_verify()
     (PREFIX / "toolchain.json").write_text(json.dumps(manifest, indent=2) + "\n")

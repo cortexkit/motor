@@ -57,6 +57,12 @@ def remove_go(manifest):
     manifest["job_environment_by_role"]["macos"] = copy.deepcopy(parity.ENVIRONMENT)
 
 
+def remove_intel(manifest):
+    chain = manifest["rust_toolchains"]["1.100.0-aarch64-apple-darwin"]
+    chain["targets"].remove("x86_64-apple-darwin")
+    chain["components"].remove("rust-std-x86_64-apple-darwin")
+
+
 def ready(rebuild=True):
     manifest = pending()
     if not rebuild:
@@ -99,7 +105,7 @@ def observed(manifest, tmp):
                                    for key, value in manifest["job_environment_by_role"]["macos"].items()
                                    if key != "TMPDIR"})
     if "go" in manifest["tools"]:
-        result.update(go_writable=False, go_smoke="passed")
+        result.update(go_writable=False, go_smoke="passed", rust_intel_archs="x86_64")
         for name in ("go", "gofmt"):
             result["tools"][name]["symlink"] = "../go/bin/" + name
     result["job_environment"]["TMPDIR"] = str(tmp)
@@ -135,7 +141,11 @@ class ParityTests(unittest.TestCase):
             targets = ["aarch64-apple-darwin"]
             if name == "1.99.1-aarch64-apple-darwin":
                 targets.append("wasm32-unknown-unknown")
+            if name == "1.100.0-aarch64-apple-darwin":
+                targets.append("x86_64-apple-darwin")
             self.assertEqual(chain["targets"], targets)
+            self.assertEqual("rust-std-x86_64-apple-darwin" in chain["components"],
+                             name == "1.100.0-aarch64-apple-darwin")
         self.assertEqual(self.manifest["sources"]["bash"]["version"], "5.2.37")
         self.assertEqual(self.manifest["tools"]["cmake"]["version"], "cmake version 4.2.3")
         self.assertEqual(self.manifest["sources"]["cmake"]["version"], "4.2.3")
@@ -234,6 +244,8 @@ class ParityTests(unittest.TestCase):
     def test_build_volume_is_required_even_on_the_pre_go_image(self):
         manifest = ready()
         remove_go(manifest)
+        remove_intel(manifest)
+        parity.validate(manifest, SERVER)
         actual = observed(manifest, Path(self.scratch.name))
         self.assertEqual(parity.differences(manifest, actual, job=True), [])
         actual["job_environment"]["CARGO_TARGET_DIR"] = None
@@ -254,6 +266,34 @@ class ParityTests(unittest.TestCase):
             change(manifest["rust_toolchains"][manifest["rust_default"]])
             with self.assertRaisesRegex(ValueError, "toolchains/components"):
                 parity.validate(manifest, SERVER)
+
+    def test_intel_pins_are_required_together_and_only_on_rebuilt_rust_1_100(self):
+        for key, pin in (("targets", "x86_64-apple-darwin"), ("components", "rust-std-x86_64-apple-darwin")):
+            with self.subTest(key=key):
+                manifest = ready()
+                chains = manifest["rust_toolchains"]
+                chains["1.100.0-aarch64-apple-darwin"][key].remove(pin)
+                with self.assertRaisesRegex(ValueError, "Intel Rust " + key):
+                    parity.validate(manifest, SERVER)
+                chains["1.100.0-aarch64-apple-darwin"][key].append(pin)
+                chains["stable-aarch64-apple-darwin"][key].append(pin)
+                with self.assertRaisesRegex(ValueError, "Intel Rust " + key):
+                    parity.validate(manifest, SERVER)
+        manifest = ready()
+        remove_go(manifest)
+        with self.assertRaisesRegex(ValueError, "Intel Rust targets"):
+            parity.validate(manifest, SERVER)
+
+    def test_rebuilt_job_parity_requires_an_intel_only_macho(self):
+        del self.actual["rust_intel_archs"]
+        self.assertEqual(parity.differences(self.manifest, self.actual), [])
+        for archs in (None, "arm64", "x86_64 arm64", "failed: linker not found", "x86_64"):
+            with self.subTest(archs=archs):
+                if archs is not None:
+                    self.actual["rust_intel_archs"] = archs
+                errors = parity.differences(self.manifest, self.actual, job=True)
+                self.assertEqual([error.partition(":")[0] for error in errors],
+                                 [] if archs == "x86_64" else ["job Rust 1.100.0 Intel Mach-O architecture"])
 
     def test_hash_versions_clt_and_environment_drift_fail(self):
         for path, value in ((["tools", "bun", "sha256"], "b" * 64),
@@ -352,8 +392,8 @@ class RebuildRecipeTests(unittest.TestCase):
         self.assertEqual(manifest["stable_copy_from"], "1.99.0-aarch64-apple-darwin")
         self.assertEqual(new["rustc"], "rustc 1.100.0 (0ef1bc386 2026-11-09)")
         self.assertEqual(new["cargo"], "cargo 1.100.0 (3acc79c0c 2026-11-05)")
-        self.assertEqual(new["targets"], ["aarch64-apple-darwin"])
-        self.assertEqual(new["components"], old["components"])
+        self.assertEqual(new["targets"], ["aarch64-apple-darwin", "x86_64-apple-darwin"])
+        self.assertEqual(new["components"], sorted([*old["components"], "rust-std-x86_64-apple-darwin"]))
         self.assertIn("llvm-tools-aarch64-apple-darwin", new["components"])
         self.assertIn("rust-analyzer-aarch64-apple-darwin", new["components"])
         self.assertIn("1.92.0-aarch64-apple-darwin", chains)
@@ -364,7 +404,7 @@ class RebuildRecipeTests(unittest.TestCase):
         server["rust_default"] = "1.99.0-x86_64-unknown-linux-gnu"
         self.assertEqual(pinlock.seed(server)["rust_default"], "1.99.0-aarch64-apple-darwin")
 
-    def test_seed_and_installer_add_rune_rust_with_clippy_rustfmt_and_wasm(self):
+    def test_seed_and_installer_keep_rune_wasm_separate_from_rust_1_100_intel(self):
         manifest = pending()
         name = "1.99.1-aarch64-apple-darwin"
         self.assertEqual(manifest["rust_toolchains"][name], {
@@ -384,7 +424,15 @@ class RebuildRecipeTests(unittest.TestCase):
                                          "--component", "cargo,clippy,rustc,rustfmt",
                                          "--target", "wasm32-unknown-unknown"))
         self.assertEqual(calls[0].kwargs, {"env": env})
-        self.assertEqual([call.args[3] for call in run.call_args_list if "--target" in call.args], [name])
+        intel = [call for call in run.call_args_list if "x86_64-apple-darwin" in call.args]
+        self.assertEqual(len(intel), 1)
+        self.assertEqual(intel[0].args, ("rustup", "toolchain", "install", "1.100.0-aarch64-apple-darwin",
+                                         "--profile", "minimal", "--component",
+                                         "cargo,clippy,llvm-tools,rust-analyzer,rustc,rustfmt",
+                                         "--target", "x86_64-apple-darwin"))
+        self.assertEqual(intel[0].kwargs, {"env": env})
+        self.assertEqual({call.args[3] for call in run.call_args_list if "--target" in call.args},
+                         {name, "1.100.0-aarch64-apple-darwin"})
 
     def test_seed_pins_official_universal_cmake_at_linux_version(self):
         manifest = pending()
@@ -417,19 +465,21 @@ class RebuildRecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "macOS Go version"):
             parity.validate(ready(rebuild=True), server)
 
-    def test_new_provision_and_seal_refuse_a_manifest_without_go(self):
-        manifest = ready()
-        remove_go(manifest)
-        parity.validate(manifest, SERVER)
-        for operation, args in (
-                (image.provision, (SimpleNamespace(measure=True), manifest)),
-                (guest.provision, (manifest, self.root, True)),
-                (image.seal, (SimpleNamespace(), manifest)),
-                (guest.seal, (manifest, "motorbuild", self.root)),
-                (image.finalize, (SimpleNamespace(), manifest))):
-            with self.subTest(operation=operation.__module__ + "." + operation.__name__), \
-                    self.assertRaisesRegex(ValueError, "official Go archive pin"):
-                operation(*args)
+    def test_new_provision_and_seal_require_go_and_intel_pins(self):
+        for remove, error in ((remove_go, "official Go archive pin"), (remove_intel, "Intel Rust targets")):
+            manifest = ready()
+            remove(manifest)
+            for operation, args in (
+                    (image.provision, (SimpleNamespace(measure=True), manifest)),
+                    (image.provision, (SimpleNamespace(measure=False), manifest)),
+                    (guest.provision, (manifest, self.root, True)),
+                    (guest.provision, (manifest, self.root, False)),
+                    (image.seal, (SimpleNamespace(), manifest)),
+                    (guest.seal, (manifest, "motorbuild", self.root)),
+                    (image.finalize, (SimpleNamespace(), manifest))):
+                with self.subTest(missing=remove.__name__, operation=operation.__module__ + "." + operation.__name__), \
+                        self.assertRaisesRegex(ValueError, error):
+                    operation(*args)
 
     def test_job_parity_requires_pinned_go_tools_private_caches_and_smoke_success(self):
         manifest = ready()
@@ -558,8 +608,10 @@ class RebuildRecipeTests(unittest.TestCase):
         self.assertEqual(candidate["tools"]["cmake"]["sha256"], "b" * 64)
         self.assertEqual(candidate["rust_toolchains"][parity.REBUILD_RUST]["sha256"], "c" * 64)
         self.assertEqual(candidate["rust_toolchains"][parity.REBUILD_RUST]["cargo"], "cargo 1.100.0 (3acc79c0c 2026-11-05)")
+        native_components = [value for value in manifest["rust_toolchains"][parity.REBUILD_RUST]["components"]
+                             if value != "rust-std-x86_64-apple-darwin"]
         for key, value in (("cargo", "cargo 1.99.0"), ("rustc", "rustc 1.99.0"),
-                           ("components", []), ("targets", [])):
+                           ("components", native_components), ("targets", ["aarch64-apple-darwin"])):
             with self.subTest(key=key):
                 wrong = copy.deepcopy(actual)
                 wrong["rust_toolchains"][parity.REBUILD_RUST][key] = value
@@ -575,20 +627,21 @@ class RebuildRecipeTests(unittest.TestCase):
             pinlock.candidate(manifest, wrong, {}, "d" * 64, {})
         self.assertTrue(parity.differences(manifest, actual))
 
-    def test_capture_measures_tools_and_runs_the_go_job_smoke(self):
+    def test_capture_measures_tools_and_runs_intel_rust_and_go_job_smokes(self):
         manifest = ready(rebuild=True)
         cargo, rustup = self.root / "cargo", self.root / "rustup"
         (cargo / "bin").mkdir(parents=True)
         (cargo / "bin/rustup").write_bytes(b"rustup")
         (cargo / "bin/rustup").chmod(0o755)
-        for name in manifest["rust_toolchains"]:
+        for name, spec in manifest["rust_toolchains"].items():
             chain = rustup / "toolchains" / name
             (chain / "bin").mkdir(parents=True)
             for binary in ("cargo", "rustc"):
                 (chain / "bin" / binary).write_bytes(binary.encode())
-            lib = chain / "lib/rustlib/aarch64-apple-darwin/lib"
-            lib.mkdir(parents=True)
-            (lib / "libstd-test.rlib").write_bytes(b"std")
+            for target in spec["targets"]:
+                lib = chain / "lib/rustlib" / target / "lib"
+                lib.mkdir(parents=True)
+                (lib / "libstd-test.rlib").write_bytes(b"std")
         cmake = self.root / "cmake"
         cmake.write_bytes(b"official cmake executable")
         (self.root / "bin").mkdir()
@@ -601,6 +654,7 @@ class RebuildRecipeTests(unittest.TestCase):
             job_tools[name] = str(path)
         manifest.update(cargo_home=str(cargo), rustup_home=str(rustup))
         (self.root / "toolchain.json").write_text(json.dumps(manifest))
+        rustc = str(rustup / "toolchains/1.100.0-aarch64-apple-darwin/bin/rustc")
 
         def output(*args, **kwargs):
             if args[0] == "/usr/sbin/pkgutil":
@@ -608,7 +662,7 @@ class RebuildRecipeTests(unittest.TestCase):
             if args[1:] == ("toolchain", "list"):
                 return "\n".join(manifest["rust_toolchains"])
             if args[1:3] == ("target", "list"):
-                return "aarch64-apple-darwin"
+                return "\n".join(manifest["rust_toolchains"][args[-1]]["targets"])
             if args[1:3] == ("component", "list"):
                 return "rustc-aarch64-apple-darwin"
             if args[1:] == ("default",):
@@ -623,6 +677,18 @@ class RebuildRecipeTests(unittest.TestCase):
                 self.fail("gofmt has no version switch")
             if args[0] == str(rustup / "toolchains/1.100.0-aarch64-apple-darwin/bin/cargo"):
                 return "cargo 1.100.0 (3acc79c0c 2026-11-05)"
+            if kwargs.get("cwd") is not None:
+                cwd = kwargs["cwd"]
+                self.assertEqual(cwd.parent, self.root)
+                self.assertEqual(kwargs["env"], {key: job_env[key] for key in ("HOME", "PATH", "TMPDIR")})
+                if args[0] == rustc:
+                    self.assertIn("println!", (cwd / "main.rs").read_text())
+                    (cwd / "image-check").write_bytes(b"mock executable")
+                    return ""
+                if args[0] == "/usr/bin/lipo":
+                    self.assertEqual((cwd / "image-check").read_bytes(), b"mock executable")
+                    return "x86_64"
+                self.fail(f"unexpected smoke command: {args}")
             return "rustup 1.29.1" if args[0].endswith("rustup") else "rustc 1.99.0"
 
         job_env = {key: value for key, value in observed(manifest, self.root)["job_environment"].items() if value is not None}
@@ -631,14 +697,28 @@ class RebuildRecipeTests(unittest.TestCase):
                 patch.dict(os.environ, job_env, clear=True), patch.object(parity, "writable_tree", return_value=False), \
                 patch.object(parity, "go_job_smoke") as smoke:
             actual = parity.capture(manifest, job=True)
+            measured = parity.capture(manifest)
+            intel_libstd = rustup / "toolchains/1.100.0-aarch64-apple-darwin/lib/rustlib/x86_64-apple-darwin/lib/libstd-test.rlib"
+            intel_libstd.write_bytes(b"")
+            missing_payload = parity.capture(manifest)
             link = self.root / "bin/go"
             link.unlink()
             link.symlink_to("../cmake")
             with self.assertRaisesRegex(ValueError, "unexpected Go executable path"):
                 parity.capture(manifest)
-            self.assertEqual(sum(call.args[0] == job_tools["go"] for call in command.call_args_list), 1)
+            self.assertEqual(sum(call.args[0] == job_tools["go"] for call in command.call_args_list), 3)
         smoke.assert_called_once()
         self.assertEqual(actual["go_smoke"], "passed")
+        self.assertEqual(actual["rust_intel_archs"], "x86_64")
+        self.assertTrue(actual["rust_target_payloads"][parity.REBUILD_RUST])
+        self.assertTrue(measured["rust_target_payloads"][parity.REBUILD_RUST])
+        self.assertNotIn("rust_intel_archs", measured)
+        self.assertFalse(missing_payload["rust_target_payloads"][parity.REBUILD_RUST])
+        self.assertEqual([call.args for call in command.call_args_list if call.kwargs.get("cwd") is not None], [
+            (rustc, "--target", "x86_64-apple-darwin", "main.rs", "-o", "image-check"),
+            ("/usr/bin/lipo", "-archs", "image-check"),
+        ])
+        self.assertEqual(list(self.root.glob("rust-intel-image-check-*")), [])
         command.assert_any_call(str(rustup / "toolchains/1.100.0-aarch64-apple-darwin/bin/cargo"), "--version", env=ANY)
         command.assert_any_call(job_tools["go"], "version", env={"GOENV": "off", "GOTOOLCHAIN": "local", "GOWORK": "off"})
         self.assertEqual(actual["rust_toolchains"][parity.REBUILD_RUST]["cargo"], "cargo 1.100.0 (3acc79c0c 2026-11-05)")
