@@ -71,12 +71,11 @@ pub(super) fn public_path(path: &str) -> bool {
                 && !label.ends_with('-')
                 && label
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         })
     {
         return false;
     }
-    let host = host.to_ascii_lowercase();
     !PRIVATE_SUFFIXES.iter().any(|suffix| {
         host == *suffix
             || host
@@ -135,10 +134,10 @@ pub(super) fn valid_pin(path: &str, version: &str) -> bool {
             .all(|part| escaped_len(part) <= MAX_PROXY_COMPONENT_BYTES)
 }
 
-fn path_major_matches(path: &str, version: &str) -> bool {
-    let (version_major, _) = version[1..]
-        .split_once('.')
-        .expect("canonical version has a major number");
+pub(super) fn path_major_matches(path: &str, version: &str) -> bool {
+    let Some((version_major, _)) = version.strip_prefix('v').and_then(|v| v.split_once('.')) else {
+        return false;
+    };
     if let Some(path) = path.strip_prefix("gopkg.in/") {
         let stable = path.strip_suffix("-unstable").unwrap_or(path);
         let Some((_, major)) = stable.rsplit_once(".v") else {

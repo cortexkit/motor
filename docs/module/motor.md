@@ -137,7 +137,7 @@ For an offline command, the server prepares public modules from the `go.mod` tha
 
 **Module names and versions can reach `proxy.golang.org`.** The server requests pinned requirements, including indirect ones, not every entry in `go.sum`. For workspaces and older dependencies, it also follows requirements in verified `go.mod` files. For example, `go mod verify` can need an older version's `go.mod` even when the build does not need its source archive. The server fetches that file only if the project has its checksum.
 
-The server does not request the main module or a workspace member from the public proxy. If a dependency refers back to an older version of your project, setup warns instead. In that case `go mod verify` may fail offline.
+The server does not request the main module or a workspace member from the public proxy. If a dependency refers back to an older version of your project, setup warns instead. In that case `go mod verify` may fail offline. If a workspace member is missing, setup skips all Go downloads because it cannot identify that member by name.
 
 For other dependencies, the server cannot tell from a name alone whether a repository is private. It does not receive your computer's `GOPRIVATE` or `GONOPROXY` settings. To avoid these requests, include the required source and `vendor/modules.txt` beside the active `go.mod` or, for a workspace, beside `go.work`. The server does not sign in to private registries.
 

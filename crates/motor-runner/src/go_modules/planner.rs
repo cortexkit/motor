@@ -162,11 +162,14 @@ impl<'a> Planner<'a> {
                 } else {
                     Mode::Unpruned
                 };
+            if selected.unavailable_local {
+                // Without every member's declaration we cannot distinguish a
+                // project reference from a public dependency with a checksum.
+                planner.advisories.insert(Advisory::LocalUnavailable);
+                return Ok(planner);
+            }
             planner.policy = Policy::new(&selected, control)?;
             planner.sums = Sums::new(selected.sums, control)?;
-            if selected.unavailable_local {
-                planner.advisories.insert(Advisory::LocalUnavailable);
-            }
             // Index roots before following any replacements. A later member
             // can make a dependency of an earlier one a root of the workspace.
             for module in &selected.modules {
@@ -291,11 +294,6 @@ impl<'a> Planner<'a> {
             }
             return Ok(());
         };
-        if self.capped {
-            self.nodes.get_mut(&work.pin).unwrap().metadata = Metadata::Ready(Reach::Full);
-            return Ok(());
-        }
-
         match manifest::parse(bytes, Kind::RequirementsOnly, self.control) {
             Ok(manifest) => {
                 // A fork can retain the original module declaration or use
@@ -388,13 +386,14 @@ impl<'a> Planner<'a> {
             return Ok(());
         }
         if self.skip(logical) {
-            if reach == Reach::Full && !self.initial && self.policy.members.contains(&logical.path)
-            {
+            if !self.initial && self.policy.members.contains(&logical.path) {
                 self.advisories.insert(Advisory::PrivateProject);
             }
             return Ok(());
         }
-        if !name::module_path(&logical.path) {
+        if !name::module_path(&logical.path)
+            || !name::path_major_matches(&logical.path, &logical.version)
+        {
             self.advisories.insert(Advisory::RejectedName);
             return Ok(());
         }
@@ -437,7 +436,7 @@ impl<'a> Planner<'a> {
                 self.advisories.insert(Advisory::PrivateProject);
             }
             false
-        } else if !name::public_path(&effective.path) {
+        } else if !name::valid_pin(&effective.path, &effective.version) {
             self.advisories.insert(Advisory::RejectedName);
             false
         } else {

@@ -28,6 +28,7 @@ fn accepts_go_path_major_conventions() {
 fn rejects_malformed_or_mismatched_go_path_majors() {
     for (path, version) in [
         ("github.com/Owner/repo", "v2.3.4"),
+        ("GitHub.com/Owner/repo", "v1.2.3"),
         ("github.com/Owner/repo/v2", "v1.2.3"),
         ("github.com/Owner/repo/v2", "v3.2.1+incompatible"),
         ("github.com/Owner/repo/v0", "v0.2.3"),

@@ -137,6 +137,51 @@ fn historical_project_names_stay_private_even_with_checksums() {
 }
 
 #[test]
+fn a_missing_member_leaves_the_workspace_names_unknown() {
+    let main = manifest(X, "1.20", &[(Y, V)]);
+    let got = run(
+        &[
+            ("go.work", "use .\nuse ./absent\n"),
+            ("go.mod", &main),
+            ("go.sum", &pin(Y, V)),
+        ],
+        |_| manifest(Y, "1.20", &[]),
+        &[Advisory::LocalUnavailable],
+    );
+    assert!(got.is_empty());
+}
+
+#[test]
+fn a_transitive_workspace_reference_does_not_disclose_a_member() {
+    let main = manifest(X, "1.20", &[(Y, V)]);
+    let member = manifest(Z, "1.20", &[]);
+    let got = run(
+        &[
+            ("go.work", "use .\nuse ./other\n"),
+            ("go.mod", &main),
+            ("other/go.mod", &member),
+            ("go.sum", &(pin(Y, V) + &pin(Z, V))),
+        ],
+        |_| manifest(Y, "1.20", &[(Z, V)]),
+        &[Advisory::PrivateProject],
+    );
+    assert_requests(got, &[(Mod, Y, V), (Zip, Y, V)]);
+}
+
+#[test]
+fn an_invalid_effective_pin_is_rejected_before_authorization() {
+    let bad = "example.org/lib/v2";
+    let main =
+        manifest(X, "1.20", &[(Y, V)]) + "replace example.org/y => example.org/lib/v2 v1.0.0\n";
+    let got = run(
+        &[("go.mod", &main), ("go.sum", &pin(bad, V))],
+        |_| unreachable!(),
+        &[Advisory::RejectedName],
+    );
+    assert!(got.is_empty());
+}
+
+#[test]
 fn verification_cap_does_not_cancel_known_standalone_archives() {
     let main = manifest("m", "1.20", &[(X, V), (Y, V)]);
     let mut sums = pin(X, V) + &pin(Y, V);
@@ -157,6 +202,20 @@ fn verification_cap_does_not_cancel_known_standalone_archives() {
         &[Advisory::PlanningLimit],
     );
     assert_requests(got, &[(Mod, X, V), (Mod, Y, V), (Zip, X, V), (Zip, Y, V)]);
+
+    // The limit stops graph expansion, not validation of remaining direct dependencies.
+    let got = run(
+        &[("go.mod", &main), ("go.sum", &sums)],
+        |req| {
+            if req.pin.path == X {
+                body.clone()
+            } else {
+                manifest(Z, "1.20", &[])
+            }
+        },
+        &[Advisory::UnsupportedGraph, Advisory::PlanningLimit],
+    );
+    assert_requests(got, &[(Mod, X, V), (Mod, Y, V), (Zip, X, V)]);
 }
 
 #[test]
