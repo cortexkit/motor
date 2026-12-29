@@ -517,7 +517,13 @@ class ReleaseBuild(unittest.TestCase):
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.tool(tools / "rustc", "print('/toolchain')\n")
         self.tool(tools / "musl-gcc", "")
-        self.tool(tools / "nm", "")
+        self.tool(tools / "nm", """import os
+print('0000000100001234 T _main')
+if os.getenv('DEBUG_MAP'):
+    print('0000000000000000 - 03 0001   OSO /build/object.o')
+if os.getenv('INSPECTION_FAILED'):
+    raise SystemExit(1)
+""")
         self.tool(tools / "cargo", """import json, os, pathlib, sys
 names = ('MOTOR_BUILD_COMMIT', 'CK_BUILD_GIT_SHA', 'CK_BUILD_GIT_STATUS', 'CK_BUILD_LOCK_DIGEST',
          'CC_x86_64_unknown_linux_musl', 'RUSTFLAGS')
@@ -583,6 +589,14 @@ program.chmod(0o755)
                                          "-p", "motor-module", "--bin", "ck-motor", "--"])
         self.assertIn(f"0.1.0 ({self.commit})", result.stdout)
         self.assertTrue((self.root / "target" / target / "release/ck-motor").is_file())
+
+    def test_macos_debug_map_inspection_must_finish_and_find_no_entries(self):
+        for target in ('aarch64-apple-darwin', 'x86_64-apple-darwin'):
+            for flag, reason in [('INSPECTION_FAILED', 'could not inspect'), ('DEBUG_MAP', 'debug-map entries')]:
+                with self.subTest(target=target, flag=flag):
+                    result = self.build(target, **{flag: '1'})
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(reason, result.stderr)
 
     def test_a_program_that_is_not_this_clean_commit_is_refused(self):
         for case, env, message in (

@@ -104,6 +104,8 @@ fi
 # A Mach-O debug map names object files on the build computer. Cargo can finish
 # even when stripping it failed, so look for it.
 if [[ "$target" == *-apple-darwin ]]; then
-  entries=$(nm -a "$built" | grep -c ' OSO ' || true)
+  # Count through EOF. With pipefail, even a partial listing from a failed
+  # inspection stops packaging instead of looking like zero matches.
+  entries=$(nm -a "$built" | awk '/ OSO / { count++ } END { print count+0 }') || die "could not inspect the macOS debug map"
   [[ "$entries" == 0 ]] || die "ck-motor still carries $entries debug-map entries"
 fi
