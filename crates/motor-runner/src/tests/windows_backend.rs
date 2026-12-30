@@ -635,6 +635,19 @@ fn request(f: &Fixture) -> (Run, Vec<Vec<u8>>) {
 fn checkout_notice(commit: &str) -> String {
     format!("motor: this Windows checkout has no .git folder (a plain copy of commit {commit}); run git commands on Linux or locally.\n")
 }
+/// Setup can outlast its job's terminal record while it removes the VM files.
+async fn setup_finished(runner: &Runner, id: Uuid) {
+    until_with_diagnostics(
+        || !runner.core.inner.lock().unwrap().starting.contains(&id),
+        || {
+            format!(
+                "waiting for setup of {id} to finish; {}",
+                runner_diagnostics(runner)
+            )
+        },
+    )
+    .await;
+}
 async fn phase(agent: &Agent, wanted: u64) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while agent.phase.load(Ordering::SeqCst) != wanted {
@@ -1939,20 +1952,7 @@ async fn windows_backend_cancel_during_boot_never_releases_command() {
     // the fake agent thread. Resources stops that child before deleting the VM
     // files, so the stop counter alone does not prove that file cleanup finished.
     // Wait for the runner to finish setup cleanup before checking the paths.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while runner
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .starting
-            .contains(&r.job_id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    setup_finished(&runner, r.job_id).await;
     cleaned(runner.config(), r.job_id, &a);
     assert_eq!(a.starts.load(Ordering::SeqCst), 0);
 }
@@ -3287,20 +3287,7 @@ async fn windows_backend_withdrawal_during_boot_destroys_prepared_vm() {
     let t = terminal(&runner, r.job_id).await;
     assert!(matches!(t.outcome, Outcome::RefusedBeforeStart { .. }));
     assert_eq!(t.ran, Some(Ran::None));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while runner
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .starting
-            .contains(&r.job_id)
-        {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    setup_finished(&runner, r.job_id).await;
     cleaned(runner.config(), r.job_id, &a);
     assert_eq!(a.starts.load(Ordering::SeqCst), 0);
 }
