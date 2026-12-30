@@ -1,5 +1,5 @@
 use crate::causes;
-use crate::storage::{kept_records, verify_store, StoreIssue, FORMAT_VERSION};
+use crate::storage::{kept_records, verify_store, StoreDamage, StoreIssue, FORMAT_VERSION};
 use cortexkit_causes::{Cause, Value};
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal, PreflightError},
@@ -47,7 +47,7 @@ fn data_home() -> Option<PathBuf> {
     crate::config::data_home().ok()
 }
 
-fn check(
+pub(crate) fn check(
     data_home: &Path,
     available_space: impl FnOnce(&Path) -> io::Result<u64>,
 ) -> Result<Vec<Finding>, CheckError> {
@@ -76,8 +76,12 @@ fn check(
         verify_store(resolved.as_deref().ok_or(CheckError)?)
             .map_err(|_| CheckError)?
             .map(|issue| match issue {
-                StoreIssue::CheckpointNotJson => unreadable(&store, "checkpoint_not_json"),
-                StoreIssue::JournalCorrupt => unreadable(&store, "journal_corrupt"),
+                StoreIssue::Damaged(damage @ StoreDamage::CheckpointNotJson) => {
+                    unreadable(&store, damage, "checkpoint_not_json")
+                }
+                StoreIssue::Damaged(damage @ StoreDamage::JournalCorrupt) => {
+                    unreadable(&store, damage, "journal_corrupt")
+                }
                 StoreIssue::CheckpointMissing => finding(
                     "store.checkpoint_missing",
                     causes::JOB_STORE_MISSING.cause(),
@@ -85,9 +89,9 @@ fn check(
                     "Remote Builds lost the main file of its job store and no longer knows this computer's earlier jobs. At its next start it keeps what is left in another folder and begins a new store.",
                     [("store", store_path(&store))],
                 ),
-                StoreIssue::NewerFormat(version) => finding(
+                StoreIssue::Damaged(damage @ StoreDamage::NewerFormat(version)) => finding(
                     "store.newer_than_program",
-                    causes::JOB_STORE_NEWER.cause(),
+                    damage.reason().cause(),
                     Severity::Error,
                     "Remote Builds' job store was written by a newer build, so this build won't start on it. Run `ck upgrade` to install the newest release.",
                     [
@@ -150,10 +154,10 @@ fn nearest_directory(path: &Path) -> io::Result<&Path> {
     Err(io::ErrorKind::NotFound.into())
 }
 
-fn unreadable(store: &Path, reason: &str) -> Result<Finding, DecodeError> {
+fn unreadable(store: &Path, damage: StoreDamage, reason: &str) -> Result<Finding, DecodeError> {
     finding(
         "store.unreadable",
-        causes::JOB_STORE_UNREADABLE.cause(),
+        damage.reason().cause(),
         Severity::Error,
         "Remote Builds can't open its job store, so it won't start; send a doctor report so it can be recovered without losing running jobs.",
         [("store", store_path(store)), ("reason", EvidenceValue::Code(reason.into()))],

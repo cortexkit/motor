@@ -1,4 +1,8 @@
-use crate::{managed_settings::Declaration, storage::JobAttribution, Config, JobStream, Motor};
+use crate::{
+    managed_settings::Declaration,
+    storage::{JobAttribution, StoreDamage},
+    Config, JobStream, Motor,
+};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use motor_protocol::*;
 use serde::Deserialize;
@@ -20,9 +24,9 @@ use subc_client_rs::{
         ConfigDeclareRequest, ConfigError, ConfigReviewReply, ConfigReviewRequest, ConfigState,
         ConfigView,
     },
-    BindDecision, ConnectionEnd, HandlerOutcome, HealthAnswer, HealthReport, ModuleHandle,
-    ModuleHandler, RequestClass, RequestCtx, RequestPool, RequestPools, RouteBindRequest,
-    RouteHandle,
+    BindDecision, CatalogUpdateError, ConnectionEnd, HandlerOutcome, HealthAnswer, HealthReport,
+    ModuleHandle, ModuleHandler, RequestClass, RequestCtx, RequestPool, RequestPools,
+    RouteBindRequest, RouteHandle,
 };
 use subc_protocol::{
     manifest::{
@@ -49,9 +53,8 @@ pub const LONG_HELD_LIMIT: usize = 256;
 /// storage in the background and requests wait for it instead. The bound is
 /// under the SDK consumer's default call timeout (30 s), so a caller on default
 /// options receives this typed, retryable refusal rather than its own timeout.
-/// It still covers the first eight attempts of the storage lease retry (backoff
-/// 0.1 s doubling to a 5 s cap, about 16 s of sleeps), long enough for an old
-/// process that is still shutting down during a restart to release the lease.
+/// It still covers the first eight attempts with the startup backoff (about 13 s
+/// of sleeps), long enough for an old process shutting down to release its lease.
 pub const STORAGE_READY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Where startup is in opening module storage. Requests wait while it is
@@ -60,13 +63,46 @@ pub const STORAGE_READY_DEADLINE: std::time::Duration = std::time::Duration::fro
 enum StorageState {
     /// No HELLO_ACK has started a storage open on this connection.
     NotStarted,
-    /// The startup task is opening storage, or retrying a lease another
-    /// process holds.
+    /// The startup task is opening storage or retrying after a temporary failure.
     Opening,
     Ready,
-    /// Startup gave up; `startup_error` says why.
-    Failed,
+    /// No more opens until restart. Keep the concrete cause for callers.
+    Failed(StoreDamage),
 }
+
+struct StartupRetries {
+    delay: std::time::Duration,
+    logged: HashMap<String, tokio::time::Instant>,
+}
+
+impl StartupRetries {
+    fn new() -> Self {
+        Self {
+            delay: std::time::Duration::from_millis(100),
+            logged: HashMap::new(),
+        }
+    }
+
+    fn log(&mut self, detail: &str) {
+        let now = tokio::time::Instant::now();
+        self.logged
+            .retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(600));
+        if !self.logged.contains_key(detail) {
+            log_startup_error(detail);
+            self.logged.insert(detail.to_owned(), now);
+        }
+    }
+
+    async fn wait(&mut self) {
+        tokio::time::sleep(self.delay).await;
+        self.delay = (self.delay * 2).min(std::time::Duration::from_secs(30));
+    }
+}
+
+fn log_startup_error(detail: &str) {
+    tracing::warn!(%detail, "ck-motor storage unavailable");
+}
+
 fn request_class(body: &[u8]) -> RequestClass {
     // Callers serialize the operation first. The direct CLI's sorted JSON puts
     // its reattach secret first instead; peek only at that small envelope head,
@@ -363,15 +399,17 @@ pub struct Handler {
     /// prove access with the per-job secret whose hash is in storage.
     direct_jobs: Arc<Mutex<HashMap<Uuid, RouteHandle>>>,
     module_handle: Arc<Mutex<Option<ModuleHandle>>>,
+    module_handle_installed: Arc<tokio::sync::Notify>,
     pool_fallbacks: Arc<PoolFallbacks>,
     startup_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     startup_error: Arc<Mutex<Option<String>>>,
     storage_state: Arc<tokio::sync::watch::Sender<StorageState>>,
     storage_ready_deadline: std::time::Duration,
-    /// Holds the startup task before its first storage open until a test adds
-    /// a permit, so tests can observe requests that arrive during the open.
+    /// Lets tests advance storage opens one attempt at a time.
     #[cfg(test)]
     storage_gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    storage_open_attempts: Arc<std::sync::atomic::AtomicUsize>,
     health_cache: Arc<Mutex<crate::health_cache::HealthCache>>,
     health_sampler: Arc<Mutex<crate::health_cache::Sampler>>,
     eligibility: Arc<Mutex<eligibility::Eligibility>>,
@@ -400,6 +438,7 @@ pub(crate) fn module_data_dir(module_id: &str) -> io::Result<PathBuf> {
 impl Handler {
     pub fn set_module_handle(&self, handle: ModuleHandle) {
         *self.module_handle.lock().unwrap() = Some(handle);
+        self.module_handle_installed.notify_one();
     }
 
     fn pool_metrics(&self) -> Value {
@@ -457,6 +496,7 @@ impl Handler {
             routes: Arc::new(Mutex::new(HashMap::new())),
             direct_jobs: Arc::new(Mutex::new(HashMap::new())),
             module_handle: Arc::new(Mutex::new(None)),
+            module_handle_installed: Arc::default(),
             pool_fallbacks: Arc::new(PoolFallbacks::default()),
             startup_task: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
@@ -464,6 +504,8 @@ impl Handler {
             storage_ready_deadline: STORAGE_READY_DEADLINE,
             #[cfg(test)]
             storage_gate: None,
+            #[cfg(test)]
+            storage_open_attempts: Arc::default(),
             health_cache: Arc::new(Mutex::new(health_cache)),
             health_sampler: Arc::new(Mutex::new(crate::health_cache::Sampler::default())),
             eligibility: Arc::default(),
@@ -599,12 +641,15 @@ impl Handler {
         }
     }
     fn startup_failed(&self, detail: String) {
-        tracing::warn!(%detail, "ck-motor storage unavailable");
+        log_startup_error(&detail);
         *self.startup_error.lock().unwrap() = Some(detail);
     }
     fn start_storage(&self, root: PathBuf, config: Config) {
         let mut task = self.startup_task.lock().unwrap();
-        if self.motor.get().is_some() || task.as_ref().is_some_and(|task| !task.is_finished()) {
+        if self.motor.get().is_some()
+            || self.store_damage().is_some()
+            || task.as_ref().is_some_and(|task| !task.is_finished())
+        {
             return;
         }
         self.storage_state.send_replace(StorageState::Opening);
@@ -613,6 +658,9 @@ impl Handler {
             handler
                 .initialize_storage(root, module_data_dir(&handler.module_id), config)
                 .await;
+            // Even with a damaged store, the daemon must route callers to the
+            // module so they get its final refusal instead of waiting forever.
+            handler.advertise_storage_ready().await;
         }));
     }
 
@@ -622,15 +670,17 @@ impl Handler {
         catalog_data_dir: io::Result<PathBuf>,
         config: Config,
     ) {
-        #[cfg(test)]
-        if let Some(gate) = &self.storage_gate {
-            let _ = gate.acquire().await;
-        }
-        let mut backoff = std::time::Duration::from_millis(100);
+        let mut retries = StartupRetries::new();
         loop {
+            #[cfg(test)]
+            if let Some(gate) = &self.storage_gate {
+                gate.acquire().await.unwrap().forget();
+            }
             let open_config = config.clone();
             let path = root.clone();
             let opened = tokio::task::spawn_blocking(move || Motor::open(open_config, &path)).await;
+            #[cfg(test)]
+            self.storage_open_attempts.fetch_add(1, Ordering::Relaxed);
             match opened.unwrap_or_else(|error| Err(io::Error::other(error))) {
                 Ok(mut motor) => {
                     if let Some(resolver) = &self.module_secrets {
@@ -657,35 +707,90 @@ impl Handler {
                     self.start_health_sampler();
                     *self.startup_error.lock().unwrap() = None;
                     self.storage_state.send_replace(StorageState::Ready);
-                    if let Some(managed) = &self.managed {
-                        let _catalog = managed.catalog.lock().await;
-                        if let Some(handle) = self.handle_for_catalog() {
-                            if let Err(error) = handle.set_ready(true).await {
-                                self.startup_failed(format!(
-                                    "could not advertise Remote Builds readiness: {error}"
-                                ));
-                            }
-                        }
-                    }
                     return;
                 }
                 Err(error) => {
-                    let contended = error.kind() == io::ErrorKind::WouldBlock;
-                    self.startup_failed(if contended {
+                    let detail = if error.kind() == io::ErrorKind::WouldBlock {
                         "storage_lease_busy: another process owns module storage".into()
                     } else {
                         format!("storage_open_failed: {error}")
-                    });
-                    // A busy lease stays `Opening`: the retry below may still
-                    // succeed, so waiting requests keep waiting for it.
-                    if !contended {
-                        self.storage_state.send_replace(StorageState::Failed);
+                    };
+                    retries.log(&detail);
+                    *self.startup_error.lock().unwrap() = Some(detail);
+                    if let Some(damage) = StoreDamage::from_error(&error) {
+                        self.storage_state
+                            .send_replace(StorageState::Failed(damage));
                         return;
                     }
                 }
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
+            retries.wait().await;
+        }
+    }
+
+    async fn advertise_storage_ready(&self) {
+        // HELLO_ACK can start an unmanaged open before registration returns
+        // the handle. Don't miss the readiness update if storage opens first.
+        let handle = loop {
+            if let Some(handle) = self.handle_for_catalog() {
+                break handle;
+            }
+            self.module_handle_installed.notified().await;
+        };
+        let mut retries = StartupRetries::new();
+        let mut restore_catalog = false;
+        loop {
+            let result = async {
+                let _catalog = match &self.managed {
+                    Some(managed) => Some(managed.catalog.lock().await),
+                    None => None,
+                };
+                if restore_catalog {
+                    // The SDK won't send readiness while the current catalog is
+                    // uncertain. Re-publish it under the settings' lock so we
+                    // can't undo a settings change.
+                    let current = match &self.managed {
+                        Some(managed) => capabilities(
+                            managed
+                                .applied
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|settings| &settings.config),
+                        ),
+                        None => capabilities(None),
+                    };
+                    handle
+                        .catalog_update_with_capabilities(
+                            manifest(&self.module_id).provides,
+                            current,
+                        )
+                        .await?;
+                    restore_catalog = false;
+                }
+                handle.set_ready(true).await
+            }
+            .await;
+            match result {
+                Ok(()) => return,
+                Err(error) => {
+                    restore_catalog |= matches!(
+                        error,
+                        CatalogUpdateError::Timeout | CatalogUpdateError::Protocol(_)
+                    );
+                    retries.log(&format!(
+                        "could not advertise Remote Builds readiness: {error}"
+                    ));
+                }
+            }
+            retries.wait().await;
+        }
+    }
+
+    fn store_damage(&self) -> Option<StoreDamage> {
+        match *self.storage_state.borrow() {
+            StorageState::Failed(damage) => Some(damage),
+            _ => None,
         }
     }
 
@@ -917,7 +1022,9 @@ impl Handler {
         if !matches!(op, "hosted.check" | "hosted.fence_probe") {
             // Job operations read the store; wait for startup to open
             // it so the `initialized` calls below find it.
-            self.ready().await?;
+            if let Err(error) = self.ready().await {
+                return self.store_refusal(&ctx, op, error).await;
+            }
         }
         let owned = |id: Uuid| self.direct_jobs.lock().unwrap().get(&id) == Some(&route);
         fn parse<T: serde::de::DeserializeOwned>(params: Value) -> io::Result<T> {
@@ -1160,6 +1267,38 @@ impl Handler {
             )
         })
     }
+
+    async fn store_refusal(
+        &self,
+        ctx: &RequestCtx,
+        op: &str,
+        error: io::Error,
+    ) -> io::Result<HandlerOutcome> {
+        let Some(damage) = self.store_damage() else {
+            return Err(error);
+        };
+        let code = damage.refusal_code().into();
+        let message = damage.message().into();
+        if op == "exec.run" {
+            // Return the ordinary terminal record without creating a job in
+            // storage or promising a job that can be reattached.
+            let terminal = TerminalRecord::new(
+                Uuid::now_v7(),
+                Outcome::RefusedBeforeStart {
+                    reason: RefusalReason::Unknown(code),
+                },
+                0,
+                0,
+                0,
+            )
+            .with_ran(Ran::None)
+            .with_refusal_detail(message);
+            reply(ctx, StreamRecord::Terminal(terminal)).await?;
+            Ok(HandlerOutcome::Streamed)
+        } else {
+            Ok(HandlerOutcome::Error { code, message })
+        }
+    }
     /// The open store, waiting up to the storage deadline while startup is
     /// still opening it. A failed startup, or one still opening at the
     /// deadline, is a `NotConnected` error, which `handle` reports as
@@ -1233,7 +1372,6 @@ impl ModuleHandler for Handler {
             Ok(root) => root,
             Err(error) => {
                 self.startup_failed(format!("invalid_storage_descriptor: {error}"));
-                self.storage_state.send_replace(StorageState::Failed);
                 return;
             }
         };
@@ -1333,6 +1471,9 @@ impl ModuleHandler for Handler {
     }
 
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
+        if let Some(damage) = self.store_damage() {
+            return BindDecision::reject(damage.refusal_code(), damage.message());
+        }
         if self.managed.is_some() && self.motor.get().is_none() {
             return BindDecision::reject("motor_unavailable", "Remote Builds is not ready");
         }
@@ -1392,6 +1533,7 @@ impl ModuleHandler for Handler {
         self.health_answer().await.into_parts().0
     }
     async fn health_answer(&self) -> HealthAnswer {
+        let damage = self.store_damage();
         let startup_error = self.startup_error.lock().unwrap().clone();
         let reason = startup_error.or_else(|| {
             if self.motor.get().is_none() {
@@ -1409,11 +1551,11 @@ impl ModuleHandler for Handler {
             }
             None
         });
-        let (mut report, causes) = self
-            .health_cache
-            .lock()
-            .unwrap()
-            .sample(tokio::time::Instant::now(), reason.as_deref());
+        let (mut report, causes) = self.health_cache.lock().unwrap().sample(
+            tokio::time::Instant::now(),
+            reason.as_deref(),
+            damage,
+        );
         // These counters describe this machine's module, not remote hosts.
         if let Some(serde_json::Value::Object(metrics)) = report.metrics.as_mut() {
             if let Some(settings) = &self.managed {
@@ -1509,7 +1651,10 @@ impl ModuleHandler for Handler {
                 });
             }
             self.record_pool_fallback(&envelope.op, &body);
-            let motor = self.ready().await?.with_request_config(config);
+            let motor = match self.ready().await {
+                Ok(motor) => motor.with_request_config(config),
+                Err(error) => return self.store_refusal(&ctx, &envelope.op, error).await,
+            };
             let principal = format!("reserved:{module_id}");
             if matches!(
                 envelope.op.as_str(),

@@ -3,11 +3,11 @@ use subc_client_rs::HealthAnswer;
 
 impl HealthCache {
     fn report(&self, now: Instant) -> HealthReport {
-        self.sample(now, None).0
+        self.sample(now, None, None).0
     }
 
     fn answer(&self, now: Instant, refusal: Option<&str>) -> HealthAnswer {
-        let (report, causes) = self.sample(now, refusal);
+        let (report, causes) = self.sample(now, refusal, None);
         HealthAnswer::new(report).with_causes(causes)
     }
 }
@@ -252,7 +252,7 @@ fn local_failure_preserves_failing_status_and_marks_platforms_unavailable() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
     cache.update(Some(true), now);
-    let (report, _) = cache.sample(now, Some("storage_lease_busy"));
+    let (report, _) = cache.sample(now, Some("storage_lease_busy"), None);
     assert_eq!(report.status, HealthStatus::Failing);
     assert!(report.detail.unwrap().contains("storage_lease_busy"));
     let metrics = report.metrics.unwrap();
@@ -373,7 +373,7 @@ fn linux_health_never_mentions_a_direct_runner() {
 fn failing_detail_leads_with_reason_before_caller_facing_summary() {
     let now = Instant::now();
     let cache = hosted_text_cache(now);
-    let (report, _) = cache.sample(now, Some("module_not_initialized"));
+    let (report, _) = cache.sample(now, Some("module_not_initialized"), None);
     assert_eq!(report.status, HealthStatus::Failing);
     let detail = report.detail.unwrap();
     assert!(

@@ -25,7 +25,7 @@ mod delta_tests;
 mod memory_tests;
 mod scan;
 mod verify;
-pub(crate) use verify::{verify_store, StoreIssue};
+pub(crate) use verify::{verify_store, StoreDamage, StoreIssue};
 
 pub(super) const SOFT_BYTES: u64 = 1024 * 1024;
 pub(super) const HARD_BYTES: u64 = 8 * SOFT_BYTES;
@@ -318,9 +318,14 @@ impl From<CheckpointError> for io::Error {
     fn from(error: CheckpointError) -> Self {
         match error {
             CheckpointError::Read(error) => error,
-            CheckpointError::Decode(error) => Self::other(error),
-            CheckpointError::UnsupportedVersion(_) => {
-                invalid("unsupported storage journal version")
+            CheckpointError::Decode(error) => StoreDamage::CheckpointNotJson.json_error(error),
+            CheckpointError::UnsupportedVersion(version) => {
+                let damage = if version > FORMAT_VERSION {
+                    StoreDamage::NewerFormat(version)
+                } else {
+                    StoreDamage::CheckpointNotJson
+                };
+                damage.error("unsupported storage journal version")
             }
         }
     }
@@ -348,7 +353,15 @@ fn read_checkpoint(
 }
 
 fn decode_state(value: Value) -> io::Result<State> {
-    serde_json::from_value(value).map_err(io::Error::other)
+    serde_json::from_value(value).map_err(|error| StoreDamage::CheckpointNotJson.json_error(error))
+}
+
+fn open_store_file(path: &Path, damage: StoreDamage) -> io::Result<File> {
+    // Neither startup nor doctor should follow links or block on a FIFO.
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(damage.error("not a regular store file"));
+    }
+    File::open(path)
 }
 
 pub(super) fn missing_checkpoint() -> io::Error {
@@ -371,7 +384,9 @@ fn open_with_mode(
     metrics: &Arc<Metrics>,
     mode: OpenMode,
 ) -> io::Result<(State, Backend)> {
-    let (mut value, position) = match read_checkpoint(root, |path| File::open(path)) {
+    let (mut value, position) = match read_checkpoint(root, |path| {
+        open_store_file(path, StoreDamage::CheckpointNotJson)
+    }) {
         Ok(checkpoint) => checkpoint,
         Err(CheckpointError::Read(e)) if e.kind() == io::ErrorKind::NotFound => match mode {
             OpenMode::Initialize => {
@@ -389,10 +404,15 @@ fn open_with_mode(
     };
     if let Some(position) = position {
         let checkpoint_seq = position.seq;
-        let mut j = recover(root, &mut value, position)?;
-        j.checkpoint_seq = checkpoint_seq;
+        let replay = replay(root, &mut value, position, |path| {
+            open_store_file(path, StoreDamage::JournalCorrupt)
+        })?;
+        // Validate the full state before recovery can truncate or remove any files.
         let state = decode_state(value)?;
-        Ok((state, Backend::Journal(j)))
+        Ok((
+            state,
+            Backend::Journal(recover(root, replay, checkpoint_seq)?),
+        ))
     } else {
         let state = decode_state(value)?;
         // An old writer drops unknown checkpoint metadata. Its JSON is authoritative;
@@ -440,7 +460,7 @@ fn segments(root: &Path, epoch: Uuid) -> io::Result<Vec<Segment>> {
         {
             let first = first
                 .parse()
-                .map_err(|_| invalid("invalid journal segment name"))?;
+                .map_err(|_| StoreDamage::JournalCorrupt.error("invalid journal segment name"))?;
             segments.push(Segment {
                 path: entry.path(),
                 first,
@@ -476,9 +496,9 @@ fn replay(
             != position
                 .seq
                 .checked_add(1)
-                .ok_or_else(|| invalid("journal sequence exhausted"))?
+                .ok_or_else(|| StoreDamage::JournalCorrupt.error("journal sequence exhausted"))?
         {
-            return Err(invalid("gap between journal segments"));
+            return Err(StoreDamage::JournalCorrupt.error("gap between journal segments"));
         }
         let mut reader = BufReader::new(open(&segment.path)?);
         let mut valid = 0;
@@ -490,7 +510,7 @@ fn replay(
             let last = index + 1 == count && end == segment.bytes;
             if !valid_checksum {
                 if !last {
-                    return Err(invalid("corrupt interior journal frame"));
+                    return Err(StoreDamage::JournalCorrupt.error("corrupt interior journal frame"));
                 }
                 torn_tail = true;
                 break;
@@ -499,16 +519,22 @@ fn replay(
             // without allocating bytes for either the frame or the segment.
             reader.seek(SeekFrom::Start(valid + 65))?;
             let frame: Frame = serde_json::from_reader(reader.by_ref().take(length - 66))
-                .map_err(io::Error::other)?;
+                .map_err(|error| StoreDamage::JournalCorrupt.json_error(error))?;
             if frame.epoch != position.epoch || Some(frame.seq) != position.seq.checked_add(1) {
-                return Err(invalid("journal epoch or sequence mismatch"));
+                return Err(StoreDamage::JournalCorrupt.error("journal epoch or sequence mismatch"));
             }
-            frame.delta.apply(value)?;
+            frame
+                .delta
+                .apply(value)
+                .map_err(|error| StoreDamage::JournalCorrupt.error(error))?;
             position.seq = frame.seq;
             valid = end;
             reader.seek(SeekFrom::Start(valid))?;
         }
         segment.bytes = valid;
+    }
+    if position.seq == u64::MAX && segments.last().is_none_or(|s| s.first <= checkpoint_seq) {
+        return Err(StoreDamage::JournalCorrupt.error("journal sequence exhausted"));
     }
     Ok(Replay {
         position,
@@ -517,13 +543,12 @@ fn replay(
     })
 }
 
-fn recover(root: &Path, value: &mut Value, position: Position) -> io::Result<Journal> {
-    let checkpoint_seq = position.seq;
+fn recover(root: &Path, replay: Replay, checkpoint_seq: u64) -> io::Result<Journal> {
     let Replay {
         position,
         mut segments,
         torn_tail,
-    } = replay(root, value, position, |path| File::open(path))?;
+    } = replay;
     if torn_tail {
         let segment = segments
             .last()

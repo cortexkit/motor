@@ -1,5 +1,6 @@
 use crate::causes;
 use crate::hosted::check::{CLIENT_TOO_OLD, CLOCK_IS_BEHIND};
+use crate::storage::StoreDamage;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -167,7 +168,9 @@ impl HealthCache {
         &self,
         now: Instant,
         refusal: Option<&str>,
+        damage: Option<StoreDamage>,
     ) -> (HealthReport, Option<Causes>) {
+        let refusal = damage.map(StoreDamage::message).or(refusal);
         let stalled =
             now.saturating_duration_since(self.last_refresh.unwrap_or(self.created)) >= STALE_AFTER;
         let fresh = self.last_refresh.is_some() && !stalled;
@@ -198,7 +201,13 @@ impl HealthCache {
             connection["sign_in"] = json!(CHECKING);
         }
         let checked = account.and_then(|account| account["check"].as_str());
-        let hindrance = if refusal.is_some() {
+        let hindrance = if let Some(damage) = damage {
+            Some(Hindrance {
+                translation: damage.reason(),
+                reason: damage.message(),
+                summary: damage.message().trim_end_matches('.'),
+            })
+        } else if refusal.is_some() {
             Some(NOT_STARTED)
         } else if first_check {
             Some(FIRST_CHECK)
