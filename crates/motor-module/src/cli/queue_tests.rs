@@ -306,39 +306,6 @@ async fn run_reports_hosted_lease_wait_before_acceptance_once_per_change() {
 }
 
 #[test]
-fn queued_gate_hint_preserves_broker_advice() {
-    let mut status = queued(Uuid::now_v7(), Uuid::now_v7());
-    status.blocker = None;
-    for (label, gate, expected) in [
-        (
-            "a free Linux server (the broker has no free capacity)",
-            true,
-            "ck motor run: queued: waiting for a free Linux server (the broker has no free capacity); --allow-spill can start sooner\n",
-        ),
-        (
-            "an earlier job on this checkout; a time limit of 1 hour or less can start sooner",
-            true,
-            "ck motor run: queued: waiting for an earlier job on this checkout; a time limit of 1 hour or less with --allow-spill can start sooner\n",
-        ),
-        (
-            "a free Linux server (the broker has no free capacity)",
-            false,
-            "ck motor run: queued: waiting for a free Linux server (the broker has no free capacity)\n",
-        ),
-        (
-            "a free Windows server (the broker has no free capacity)",
-            true,
-            "ck motor run: queued: waiting for a free Windows server (the broker has no free capacity)\n",
-        ),
-    ] {
-        status.waiting_on = Some(label.into());
-        let mut err = Vec::new();
-        QueueDisplay::new(gate).observe(&status, &mut err);
-        assert_eq!(String::from_utf8(err).unwrap(), expected);
-    }
-}
-
-#[test]
 fn project_first_waits_read_as_a_sentence_and_the_advice_prints_once() {
     const FREE: &str = "a free Linux server (the broker has no free capacity)";
     const FIRST: &str = "another build of this project goes first: 01a29e4b-4fa9";

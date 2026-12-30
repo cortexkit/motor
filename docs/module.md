@@ -1163,10 +1163,12 @@ These changes can help a job start sooner, but do not guarantee it. The broker
 decides the time limit for overflow; a repeated lease keeps the spill setting it
 first sent. A gate job can opt in with `ck motor run --allow-spill` without giving
 up gate priority. Use `--offline` with `--allow-spill` if Linux jobs are online
-by default. Tests:
+by default. The advice to use `--allow-spill` or to do without network access
+appears only while the broker's refusal says `"overflow_open": true`, that is,
+while overflow machines take builds. Only `ck motor run` names its flag. Tests:
 `fleet_overflow_limits_reach_status_progress_and_queue_expiry`,
 `stored_allow_spill_presence_and_value_survive_lease_re_requests`,
-`queued_gate_hint_preserves_broker_advice`.
+`cloud_overflow_workspace_busy_and_malformed_limits_are_advisory`.
 
 `--return-path PATH` writes a file returned by the job back to the local
 checkout. Returned files from Linux and macOS keep their executable bit.

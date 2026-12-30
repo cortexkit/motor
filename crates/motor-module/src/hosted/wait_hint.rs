@@ -113,8 +113,14 @@ impl AccountLimit {
     }
 }
 
+/// What a lease refusal says about the overflow machines. It holds only until
+/// the broker's next answer.
 #[derive(Clone, Copy, Default)]
 pub(super) struct OverflowLimits {
+    /// The request didn't allow overflow, and overflow machines take builds at
+    /// the moment. Without this word no advice may promise that a build starts
+    /// sooner there: overflow can be closed for weeks.
+    open: bool,
     timeout_s: Option<u64>,
     vcpus: Option<u64>,
     memory_gib: Option<u64>,
@@ -122,9 +128,13 @@ pub(super) struct OverflowLimits {
 
 impl OverflowLimits {
     pub(super) fn from_refusal(reply: &Value) -> Self {
+        let open = reply["overflow_open"] == true;
         let overflow = &reply["overflow"];
         let Some(reasons) = overflow["blocked_by"].as_array() else {
-            return Self::default();
+            return Self {
+                open,
+                ..Self::default()
+            };
         };
         let limit = |reason, field: &str| {
             reasons
@@ -134,6 +144,7 @@ impl OverflowLimits {
                 .flatten()
         };
         Self {
+            open,
             timeout_s: limit("time_limit", "max_timeout_s"),
             vcpus: limit("vcpus", "max_vcpus"),
             memory_gib: limit("memory", "max_mem_mib")
@@ -238,6 +249,8 @@ pub(crate) struct WaitHint {
     pub(super) queue: Option<BrokerQueue>,
     pub(super) overflow: OverflowLimits,
     pub(super) network: bool,
+    /// The job came from `ck motor run`, so the advice can name its flag.
+    pub(super) command_line: bool,
     pub(super) order: ProjectOrder,
     pub(super) account_limit: Option<AccountLimit>,
 }
@@ -279,10 +292,10 @@ impl WaitHint {
         self.append(text, max_bytes);
     }
 
-    /// Adds only the advice for a sooner start.
+    /// Adds only the advice for a sooner start, in the first form that fits.
     pub(crate) fn append(self, text: &mut String, max_bytes: usize) {
-        for compact in [false, true] {
-            let Some(advice) = self.advice(compact) else {
+        for (compact, name_flag) in [(false, true), (true, true), (true, false)] {
+            let Some(advice) = self.advice(compact, name_flag) else {
                 return;
             };
             if text.len() + 2 + advice.len() <= max_bytes {
@@ -293,22 +306,36 @@ impl WaitHint {
         }
     }
 
-    fn advice(self, compact: bool) -> Option<String> {
+    fn advice(self, compact: bool, name_flag: bool) -> Option<String> {
+        let changes = self.changes_for_overflow(compact);
+        let flag =
+            (name_flag && self.command_line && self.overflow.open).then_some("--allow-spill");
+        // A job over the overflow limits needs both the smaller request and the
+        // flag, so they form one piece of advice.
+        let advice = match (changes, flag) {
+            (Some(changes), Some(flag)) => format!("{changes} with {flag}"),
+            (Some(changes), None) => changes,
+            (None, flag) => flag?.to_owned(),
+        };
+        Some(format!("{advice} can start sooner"))
+    }
+
+    /// What the request would have to be to fit on an overflow machine, when it
+    /// doesn't fit as it is.
+    fn changes_for_overflow(self, compact: bool) -> Option<String> {
         let limits = self.overflow;
+        let network = self.network && limits.open;
         let timeout = limits.timeout_s.map(|seconds| time_limit(seconds, compact));
         let vcpus = limits.vcpus.map(|n| format!("{n} vCPUs"));
         let memory = limits.memory_gib.map(|n| format!("{n} GiB"));
         let mut parts: Vec<_> = [timeout, vcpus, memory].into_iter().flatten().collect();
         if parts.is_empty() {
-            return self
-                .network
-                .then(|| "jobs without network access can start sooner".into());
+            return network.then(|| "jobs without network access".into());
         }
-        let changes = if !compact && !self.network && parts.len() == 1 && limits.timeout_s.is_some()
-        {
-            format!("a time limit of {} or less", parts[0])
+        if !compact && !network && parts.len() == 1 && limits.timeout_s.is_some() {
+            Some(format!("a time limit of {} or less", parts[0]))
         } else {
-            if self.network {
+            if network {
                 parts.push("no network".into());
             }
             let last = parts.pop().unwrap();
@@ -317,13 +344,12 @@ impl WaitHint {
             } else {
                 format!("{} and {last}", parts.join(", "))
             };
-            match (self.network, compact) {
+            Some(match (network, compact) {
                 (true, false) => format!("jobs with at most {list}"),
                 (true, true) => format!("up to {list}"),
                 (false, _) => format!("at most {list}"),
-            }
-        };
-        Some(format!("{changes} can start sooner"))
+            })
+        }
     }
 }
 

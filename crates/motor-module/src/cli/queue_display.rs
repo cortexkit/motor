@@ -15,7 +15,6 @@ pub(super) struct QueueDisplay {
     last: Option<(String, Option<Uuid>)>,
     upload_at: Option<Instant>,
     pub(super) started: bool,
-    offer_gate_spill: bool,
     offered_first: bool,
     /// The job's stream says what the preparation of its checkout is doing.
     preparing: bool,
@@ -25,13 +24,6 @@ pub(super) struct QueueDisplay {
 }
 
 impl QueueDisplay {
-    pub(super) fn new(offer_gate_spill: bool) -> Self {
-        Self {
-            offer_gate_spill,
-            ..Self::default()
-        }
-    }
-
     pub(super) fn started(&mut self, err: &mut dyn Write) {
         if !self.started {
             self.started = true;
@@ -140,16 +132,6 @@ impl QueueDisplay {
         };
         self.announced = true;
         let mut detail = detail;
-        if self.offer_gate_spill && status.blocker.is_none() && linux_lease_wait(waiting) {
-            // A job over the overflow limits needs both the smaller request and
-            // the flag, so they form one piece of advice.
-            match detail.strip_suffix(" can start sooner") {
-                Some(limits) => {
-                    detail = format!("{limits} with --allow-spill can start sooner");
-                }
-                None => detail.push_str("; --allow-spill can start sooner"),
-            }
-        }
         if let Some(offer) = offer {
             detail.push_str(offer);
             self.offered_first = true;

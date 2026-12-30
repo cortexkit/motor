@@ -2407,6 +2407,7 @@ impl Client {
             hint: Some(WaitHint {
                 fixed_vm,
                 network: !fixed_vm && request.network.is_some(),
+                command_line: caller == "direct",
                 ..WaitHint::default()
             }),
             since: Some(tokio::time::Instant::now()),

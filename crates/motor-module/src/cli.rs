@@ -869,10 +869,6 @@ pub trait ExecClient: Send + Sync {
     fn local_workspace(&self) -> Option<&Path> {
         None
     }
-    /// Whether this submission is a gate job that did not opt in to overflow.
-    fn offer_gate_spill(&self) -> bool {
-        false
-    }
     /// Start `exec.run`. Records arrive as the serialized `StreamRecord`
     /// bodies ck-motor emits.
     async fn run(&self, request: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError>;
@@ -1482,7 +1478,7 @@ async fn consume<C: ExecClient + ?Sized>(
     if let Some(id) = job_id.filter(|_| cancel_wanted) {
         cancel_sent = send_cancel(client, id, session.secret.as_deref(), name, err).await;
     }
-    let mut queue_display = QueueDisplay::new(name == "run" && client.offer_gate_spill());
+    let mut queue_display = QueueDisplay::default();
     // Most jobs start within seconds, so status is first read after 5 s and
     // then every 2 s; a job that starts promptly costs no status reads.
     let mut status_tick = tokio::time::interval_at(
@@ -2152,7 +2148,6 @@ pub struct SubcClient {
     hosted: bool,
     boat_only: bool,
     placement: Option<motor_lease::Placement>,
-    offer_gate_spill: bool,
     /// The name its routes are opened under.
     harness: &'static str,
 }
@@ -2195,7 +2190,6 @@ impl SubcClient {
             hosted: false,
             boat_only: false,
             placement: None,
-            offer_gate_spill: false,
             harness: "ck-motor-run",
         }
     }
@@ -2335,9 +2329,6 @@ fn route_open_refusal_is_transient(cause: Option<subc_client_rs::NotSentCause>) 
 impl ExecClient for SubcClient {
     fn local_workspace(&self) -> Option<&Path> {
         self.return_workspace.as_deref()
-    }
-    fn offer_gate_spill(&self) -> bool {
-        self.offer_gate_spill
     }
     async fn run(&self, request: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError> {
         let params = run_params(
@@ -2526,13 +2517,6 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
     client.hosted = args.hosted;
     client.boat_only = args.boat_only;
     client.placement = args.placement;
-    client.offer_gate_spill = matches!(
-        request.platform,
-        None | Some(motor_protocol::Platform::Linux)
-    ) && !client.allow_spill
-        && !client.hosted
-        && !client.boat_only
-        && client.placement.is_none();
     let mut out = console::Console::new(std::io::stdout());
     let mut err = console::Console::new(std::io::stderr());
     drive_run_recorded(

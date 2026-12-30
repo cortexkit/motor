@@ -193,6 +193,67 @@ fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
             .as_deref(),
         Some("an earlier job on this checkout; a time limit of 1 hour or less can start sooner"),
     );
+    // The advice may promise an overflow machine only while the broker says that
+    // they take builds, and name the flag only to whoever can type it.
+    for (blocked, network, open, command_line, expected) in [
+        (false, false, true, true, "; --allow-spill can start sooner"),
+        (false, false, true, false, ""),
+        (false, false, false, true, ""),
+        (
+            true,
+            false,
+            true,
+            true,
+            "; at most 12 GiB with --allow-spill can start sooner",
+        ),
+        (
+            true,
+            false,
+            false,
+            true,
+            "; at most 12 GiB can start sooner",
+        ),
+        (
+            false,
+            true,
+            true,
+            false,
+            "; jobs without network access can start sooner",
+        ),
+        (
+            false,
+            true,
+            true,
+            true,
+            "; jobs without network access with --allow-spill can start sooner",
+        ),
+        (false, true, false, true, ""),
+        (false, true, false, false, ""),
+    ] {
+        let mut body = serde_json::json!({"error": "no_capacity"});
+        if blocked {
+            body["overflow"] = serde_json::json!({"blocked_by": ["memory"], "max_mem_mib": 12800});
+        }
+        if open {
+            body["overflow_open"] = true.into();
+        }
+        let hint = WaitHint {
+            network,
+            command_line,
+            ..hint(&body)
+        };
+        let mut label = "waiting".to_owned();
+        hint.append(&mut label, 120);
+        assert_eq!(label, format!("waiting{expected}"), "{body}");
+    }
+    let unknown = serde_json::json!({"error": "no_capacity", "overflow_open": "yes"});
+    let mut label = "waiting".to_owned();
+    WaitHint {
+        command_line: true,
+        ..hint(&unknown)
+    }
+    .append(&mut label, 120);
+    assert_eq!(label, "waiting");
     for (overflow, expected) in [
         (
             serde_json::json!({"blocked_by": ["future_reason", "time_limit", "vcpus", "memory"], "max_timeout_s": "3600", "max_mem_mib": 12800}),

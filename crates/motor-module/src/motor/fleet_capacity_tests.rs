@@ -255,13 +255,13 @@ async fn fleet_overflow_limits_reach_status_progress_and_queue_expiry() {
         (
             "legacy",
             true,
-            "; jobs without network access can start sooner",
-            "; jobs without network access can start sooner",
+            "; jobs without network access with --allow-spill can start sooner",
+            "; jobs without network access with --allow-spill can start sooner",
         ),
         (
             "everything",
             true,
-            "; jobs with at most 1 hour, 7 vCPUs, 14 GiB and no network can start sooner",
+            "; jobs with at most 1 hour, 7 vCPUs, 14 GiB and no network with --allow-spill can start sooner",
             "; up to 1h, 7 vCPUs, 14 GiB and no network can start sooner",
         ),
         ("legacy", false, "", ""),
@@ -271,10 +271,15 @@ async fn fleet_overflow_limits_reach_status_progress_and_queue_expiry() {
         let reply = vectors[sample]["reply"]["body_bytes"]
             .as_str()
             .unwrap_or(r#"{"error":"no_capacity"}"#);
+        let mut reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+        if network {
+            // A job with internet access never allows overflow.
+            reply["overflow_open"] = true.into();
+        }
         h.lease_replies
             .lock()
             .unwrap()
-            .push_back((503, serde_json::from_str(reply).unwrap(), "5"));
+            .push_back((503, reply, "5"));
         let mut req = request(&repo)
             .with_timeout(5400)
             .with_progress(true)
