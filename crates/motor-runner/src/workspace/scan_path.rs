@@ -1,5 +1,6 @@
 //! Descriptor-relative inspection of a job-written tree without following symlinked ancestors.
 use super::*;
+use aws_lc_rs::digest;
 use std::{
     ffi::{CStr, CString, OsString},
     fs::File,
@@ -10,9 +11,10 @@ use std::{
     },
 };
 
-// Snapshot comparisons must not read a guest-selected disk image or an
-// indefinitely growing file. Larger inputs are conservatively reported changed.
+// Git can buffer its entire input while applying clean conversions. For
+// larger files, compare the raw blob ID instead, with a separate scan budget.
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LARGE_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How many regular files make it worth starting the Git processes that a
 /// comparison of many files at once needs.
@@ -143,12 +145,21 @@ impl Entry {
 /// Git stores a file as it is unless the path's attributes name a conversion or
 /// its line endings are converted. Files for which neither can happen are
 /// compared with the snapshot's content, read for many files at once. Every
-/// other path is hashed by a Git process of its own, which applies the
-/// conversions.
+/// other small file is hashed by a Git process of its own, which applies the
+/// conversions. Large files are compared by their raw Git blob IDs.
 pub(super) fn matches_snapshots(
     scan: &ChangeScan<'_>,
     objects: &Path,
     entries: &[(PathBuf, SnapshotEntry)],
+) -> io::Result<Vec<bool>> {
+    matches_snapshots_with_budget(scan, objects, entries, MAX_LARGE_SCAN_BYTES)
+}
+
+fn matches_snapshots_with_budget(
+    scan: &ChangeScan<'_>,
+    objects: &Path,
+    entries: &[(PathBuf, SnapshotEntry)],
+    mut large_bytes_left: u64,
 ) -> io::Result<Vec<bool>> {
     let mut compared: Vec<Option<bool>> = vec![None; entries.len()];
     let unconverted = unconverted_files(scan, objects, entries)?;
@@ -174,7 +185,13 @@ pub(super) fn matches_snapshots(
             let content = take_content(&mut contents, blob, size)
                 .ok_or_else(|| invalid("cat-file --batch answered another object"))?;
             let (name, entry) = &entries[index];
-            compared[index] = Some(matches_snapshot(scan, name, entry, Some(content))?);
+            compared[index] = Some(matches_snapshot(
+                scan,
+                name,
+                entry,
+                Some(content),
+                &mut large_bytes_left,
+            )?);
         }
     }
     entries
@@ -182,7 +199,7 @@ pub(super) fn matches_snapshots(
         .zip(compared)
         .map(|((name, entry), compared)| match compared {
             Some(matches) => Ok(matches),
-            None => matches_snapshot(scan, name, entry, None),
+            None => matches_snapshot(scan, name, entry, None, &mut large_bytes_left),
         })
         .collect()
 }
@@ -283,13 +300,44 @@ fn take_content<'a>(contents: &mut &'a [u8], blob: &str, size: u64) -> Option<&'
     Some(content)
 }
 
+fn large_file_matches(mut file: impl Read, size: u64, oid: &str) -> io::Result<bool> {
+    let algorithm = match oid.len() {
+        40 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+        64 => &digest::SHA256,
+        _ => return Ok(false),
+    };
+    // Hash the Git blob header as well as the raw content. Streaming the
+    // snapshot from Git instead could buffer a whole packed delta object.
+    let mut context = digest::Context::new(algorithm);
+    context.update(format!("blob {size}\0").as_bytes());
+    let mut block = [0; 32 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let count = remaining.min(block.len() as u64) as usize;
+        file.read_exact(&mut block[..count])?;
+        context.update(&block[..count]);
+        remaining -= count as u64;
+    }
+    if file.read(&mut block[..1])? != 0 {
+        return Ok(false);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    Ok(context
+        .finish()
+        .as_ref()
+        .iter()
+        .flat_map(|&byte| [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
+        .eq(oid.bytes()))
+}
+
 /// `unconverted` is the snapshot's content for a file that no attribute makes
 /// Git convert.
-pub(super) fn matches_snapshot(
+fn matches_snapshot(
     scan: &ChangeScan<'_>,
     name: &Path,
     snapshot: &SnapshotEntry,
     unconverted: Option<&[u8]>,
+    large_bytes_left: &mut u64,
 ) -> io::Result<bool> {
     let entry = match lookup(scan.path, name)? {
         Lookup::Entry(entry) => entry,
@@ -303,6 +351,7 @@ pub(super) fn matches_snapshot(
             git_input(command, entry.read_link()?.as_encoded_bytes())?
         }
         "100644" | "100755" if entry.kind() == libc::S_IFREG => {
+            let observed_large = entry.stat.st_size > MAX_HASH_BYTES as i64;
             // O_NONBLOCK prevents a replaced FIFO from blocking the scanner.
             let file = match open_at(
                 entry.parent.as_raw_fd(),
@@ -310,15 +359,32 @@ pub(super) fn matches_snapshot(
                 libc::O_RDONLY | libc::O_NONBLOCK,
             ) {
                 Ok(file) => file,
-                Err(error) if unavailable(&error) => return Ok(false),
+                Err(error) if observed_large || unavailable(&error) => return Ok(false),
                 Err(error) => return Err(error),
             };
-            let metadata = file.metadata()?;
+            let metadata = match file.metadata() {
+                Ok(metadata) => metadata,
+                Err(_) if observed_large => return Ok(false),
+                Err(error) => return Err(error),
+            };
             if !metadata.is_file()
-                || metadata.len() > MAX_HASH_BYTES
                 || (metadata.permissions().mode() & 0o100 != 0) != (snapshot.mode == "100755")
             {
                 return Ok(false);
+            }
+            let size = metadata.len();
+            if size > MAX_HASH_BYTES {
+                // Batched snapshot blobs are small, so their raw bytes cannot
+                // match a large file and no large read is needed.
+                if unconverted.is_some() {
+                    return Ok(false);
+                }
+                let Some(remaining) = large_bytes_left.checked_sub(size) else {
+                    *large_bytes_left = 0;
+                    return Ok(false);
+                };
+                *large_bytes_left = remaining;
+                return Ok(large_file_matches(file, size, &snapshot.blob).unwrap_or(false));
             }
             // Bound the read as well as the initial size check: the descriptor
             // could grow, and virtual files can report a length of zero.
@@ -364,4 +430,66 @@ pub(super) fn matches_snapshot(
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim_end() == snapshot.blob)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_test_support::ScratchDir;
+
+    #[test]
+    fn large_file_budget_allows_exact_fit_and_stops_after_first_nonfit() {
+        let repo = ScratchDir::new("motor-large-scan-budget");
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let size = MAX_HASH_BYTES + 1;
+        let entries = [
+            ("fits", size),
+            ("too-big", size + 1),
+            ("would-fit", size),
+            ("small", 1),
+        ]
+        .map(|(name, size)| {
+            let file = File::create(repo.join(name)).unwrap();
+            file.set_len(size).unwrap();
+            let blob = git(
+                &repo,
+                &["-c", "core.bigFileThreshold=1", "hash-object", "-w", name],
+            )
+            .unwrap();
+            (
+                PathBuf::from(name),
+                SnapshotEntry {
+                    mode: "100644".into(),
+                    blob,
+                },
+            )
+        });
+        let scan = ChangeScan::trusted(&repo);
+        assert_eq!(
+            matches_snapshots_with_budget(&scan, &repo, &entries[..1], size).unwrap(),
+            [true]
+        );
+        assert_eq!(
+            matches_snapshots_with_budget(&scan, &repo, &entries, 2 * size).unwrap(),
+            [true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn large_comparison_matches_git_sha256_and_requires_declared_length_and_eof() {
+        let repo = ScratchDir::new("motor-large-scan-sha256");
+        git(&repo, &["init", "--quiet", "--object-format=sha256"]).unwrap();
+        fs::write(repo.join("input"), b"content").unwrap();
+        let oid = git(&repo, &["hash-object", "-w", "input"]).unwrap();
+        assert_eq!(oid.len(), 64);
+        assert!(large_file_matches(&b"content"[..], 7, &oid).unwrap());
+        let error = large_file_matches(&b"conten"[..], 7, &oid).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let mut growing = &b"contentxx"[..];
+        assert!(!large_file_matches(&mut growing, 7, &oid).unwrap());
+        assert_eq!(
+            growing, b"x",
+            "only one byte past the declared length is read"
+        );
+    }
 }

@@ -369,22 +369,46 @@ fn workspace_changes_compare_many_files_like_git_does() {
 
 #[cfg(unix)]
 #[test]
-fn workspace_changes_report_oversized_snapshot_file_changed() {
-    let scratch = ScratchDir::new("motor-workspace-changes-size-cap");
-    let repo = committed_repo(&scratch, "size-cap");
-    let file = fs::File::create(repo.join("oversized")).unwrap();
-    file.set_len(64 * 1024 * 1024 + 1).unwrap();
-    let entry = SnapshotEntry {
-        mode: "100644".into(),
-        blob: git(&repo, &["hash-object", "oversized"]).unwrap(),
+fn workspace_changes_omit_unchanged_large_snapshot_file() {
+    use std::{
+        io::Write,
+        os::unix::fs::{symlink, PermissionsExt},
     };
-    assert!(!scan_path::matches_snapshot(
-        &ChangeScan::trusted(&repo),
-        Path::new("oversized"),
-        &entry,
-        None
-    )
-    .unwrap());
+
+    let scratch = ScratchDir::new("motor-workspace-changes-large");
+    let trees = trees(&scratch);
+    fs::create_dir_all(&trees.state).unwrap();
+    let repo = committed_repo(&scratch, "large");
+    git(&repo, &["config", "core.bigFileThreshold", "1"]).unwrap();
+    let path = repo.join("large-input");
+    let size = 64 * 1024 * 1024 + 1;
+    fs::File::create(&path).unwrap().set_len(size).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let commit = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+    let tree = trees.tree_hash(&repo).unwrap();
+    let scan = || trees.changes(&repo, &[], Some(baseline(&repo, &commit, &tree)));
+
+    assert!(
+        scan().unwrap().is_empty(),
+        "unchanged large input was reported"
+    );
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(scan().unwrap(), ["large-input"]);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let saved = scratch.join("large-input");
+    fs::rename(&path, &saved).unwrap();
+    symlink(&saved, &path).unwrap();
+    assert_eq!(scan().unwrap(), ["large-input"]);
+    fs::remove_file(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+
+    let file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.set_len(size - 1).unwrap();
+    (&file).write_all(b"x").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), size);
+    assert_eq!(scan().unwrap(), ["large-input"]);
 }
 
 #[cfg(unix)]
@@ -400,24 +424,21 @@ fn workspace_changes_confine_snapshot_symlink_leaf_parents() {
     hash.args(["hash-object", "--stdin"]);
     let output = git_input(hash, b"missing-target").unwrap();
     assert!(output.status.success());
-    let entry = SnapshotEntry {
-        mode: "120000".into(),
-        blob: String::from_utf8(output.stdout).unwrap().trim().into(),
-    };
-    let scan = || {
-        scan_path::matches_snapshot(
-            &ChangeScan::trusted(&repo),
-            Path::new("src/link"),
-            &entry,
-            None,
-        )
-    };
-    assert!(scan().unwrap());
+    let entries = [(
+        PathBuf::from("src/link"),
+        SnapshotEntry {
+            mode: "120000".into(),
+            blob: String::from_utf8(output.stdout).unwrap().trim().into(),
+        },
+    )];
+    let scan =
+        || scan_path::matches_snapshots(&ChangeScan::trusted(&repo), &repo, &entries).unwrap()[0];
+    assert!(scan());
     fs::rename(repo.join("src"), scratch.join("sentinel")).unwrap();
     symlink("../sentinel", repo.join("src")).unwrap();
-    assert!(!scan().unwrap());
+    assert!(!scan());
     fs::remove_dir_all(scratch.join("sentinel")).unwrap();
-    assert!(!scan().unwrap());
+    assert!(!scan());
 }
 
 /// A repository with one committed file, `source`.

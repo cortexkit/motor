@@ -1720,6 +1720,7 @@ dependencies = [
 name = "motor-runner"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "cortexkit-cow",
  "cortexkit-test-support",

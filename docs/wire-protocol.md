@@ -218,6 +218,19 @@ The record also carries:
   guest; the runner converts the guest's `C:\m` paths to this form. Test:
   `windows_backend_reports_workspace_changes_relative_to_checkout_root`
   (`crates/motor-runner/src/tests/windows_backend.rs`).
+  On Linux and macOS, a regular file from the caller's uncommitted inputs
+  whose current size is greater than 64 MiB is compared by raw Git blob ID,
+  not by applying Git's clean filters or line-ending conversions. To omit it
+  from the list, the runner must read its declared length and reach EOF, and
+  its raw blob ID and executable bit must match the snapshot. An unreadable
+  file or one whose raw content differs from the stored blob is reported as
+  changed, even if a Git conversion would make the content match. The runner
+  charges the declared size of each attempted large comparison against a
+  2 GiB budget per scan, even if the comparison fails. A file that exactly
+  fits the remaining budget can be compared; the first file that does not
+  fit and all remaining large inputs are reported as changed without reading
+  their contents for the comparison. Files at or below 64 MiB are not charged
+  to this budget and keep their usual Git conversion behavior.
 - Optional `pipestatus`: the exit code of each part of the command's last
   pipeline, in order, as 2 to 64 integers from 0 to 255. `outcome` holds only
   what bash reports, the code of the last part, so `false | cat` is
