@@ -213,8 +213,9 @@ mod execution {
         process.as_std_mut().gid(user.gid).uid(user.uid);
         // std clears the group list after it has set the gid. On macOS the list's
         // first entry is the effective gid, so clearing it as root puts root's
-        // group back, and the command would start with it. Set the gid once more:
-        // the account may, because it already is its real gid.
+        // group back, and the command would start with it. Set the gid once more
+        // in the child. It is no longer root by then, but an account may always
+        // switch to its real gid.
         // The hook calls only libc credential functions and constructs OS errors.
         let gid = user.gid;
         unsafe {
