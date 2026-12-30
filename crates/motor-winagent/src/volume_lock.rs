@@ -7,8 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Well below the host's limit for the whole dismount (`REPLY_TIMEOUT_MS`).
-const WAIT: Duration = Duration::from_secs(20);
+/// Below the host's limit for the whole dismount (`REPLY_TIMEOUT_MS`). In a job
+/// that ran a Go build and then Cargo tests, the volume stayed in use for 10 to
+/// 15 seconds after the last process had ended.
+const WAIT: Duration = Duration::from_secs(40);
 const PAUSE: Duration = Duration::from_millis(100);
 
 const ERROR_ACCESS_DENIED: i32 = 5;
@@ -77,7 +79,7 @@ mod tests {
             result.unwrap_err().raw_os_error(),
             Some(ERROR_SHARING_VIOLATION)
         );
-        assert_eq!(tries, 201);
+        assert_eq!(tries, 401);
     }
 
     #[test]
