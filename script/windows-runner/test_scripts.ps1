@@ -111,7 +111,7 @@ if ($MemoryOnly) { Write-Host "PASS $count PowerShell parser/VM size checks"; re
 & "$PSScriptRoot\test_windows_updates.ps1"
 $count += 3
 
-function New-PeerHelloFixture([string]$Nonce, [int]$Version = 10) {
+function New-PeerHelloFixture([string]$Nonce, [int]$Version = 11) {
     $frameText = ConvertTo-Json -InputObject ([ordered]@{kind='hello'; nonce=$Nonce; version=$Version}) -Compress
     $framePayload = [Text.UTF8Encoding]::new($false, $true).GetBytes($frameText)
     $frameLength = $framePayload.Length
@@ -130,7 +130,7 @@ if ($PeerHelloOnly) {
     $null = Convert-RunnerPeerHello $frame $nonce
     Write-Host 'PASS peer-current-protocol-hello'
     $rejected = $false
-    try { $null = Convert-RunnerPeerHello (New-PeerHelloFixture $nonce 9) $nonce } catch { $rejected = $true }
+    try { $null = Convert-RunnerPeerHello (New-PeerHelloFixture $nonce 10) $nonce } catch { $rejected = $true }
     if (-not $rejected) { throw 'FAIL peer-previous-protocol-hello-rejected' }
     Write-Host 'PASS peer-previous-protocol-hello-rejected'
     Write-Host "PASS $($count + 2) PowerShell parser/peer Hello checks"

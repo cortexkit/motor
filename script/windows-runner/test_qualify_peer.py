@@ -91,6 +91,14 @@ class PeerQualificationTests(unittest.TestCase):
         self.assertIn("Convert-RunnerPeerHello $frame $nonce", fixtures)
         self.assertIn("Initialize-RunnerPeerSocket", fixtures)
 
+    def test_hello_version_matches_the_guest_agent(self):
+        # The fixtures run only on a Windows machine, during an installation.
+        agent = (HERE.parents[1] / "crates/motor-winagent/src/lib.rs").read_text()
+        version = re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", agent)[1]
+        fixtures = (HERE / "test_scripts.ps1").read_text()
+        self.assertIn(f"$hello.version -ne {version} -or", self.helper)
+        self.assertIn(f"[int]$Version = {version})", fixtures)
+
     def test_installer_deploys_peer_qualification_helper(self):
         self.assertIn("'qualify-peer.ps1'", (HERE / "install.ps1").read_text())
         self.assertIn('. "$PSScriptRoot\\qualify-peer.ps1"', self.control)
