@@ -17,9 +17,9 @@ host, not a required guest image version. Obtain the exact named IPSW from Apple
 or the operator's retained copy; `restore` checks its size and hash before use.
 
 Rust versions and components are derived from the read-only build-server
-manifest. The rebuild recipe also installs Rust **1.100.0** beside **1.99.0**, with
-the same components and native target; **1.99.0 remains the default** and the source
-of the independent stable copy. Rust 1.92.0, `llvm-tools`, `rust-analyzer` and Bun
+manifest. Rust **1.100.0** is the default and includes the Intel Mac target for
+cross-compilation. Rust **1.99.0** is the source of the independent stable copy.
+The image includes Go **1.27.5** and `gofmt`. Rust 1.92.0, `llvm-tools`, `rust-analyzer` and Bun
 1.4.4 are included. CMake **4.2.3**, matching the Linux manifest, comes from
 Kitware's official `cmake-4.2.3-macos-universal.tar.gz`, pinned by SHA-256
 `c2302d3e9c48daabee5ea7c4db4b2b93b989bcc89dae8b760880e00120641b5b`
@@ -221,6 +221,40 @@ sealed image changes, so the image need not be rebuilt and resealed. The agent
 uses only tools every macOS guest has: `/usr/sbin/diskutil`, `/usr/bin/plutil` and
 `/sbin/mount_apfs`. After installing, run
 `script/macos-runner/build-disk-e2e.sh` (below) once on the VM host.
+
+### Add Go and the Intel target to a sealed image
+
+For a sealed Arm-only Rust 1.100.0 image without Go, use `tools-swap` instead
+of `agent-swap`. The source must have a locked build account. Both operations
+use the same clone, agent, privacy grant and seal checks. Never boot the source
+or change its files to prepare inputs.
+
+1. As the operator, make a private copy of the original Rust 1.100.0 toolchain
+   under a separate `RUSTUP_HOME/toolchains/1.100.0-aarch64-apple-darwin`.
+   Using the pinned `rustup` in that environment, run `rustup target add
+   x86_64-apple-darwin --toolchain 1.100.0-aarch64-apple-darwin`. Set `RUSTLIB`
+   to the copy's `lib/rustlib`. Download the pinned Go archive as `GO_ARCHIVE`.
+2. Measure the original and updated toolchain with `parity.tree_digest` and
+   verify the original against the old lock. Review and commit the updated lock
+   with the new tree digest, Intel target and component, Go source and executable
+   digests, job environment and agent. Other changes are refused.
+3. Stop all VMs using the source. Run the following on the dedicated host:
+
+   ```sh
+   sudo python3 script/macos-runner/image.py tools-swap \
+     --from "$SEALED_IMAGE" --to "$UPDATED_IMAGE" --agent "$NEW_MACAGENT" \
+     --go-archive "$GO_ARCHIVE" --rustlib "$RUSTLIB"
+   script/macos-runner/build-disk-probe.sh "$MACVM" "$UPDATED_IMAGE" "$NEW_WORK_DIRECTORY" \
+     --verify-tools script/macos-runner/parity.py
+   ```
+
+The update copies only the Intel libraries and three installation records from
+`RUSTLIB`. It checks the complete Rust tree before and after the change. The
+probe must pass both USB reuse and tool verification. It checks the toolchain
+as `motorjob`, including write permissions, an offline Go build and test, and
+the architecture of a linked Intel executable. It does not run Intel code.
+Keep the old image and matching programs for rollback. Before serving jobs,
+run the [checks against the installed runner](../../docs/macos-runner.md#runner-configuration-and-operator-lane).
 
 ### Build disk end-to-end check
 

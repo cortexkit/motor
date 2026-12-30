@@ -122,7 +122,7 @@ On Linux:
 - **Libraries with headers:** among others `libssl-dev`, `libsqlite3-dev`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libwayland-dev`, `libfontconfig-dev`, `libasound2-dev`, `libncurses-dev`, `libxml2-dev`, `liblzma-dev` and `libuv1-dev`.
 - **Others:** Git, Python 3, `ripgrep`, `rsync`, `curl`, `wget`, `zip`, `unzip`, `zstd`, `sqlite3`, `strace` and `xvfb`.
 
-On Windows: Rust 1.99.0 (the default and `stable`), 1.99.1 and 1.100.0. New Windows images also include Go 1.27.5 and `gofmt`. On macOS: the same Rust versions as on Linux. The current macOS image does not include Go.
+On Windows: Rust 1.99.0 (the default and `stable`), 1.99.1 and 1.100.0. New Windows images also include Go 1.27.5 and `gofmt`. On macOS: the same Rust versions as on Linux. New macOS images include Go 1.27.5, `gofmt` and the `x86_64-apple-darwin` target for Rust 1.100.0. You can build for Intel Macs but need an Intel Mac to test startup there.
 
 If your project has a `rust-toolchain.toml`, write one of these versions there, with all three numbers:
 

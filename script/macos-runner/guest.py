@@ -76,14 +76,16 @@ def install_cmake(archive, scratch):
         (PREFIX / "bin" / name).symlink_to("../cmake/bin/" + name)
 
 
-def install_go(archive):
-    install = PREFIX / "go"
-    links = [PREFIX / "bin" / name for name in parity.GO_TOOLS]
+def install_go(archive, *, prefix=None):
+    # Offline updates supply the mounted clone; full builds run in the guest.
+    prefix = PREFIX if prefix is None else prefix
+    install = prefix / "go"
+    links = [prefix / "bin" / name for name in parity.GO_TOOLS]
     if any(os.path.lexists(path) for path in [install, *links]):
         raise ValueError("Go installation paths must be fresh")
     # Check and extract the same bytes. The uploaded input lives in the build
     # account's scratch directory; only root can change this private copy.
-    with tempfile.TemporaryDirectory(prefix=".go-install-", dir=PREFIX) as directory:
+    with tempfile.TemporaryDirectory(prefix=".go-install-", dir=prefix) as directory:
         stage = Path(directory)
         verified = stage / "go.tar.gz"
         shutil.copyfile(archive, verified)

@@ -539,6 +539,87 @@ class RebuildRecipeTests(unittest.TestCase):
         unpack.assert_not_called()
         self.assertEqual(list(prefix.iterdir()), [prefix / "bin"])
 
+    def offline_inputs(self):
+        archive, prefix = self.go_archive()
+        source = dict(parity.GO_SOURCE, sha256=parity.digest(archive))
+        patcher = patch.object(parity, "GO_SOURCE", source)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        manifest = ready()
+        for name in parity.GO_TOOLS:
+            manifest["tools"][name]["sha256"] = hashlib.sha256(("bin/" + name).encode()).hexdigest()
+        old = copy.deepcopy(manifest)
+        remove_go(old)
+        remove_intel(old)
+        old["agent"]["sha256"] = "1" * 64
+        chain = prefix / "rustup/toolchains" / parity.REBUILD_RUST
+        lib = chain / "lib/rustlib"
+        lib.mkdir(parents=True)
+        for name in ("components", "multirust-config.toml"):
+            (lib / name).write_bytes(b"old")
+        old["rust_toolchains"][parity.REBUILD_RUST]["sha256"] = parity.tree_digest(chain)
+        staged = self.root / "staged"
+        shutil.copytree(chain, staged)
+        rustlib = staged / "lib/rustlib"
+        for name in ("components", "multirust-config.toml", "manifest-" + parity.INTEL_STD):
+            (rustlib / name).write_bytes(b"new")
+        libs = rustlib / parity.INTEL_TARGET / "lib"
+        libs.mkdir(parents=True)
+        (libs / "libstd-intel.rlib").write_bytes(b"Intel")
+        manifest["rust_toolchains"][parity.REBUILD_RUST]["sha256"] = parity.tree_digest(staged)
+        return SimpleNamespace(go_archive=archive, rustlib=rustlib), old, manifest
+
+    @staticmethod
+    def unprivileged_seal(path, mode):
+        path.chmod(mode)
+
+    def test_offline_tools_install_only_the_reviewed_additions(self):
+        args, old, manifest = self.offline_inputs()
+        with patch.object(image, "seal_tool", self.unprivileged_seal):
+            image.install_tools(self.root, args, old, manifest)
+        prefix = self.root / "opt/motor"
+        for name in parity.GO_TOOLS:
+            self.assertEqual(os.readlink(prefix / "bin" / name), "../go/bin/" + name)
+            self.assertEqual(stat.S_IMODE((prefix / "bin" / name).stat().st_mode), 0o555)
+        lib = prefix / "rustup/toolchains" / parity.REBUILD_RUST / "lib/rustlib"
+        self.assertEqual((lib / "components").read_bytes(), b"new")
+        std = lib / parity.INTEL_TARGET / "lib/libstd-intel.rlib"
+        self.assertEqual(std.read_bytes(), b"Intel")
+        self.assertEqual(stat.S_IMODE(std.stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE((prefix / "go/src/fmt/print.go").stat().st_mode), 0o444)
+
+    def test_offline_tools_check_both_rust_trees_and_reject_links(self):
+        args, old, manifest = self.offline_inputs()
+        changed = copy.deepcopy(manifest)
+        changed["clt"]["version"] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "unrelated"):
+            image.install_tools(self.root, args, old, changed)
+        with self.assertRaisesRegex(ValueError, "already includes Go"):
+            image.check_tools_update(manifest, manifest)
+        changed = copy.deepcopy(old)
+        changed["rust_toolchains"][parity.REBUILD_RUST]["sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "source lock"):
+            image.install_tools(self.root, args, changed, manifest)
+        lib = args.rustlib / parity.INTEL_TARGET / "lib"
+        lib.rename(args.rustlib / "elsewhere")
+        lib.symlink_to(args.rustlib / "elsewhere")
+        with self.assertRaisesRegex(ValueError, "symlinks"):
+            image.install_tools(self.root, args, old, manifest)
+        lib.unlink()
+        (args.rustlib / "elsewhere").rename(lib)
+        (lib / "libstd-intel.rlib").write_bytes(b"different")
+        with patch.object(image, "seal_tool", self.unprivileged_seal), self.assertRaisesRegex(ValueError, "Intel pin"):
+            image.install_tools(self.root, args, old, manifest)
+        self.assertFalse((self.root / "opt/motor/go").exists())
+
+    def test_offline_tools_check_permissions_after_installation(self):
+        path = self.root / "tool"
+        path.touch()
+        with patch.object(image.os, "chown") as owner, patch.object(Path, "stat", return_value=SimpleNamespace(
+                st_uid=501, st_gid=0, st_mode=0o555)), self.assertRaisesRegex(ValueError, "ownership"):
+            image.seal_tool(path, 0o555)
+        owner.assert_called_once_with(path, 0, 0)
+
     def test_go_install_keeps_standard_library_and_readonly_cli_without_overlay(self):
         archive, prefix = self.go_archive()
         source = dict(parity.GO_SOURCE, sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
@@ -2203,6 +2284,16 @@ class OfflineImageTests(unittest.TestCase):
         self.swap(manifest)
         self.assertEqual(json.loads((self.swap_args.destination / "image.json").read_text())["guest_services"], receipt)
         self.assertEqual(json.loads(guest_seal.read_text())["guest_services"], receipt)
+
+    def test_tools_swap_refuses_already_updated_clone_and_leaves_source_intact(self):
+        manifest = self.swap_inputs()
+        self.swap_args.operation = "tools-swap"
+        before = {p.name: parity.digest(p) for p in self.bundle.iterdir()}
+        with self.assertRaisesRegex(ValueError, "already includes Go"):
+            self.swap(manifest)
+        self.assertEqual(before, {p.name: parity.digest(p) for p in self.bundle.iterdir()})
+        self.assertFalse(self.swap_args.destination.exists())
+        self.assertFalse(self.mount.exists())
 
     def test_agent_swap_clones_replaces_atomically_and_reseals_without_touching_source(self):
         manifest = self.swap_inputs()

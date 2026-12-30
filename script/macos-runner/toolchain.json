@@ -116,7 +116,8 @@
     "1.100.0-aarch64-apple-darwin": {
       "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
       "targets": [
-        "aarch64-apple-darwin"
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin"
       ],
       "components": [
         "cargo-aarch64-apple-darwin",
@@ -124,11 +125,12 @@
         "llvm-tools-aarch64-apple-darwin",
         "rust-analyzer-aarch64-apple-darwin",
         "rust-std-aarch64-apple-darwin",
+        "rust-std-x86_64-apple-darwin",
         "rustc-aarch64-apple-darwin",
         "rustfmt-aarch64-apple-darwin"
       ],
       "rustc_verbose": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: aarch64-apple-darwin\nrelease: 1.100.0\nLLVM version: 23.1.5",
-      "sha256": "cde4cfcb519c3568c64dc5ababead0f2a3e09933aaf2bcbcc9e2cdda806c96bf",
+      "sha256": "e55857216f572573d857e27d70b64dfb19a5a485980e458c062d8011d4c6c60c",
       "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)"
     }
   },
@@ -449,6 +451,11 @@
       "version": "4.2.3",
       "url": "https://github.com/Kitware/CMake/releases/download/v4.2.3/cmake-4.2.3-macos-universal.tar.gz",
       "sha256": "c2302d3e9c48daabee5ea7c4db4b2b93b989bcc89dae8b760880e00120641b5b"
+    },
+    "go": {
+      "version": "1.27.5",
+      "url": "https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz",
+      "sha256": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
     }
   },
   "tools": {
@@ -471,11 +478,20 @@
       "path": "/opt/motor/bin/cmake",
       "version": "cmake version 4.2.3",
       "sha256": "08f1530c0d3afa6ab48860b10cf0e5c0a86ca93fe0fa901e0edef62204227490"
+    },
+    "go": {
+      "path": "/opt/motor/bin/go",
+      "version": "go version go1.27.5 darwin/arm64",
+      "sha256": "36596af896fb5cf4601a7a061e2df0df2a9367179692a0bf11a230908ffbf972"
+    },
+    "gofmt": {
+      "path": "/opt/motor/bin/gofmt",
+      "sha256": "260cc82b2917dfd06ed9432d4238c2a349b6cbe4e3b50e3481a1df7d79253b82"
     }
   },
   "agent": {
-    "commit": "504511dcc984292b5337117b978ec60b69de00c0",
-    "sha256": "d07d4847879da2693555b4c28d84cc1378a61bfce485235bfe00ee199bf536d8"
+    "commit": "9298bd384aa1b8aea1703ad33efd4aaa1d963974",
+    "sha256": "45dc2250a645a7da1f0e45f171844845d2db918e521f317da671eb8884a5da47"
   },
   "prep_tools": {
     "cargo": {
@@ -504,7 +520,14 @@
       "PATH": "/opt/motor/cargo/bin:/opt/motor/bun/bin:/opt/motor/bin:/usr/bin:/bin:/usr/sbin:/sbin",
       "RUSTUP_HOME": "/opt/motor/rustup",
       "CARGO_HOME": "/opt/motor/job/cargo-home",
-      "CARGO_TARGET_DIR": null
+      "CARGO_TARGET_DIR": "/private/var/motor/build",
+      "GOTOOLCHAIN": "local",
+      "GOPATH": "/private/var/motor/build/.go",
+      "GOCACHE": "/private/var/motor/build/.go/build",
+      "GOMODCACHE": "/private/var/motor/build/.go/pkg/mod",
+      "GOMAXPROCS": {
+        "guest_processors": true
+      }
     }
   }
 }

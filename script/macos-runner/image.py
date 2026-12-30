@@ -2,6 +2,7 @@
 """Restore, provision, measure and seal a macOS image using our VM helper."""
 
 import argparse
+import copy
 from contextlib import contextmanager
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -416,6 +418,103 @@ def disable_build_account(mount):
     print("Disabled the legacy motorbuild account in the new image and removed its admin membership")
 
 
+def check_tools_update(old, manifest):
+    """Only add Go and the Intel standard library to the measured Arm image."""
+    server = json.loads((HERE.parent / "runner/toolchain.json").read_text())
+    parity.validate(old, server, require_rune=True)
+    if parity.validate_rebuild_pins(old):
+        raise ValueError("source image already includes Go")
+    pinlock.require_ready(manifest, require_rebuild=True)
+    parity.validate(manifest, server, require_rune=True)
+    expected = copy.deepcopy(old)
+    expected["agent"] = manifest["agent"]
+    expected["sources"]["go"] = parity.GO_SOURCE
+    for name in parity.GO_TOOLS:
+        expected["tools"][name] = manifest["tools"][name]
+    expected["job_environment_by_role"]["macos"] = parity.rebuild_environment()
+    chain = expected["rust_toolchains"][parity.REBUILD_RUST]
+    chain["targets"].append(parity.INTEL_TARGET)
+    chain["components"] = sorted([*chain["components"], parity.INTEL_STD])
+    chain["sha256"] = manifest["rust_toolchains"][parity.REBUILD_RUST]["sha256"]
+    if manifest != expected:
+        raise ValueError("tools-swap would change unrelated image pins")
+
+
+def seal_tool(path, mode):
+    os.chown(path, 0, 0)
+    path.chmod(mode)
+    info = path.stat()
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, 0, mode):
+        raise ValueError("incorrect installed tool ownership or permissions: " + str(path))
+
+
+def seal_tree(root):
+    # A guest tree digest covers names and bytes, not write permissions. Neither
+    # distribution needs links within its new subtree.
+    for parent, directories, files in os.walk(root, onerror=parity.raise_walk_error):
+        for name in directories + files:
+            path = Path(parent) / name
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                seal_tool(path, 0o555 if mode & 0o111 else 0o444)
+            elif not stat.S_ISDIR(mode):
+                raise ValueError("unexpected tool file type: " + str(path))
+        seal_tool(Path(parent), 0o555)
+
+
+def install_tools(mount, args, old, manifest):
+    import guest
+    check_tools_update(old, manifest)
+    prefix = guest_path(mount, "opt/motor")
+    guest_path(prefix, "bin")
+    chain = guest_path(prefix, "rustup/toolchains/" + parity.REBUILD_RUST)
+    lib = guest_path(chain, "lib/rustlib")
+    if parity.tree_digest(chain) != old["rust_toolchains"][parity.REBUILD_RUST]["sha256"]:
+        raise ValueError("installed Rust 1.100.0 differs from source lock")
+    target = parity.INTEL_TARGET
+    record = "manifest-" + parity.INTEL_STD
+    if any(os.path.lexists(lib / name) for name in (target, record)):
+        raise ValueError("Intel target must be new")
+    # Rustup runs separately as the operator. Copy only its three installation
+    # records and the new target, never a compiler or program from the host.
+    source = guest_path(args.rustlib, target + "/lib")
+    if not source.is_dir() or not any(source.glob("libstd-*.rlib")):
+        raise ValueError("missing Intel standard library")
+    # Do not import extended permissions, links or special files from the
+    # staging directory. The standard library has a flat lib/ directory.
+    dest_lib = lib / target / "lib"
+    dest_lib.mkdir(parents=True)
+    for path in source.iterdir():
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError("unexpected Intel library file type: " + str(path))
+        dest = dest_lib / path.name
+        with dest.open("xb") as stream, path.open("rb") as src:
+            shutil.copyfileobj(src, stream)
+        seal_tool(dest, 0o555 if mode & 0o111 else 0o444)
+    seal_tool(dest_lib, 0o555)
+    seal_tool(lib / target, 0o555)
+    for name in (record, "components", "multirust-config.toml"):
+        src = guest_path(args.rustlib, name)
+        if not src.is_file():
+            raise ValueError("missing Rust installation record: " + name)
+        dest = guest_path(lib, name)
+        with tempfile.NamedTemporaryFile(dir=lib, delete=False) as staged, src.open("rb") as stream:
+            shutil.copyfileobj(stream, staged)
+        seal_tool(Path(staged.name), 0o444)
+        os.replace(staged.name, dest)
+    if parity.tree_digest(chain) != manifest["rust_toolchains"][parity.REBUILD_RUST]["sha256"]:
+        raise ValueError("installed Rust tree differs from reviewed Intel pin")
+    guest.install_go(args.go_archive, prefix=prefix)
+    seal_tree(prefix / "go")
+    for name in parity.GO_TOOLS:
+        binary = prefix / "go/bin" / name
+        if (os.readlink(prefix / "bin" / name) != "../go/bin/" + name
+                or stat.S_IMODE(binary.stat().st_mode) != 0o555
+                or parity.digest(binary) != manifest["tools"][name]["sha256"]):
+            raise ValueError("installed Go tool differs from reviewed pin: " + name)
+
+
 def swap_guest(mount, args, manifest, source):
     if getattr(args, "disable_legacy_build_account", False):
         disable_build_account(mount)
@@ -430,7 +529,8 @@ def swap_guest(mount, args, manifest, source):
     if (parity.digest(lock) != source["manifest_sha256"]
             or old["ipsw"] != source["ipsw"] or old["agent"] != source["agent"]):
         raise ValueError("source guest lock differs from sealed metadata")
-    if {key: value for key, value in old.items() if key != "agent"} != {key: value for key, value in manifest.items() if key != "agent"}:
+    tools = getattr(args, "operation", None) == "tools-swap"
+    if not tools and dict(old, agent=manifest["agent"]) != manifest:
         raise ValueError("agent-swap permits only agent changes to the manifest")
     if parity.digest(installed) != source["agent"]["sha256"]:
         raise ValueError("source installed agent digest differs")
@@ -444,6 +544,8 @@ def swap_guest(mount, args, manifest, source):
         expected_receipt["guest_services"] = source["guest_services"]
     if receipt != expected_receipt:
         raise ValueError("source guest seal receipt differs")
+    if tools:
+        install_tools(mount, args, old, manifest)
     replace_agent(mount, args.agent, manifest["agent"]["sha256"])
     expected_receipt.update(manifest_sha256=parity.digest(args.manifest), agent_sha256=manifest["agent"]["sha256"])
     for name, payload in (("toolchain.json", args.manifest.read_bytes()),
@@ -490,12 +592,14 @@ def agent_swap(args, manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("key", "restore", "boot", "provision", "seal", "finalize", "agent-swap"))
+    parser.add_argument("operation", choices=("key", "restore", "boot", "provision", "seal", "finalize", "agent-swap", "tools-swap"))
     parser.add_argument("--manifest", type=Path, default=HERE / "toolchain.json")
     parser.add_argument("--work", type=Path)
     parser.add_argument("--from", dest="source", type=Path)
     parser.add_argument("--to", dest="destination", type=Path)
     parser.add_argument("--agent", type=Path)
+    parser.add_argument("--go-archive", type=Path)
+    parser.add_argument("--rustlib", type=Path, help="staged Rust 1.100.0 lib/rustlib after adding the Intel target")
     parser.add_argument("--image", type=Path)
     parser.add_argument("--ipsw", type=Path)
     parser.add_argument("--vm-helper", type=Path)
@@ -508,15 +612,21 @@ def main():
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("image operations require a dedicated macOS VM host")
-    if args.operation != "agent-swap":
+    swap = args.operation in ("agent-swap", "tools-swap")
+    if args.operation == "tools-swap":
+        if not args.go_archive or not args.rustlib or args.disable_legacy_build_account:
+            parser.error("tools-swap needs --go-archive, --rustlib and a locked build account")
+    elif args.go_archive or args.rustlib:
+        parser.error("--go-archive and --rustlib are only for tools-swap")
+    if not swap:
         if not args.work:
             parser.error(args.operation + " needs --work")
         args.work = args.work.resolve()
         args.work.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(args.manifest.read_text())
-    if args.operation == "agent-swap":
+    if swap:
         if not args.source or not args.destination or not args.agent:
-            parser.error("agent-swap needs --from --to --agent")
+            parser.error(args.operation + " needs --from --to --agent")
         agent_swap(args, manifest)
     elif args.operation == "key":
         run("/usr/bin/ssh-keygen", "-t", "ed25519", "-N", "", "-f", args.work / "build_key", "-C", "motor-image-build-only")
