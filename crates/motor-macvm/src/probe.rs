@@ -29,6 +29,9 @@
 //! environment and the pause before the command is sent while the runner
 //! admits the job.
 //!
+//! `--verify-tools PATH` also verifies the installed toolchain as the job
+//! account in the first USB VM, using a trusted parity.py staged from PATH.
+//!
 //! `--graphics --boots N` observes N USB-equipped VMs with graphics.
 //! `--neighbour-build --neighbour-source PATH --neighbour-cargo-home PATH`
 //! first starts a second graphics VM, with its own blank USB disk, staged
@@ -59,6 +62,7 @@ use std::time::Duration;
 mod graphics;
 pub mod metal;
 mod neighbour;
+mod tools;
 
 /// Where the probe's checkout appears in the guest. The agent only accepts
 /// workspaces below /Users.
@@ -236,8 +240,10 @@ fn random_hex(bytes: usize) -> io::Result<String> {
 }
 
 /// Runs the probe. Returns an error when the production attachment
-/// (`BUILD_DISK_BUS`) did not let the second VM mount the first VM's volume.
-pub fn run(image: &Path, work: &Path) -> io::Result<()> {
+/// (`BUILD_DISK_BUS`) did not let the second VM mount the first VM's volume,
+/// or when requested toolchain verification did not pass.
+pub fn run(image: &Path, work: &Path, options: &[&str]) -> io::Result<()> {
+    let parity = tools::option_path(options)?.map(tools::load).transpose()?;
     if !work.is_absolute() || !image.is_absolute() {
         return Err(invalid(
             "the image and work directory must be absolute paths",
@@ -246,17 +252,23 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(work)?;
     let helper = std::env::current_exe()?;
     let mut production = Err(invalid("the production attachment was not probed"));
+    let mut verified_tools = Ok(());
     for bus in [DiskBus::Virtio, DiskBus::Usb] {
         println!("== build disk attached as {} ==", bus.name());
         let directory = work.join(bus.name());
         std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let marker = format!("motor-probe-{}", random_hex(8)?);
+        let attachment = Attachment::Reuse {
+            bus,
+            disk: None,
+            parity: parity.as_deref(),
+        };
         let first = boot(
             &helper,
             image,
             &directory,
             "first",
-            Attachment::Reuse { bus, disk: None },
+            attachment,
             &first_command(&marker),
         );
         let disk = directory.join("first").join(BUILD_DISK);
@@ -269,6 +281,7 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
                 Attachment::Reuse {
                     bus,
                     disk: Some(&disk),
+                    parity: None,
                 },
                 &second_command(),
             )
@@ -289,8 +302,15 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
         if bus == BUILD_DISK_BUS {
             production = result.map_err(invalid);
         }
+        if attachment.parity().is_some() {
+            verified_tools = tools::verdict(&first);
+            match &verified_tools {
+                Ok(()) => println!("RESULT tools: {}", tools::VERIFIED),
+                Err(error) => println!("RESULT tools: not verified: {error}"),
+            }
+        }
     }
-    production
+    production.and(verified_tools)
 }
 
 /// Inputs for the neighbour's offline Cargo build, copied into its shares.
@@ -440,12 +460,24 @@ enum Attachment<'a> {
     Reuse {
         bus: DiskBus,
         disk: Option<&'a Path>,
+        parity: Option<&'a [u8]>,
     },
     Graphics,
     Neighbour(&'a mpsc::Sender<neighbour::Event>),
 }
 
-impl Attachment<'_> {
+impl<'a> Attachment<'a> {
+    fn parity(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Reuse {
+                bus: DiskBus::Usb,
+                disk: None,
+                parity,
+            } => parity,
+            _ => None,
+        }
+    }
+
     fn log_prefix(self) -> &'static str {
         match self {
             Self::Neighbour(_) => "neighbour: ",
@@ -495,7 +527,7 @@ fn boot_with(
         prepare_job(image, directory, name)?
     };
     let (plan, build) = match attachment {
-        Attachment::Reuse { bus, disk } => {
+        Attachment::Reuse { bus, disk, .. } => {
             if let Some(disk) = disk {
                 // As the runner does with a kept disk: replace the blank one.
                 std::fs::rename(disk, plan.request().clone.join(BUILD_DISK))?;
@@ -510,6 +542,14 @@ fn boot_with(
         Attachment::Graphics | Attachment::Neighbour(_) => (plan, BuildConfig::default()),
     };
     let request = plan.request();
+    let verified_command;
+    let command = if let Some(parity) = attachment.parity() {
+        tools::stage(&request.workspace.host, parity)?;
+        verified_command = tools::command_after(command);
+        &verified_command
+    } else {
+        command
+    };
     let nonce = random_hex(16)?;
     crate::create_job_nonce_disk(&request.nonce_disk, &nonce, &plan.mounts(), &build)?;
     let slot = std::fs::File::create(directory.join(format!("{name}.slot")))?;
@@ -877,5 +917,120 @@ mod tests {
                     .success()
             );
         }
+    }
+
+    #[test]
+    fn tools_option_is_standalone_and_selects_only_the_first_usb_guest() {
+        assert_eq!(tools::option_path(&[]).unwrap(), None);
+        assert_eq!(
+            tools::option_path(&["--verify-tools", "path with spaces/parity.py"]).unwrap(),
+            Some(Path::new("path with spaces/parity.py"))
+        );
+        for options in [
+            &["--verify-tools"][..],
+            &["--verify-tools", "--graphics"],
+            &["--verify-tools", "parity.py", "--graphics", "--boots", "1"],
+            &["--graphics", "--boots", "1", "--verify-tools", "parity.py"],
+            &["--verify-tools", "parity.py", "--verify-tools", "parity.py"],
+        ] {
+            assert!(tools::option_path(options).is_err(), "{options:?}");
+        }
+
+        let parity = b"trusted parity module";
+        for bus in [DiskBus::Virtio, DiskBus::Usb] {
+            for disk in [None, Some(Path::new("kept.img"))] {
+                let attachment = Attachment::Reuse {
+                    bus,
+                    disk,
+                    parity: Some(parity),
+                };
+                assert_eq!(
+                    attachment.parity().is_some(),
+                    bus == DiskBus::Usb && disk.is_none()
+                );
+            }
+        }
+        assert!(Attachment::Graphics.parity().is_none());
+        let (tx, _) = mpsc::channel();
+        assert!(Attachment::Neighbour(&tx).parity().is_none());
+    }
+
+    #[test]
+    fn tool_inventory_stages_a_copy_and_runs_after_the_unchanged_build_checks() {
+        let scratch = cortexkit_test_support::ScratchDir::new("probe-parity");
+        let workspace = scratch.join("checkout");
+        write_checkout(&workspace).unwrap();
+        let source = scratch.join("operator's parity copy.py");
+        let bytes = b"# trusted inventory module\n";
+        std::fs::write(&source, bytes).unwrap();
+        assert!(tools::load(&workspace).is_err());
+        tools::stage(&workspace, &tools::load(&source).unwrap()).unwrap();
+        let staged = workspace.join("parity.py");
+        assert!(std::fs::symlink_metadata(&staged).unwrap().is_file());
+        assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+        assert!(tools::stage(&workspace, b"replacement").is_err());
+
+        let build = first_command("m1");
+        let command = tools::command_after(&build);
+        assert!(command.starts_with(&format!("{build}/usr/bin/python3 -B - ")));
+        assert!(!command.contains(source.to_str().unwrap()));
+        assert!(command.contains("runpy.run_path(\"./parity.py\")"));
+        assert!(
+            std::process::Command::new("/bin/bash")
+                .args(["-n", "-c", &command])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn tools_requires_the_exact_marker_in_assembled_guest_stdout_and_a_clean_exit() {
+        let (mut host, mut agent) = std::os::unix::net::UnixStream::pair().unwrap();
+        let nonce = "a".repeat(32);
+        let clone = Path::new("/first-usb-image");
+        for frame in [
+            Frame::Hello {
+                version: Profile::Macos.version(),
+                nonce: nonce.clone(),
+            },
+            Frame::Started {},
+            Frame::Output {
+                stream: Stream::Stdout,
+                bytes: b"check end: volume\nverified: motorjob Go and ".to_vec(),
+            },
+            Frame::Output {
+                stream: Stream::Stdout,
+                bytes: b"Intel Rust\n".to_vec(),
+            },
+            Frame::BuildRelease {
+                released: true,
+                reason: String::new(),
+            },
+            Frame::exit(0),
+        ] {
+            motor_winagent::write_frame(&mut agent, &frame).unwrap();
+        }
+        let mut run = Run::default();
+        let command = tools::command_after(&first_command("m1"));
+        converse(&mut host, &nonce, clone, &command, &mut run, false).unwrap();
+        let Some(Frame::TreeEnd { command: job }) = motor_winagent::read_frame(&mut agent).unwrap()
+        else {
+            panic!("expected a job command");
+        };
+        assert_eq!(job.command, command);
+        assert_eq!(job.cwd, CHECKOUT);
+        assert!(job.env.is_empty());
+        tools::verdict(&run).unwrap();
+
+        run.terminal = Some(Frame::exit(1));
+        assert!(tools::verdict(&run).is_err());
+        run.terminal = Some(Frame::exit(0));
+        run.stdout = format!(
+            "not {marker}\n{marker} (unconfirmed)\n",
+            marker = tools::VERIFIED
+        );
+        run.stderr = format!("{}\n", tools::VERIFIED);
+        assert!(tools::verdict(&run).is_err());
     }
 }

@@ -299,7 +299,7 @@ mod native {
     }
 
     pub fn run() -> io::Result<()> {
-        const USAGE: &str = "usage: motor-macvm job <request-json> | image-build <image-directory> [<restore.ipsw>] | build-disk-probe <sealed-image> <new-work-directory> [--graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]] | metal-probe <sealed-image> <new-work-directory>";
+        const USAGE: &str = "usage: motor-macvm job <request-json> | image-build <image-directory> [<restore.ipsw>] | build-disk-probe <sealed-image> <new-work-directory> [--verify-tools <parity.py> | --graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]] | metal-probe <sealed-image> <new-work-directory>";
         let args: Vec<String> = std::env::args().skip(1).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match args.as_slice() {
@@ -323,7 +323,6 @@ mod native {
             ["image-build", image, restore] => unsafe {
                 image_build(Path::new(image), Some(Path::new(restore)))
             },
-            ["build-disk-probe", image, work] => probe::run(Path::new(image), Path::new(work)),
             [
                 "build-disk-probe",
                 image,
@@ -351,6 +350,9 @@ mod native {
                     _ => return Err(error(USAGE)),
                 };
                 probe::run_graphics(Path::new(image), Path::new(work), boots, inputs)
+            }
+            ["build-disk-probe", image, work, options @ ..] => {
+                probe::run(Path::new(image), Path::new(work), options)
             }
             ["metal-probe", args @ ..] => metal::run(args),
             _ => Err(error(USAGE)),

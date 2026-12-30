@@ -3,7 +3,7 @@
 # as the account that builds images (not root). It needs no installed runner:
 #
 #   script/macos-runner/build-disk-probe.sh <motor-macvm> <sealed-image> <new work directory>
-#     [--graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]]
+#     [--verify-tools <parity.py> | --graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]]
 #
 # <motor-macvm> is the VM helper built from this checkout and signed with
 # virtualization.entitlements, as for image building. <sealed-image> is a sealed
@@ -55,6 +55,11 @@
 # ("agent: build disk released: true"), the returns directory held only the
 # returned file, target was still the link, and VM B mounted VM A's volume.
 #
+# With --verify-tools, pass a trusted copy of script/macos-runner/parity.py.
+# In addition to the reuse checks, the first USB guest verifies the sealed
+# toolchain as motorjob. Success is reported as RESULT tools with the guest's
+# "verified: motorjob Go and Intel Rust" marker.
+#
 # With --graphics --boots N the probe boots N fresh clones in sequence, each
 # with one graphics device and a fresh blank USB build disk. Each command
 # samples the mount and first appearance of WindowServer and loginwindow every
@@ -78,8 +83,9 @@
 # MOTOR_PROBE_KEEP=1 is set.
 set -euo pipefail
 
-if [[ $# -ne 3 && $# -ne 6 && $# -ne 11 ]]; then
-  echo "usage: $0 <motor-macvm> <sealed-image> <new work directory> [--graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]]" >&2
+if [[ $# -ne 3 && $# -ne 6 && $# -ne 11 ]] &&
+  [[ $# -ne 5 || "$4" != --verify-tools || -z "$5" || "$5" == -* ]]; then
+  echo "usage: $0 <motor-macvm> <sealed-image> <new work directory> [--verify-tools <parity.py> | --graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]]" >&2
   exit 2
 fi
 helper=$1
