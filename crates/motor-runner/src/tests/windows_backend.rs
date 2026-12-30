@@ -99,6 +99,8 @@ enum Fault {
     Start,
     RejectStart,
     Collect,
+    ChangesIncomplete,
+    ChangesEmpty,
     Dismount,
     DismountOnce,
     CacheGrantMissingOnce,
@@ -201,15 +203,6 @@ fn stall(agent: &Agent, stop: &AtomicBool, phase: u64) {
     while !stop.load(Ordering::SeqCst) {
         std::thread::park_timeout(Duration::from_millis(2));
     }
-}
-fn archive(name: &str, bytes: &[u8]) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_mode(0o644);
-    header.set_size(bytes.len() as u64);
-    header.set_cksum();
-    builder.append_data(&mut header, name, bytes).unwrap();
-    builder.into_inner().unwrap()
 }
 fn output(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> std::process::Output {
     std::process::Output {
@@ -486,25 +479,47 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
                 let pipestatus =
                     motor_winagent::pipestatus::requested(&command).then(|| vec![1, 0]);
                 session.send(&mut port, &AgentFrame::Exit { code, pipestatus })?;
-                let collect = session.receive(&mut port)?.unwrap();
+                assert_eq!(session.receive(&mut port)?, Some(AgentFrame::Collect {}));
                 if fault == Fault::Collect {
                     stall(&a, &s, 6);
                     return Ok(());
                 }
                 if fault == Fault::CollectOversized {
-                    for _ in 0..65 {
+                    let suffix = "x".repeat(249);
+                    for batch in 0..65 {
                         motor_winagent::write_frame(
                             &mut port,
-                            &AgentFrame::Collected {
-                                bytes: vec![0; 256 * 1024],
+                            &AgentFrame::Changed {
+                                paths: (batch * 1024..(batch + 1) * 1024)
+                                    .map(|index| format!("m/{index:05x}{suffix}"))
+                                    .collect(),
                             },
                         )?;
                     }
                     stall(&a, &s, 6);
                     return Ok(());
                 }
+                if fault != Fault::ChangesEmpty {
+                    for name in ["deleted.rs", "changed.rs"] {
+                        session.send(
+                            &mut port,
+                            &AgentFrame::Changed {
+                                paths: vec![format!("m{}/{name}", command.workspace)],
+                            },
+                        )?;
+                    }
+                }
+                session.send(
+                    &mut port,
+                    &AgentFrame::ChangesEnd {
+                        complete: fault != Fault::ChangesIncomplete,
+                    },
+                )?;
                 if let Some(request) = returns {
-                    assert_eq!(collect, AgentFrame::CollectReturns {});
+                    assert_eq!(
+                        session.receive(&mut port)?,
+                        Some(AgentFrame::CollectReturns {})
+                    );
                     for _ in request.paths {
                         let bytes = b"guest return";
                         session.send(
@@ -524,17 +539,6 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
                         )?;
                     }
                     session.send(&mut port, &AgentFrame::ReturnEnd {})?;
-                } else {
-                    assert_eq!(collect, AgentFrame::Collect {});
-                    let name = format!("m{}/changed.rs", command.workspace);
-                    let changed = archive(&name, b"guest change");
-                    session.send(&mut port, &AgentFrame::Collected { bytes: changed })?;
-                    session.send(
-                        &mut port,
-                        &AgentFrame::CollectEnd {
-                            deleted: vec![format!("m{}/deleted.rs", command.workspace)],
-                        },
-                    )?;
                 }
                 assert!(matches!(
                     session.receive(&mut port)?,
@@ -1051,6 +1055,16 @@ async fn windows_backend_streams_collects_and_preserves_full_width_status_at_wir
             terminal.workspace_changes.unwrap(),
             ["changed.rs", "deleted.rs"]
         );
+        let paths: Vec<String> = read_json(
+            &runner
+                .record_path(r.job_id)
+                .with_file_name("windows-changes.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            paths,
+            ["changed.rs", "deleted.rs"].map(|name| format!("m{}/{name}", r.workspace_key))
+        );
         let replay = runner.replay(r.job_id, 0).unwrap();
         assert!(
             matches!(&replay[0], Frame::Started { path_mapping: Some(mapping), .. } if mapping == &PathMapping::new("/", r"C:\m"))
@@ -1111,6 +1125,68 @@ async fn windows_backend_streams_collects_and_preserves_full_width_status_at_wir
     }
 }
 
+#[tokio::test]
+async fn windows_backend_reports_changes_alongside_requested_files() {
+    assert_changes_with_requested_files(Fault::None, Some(&["changed.rs", "deleted.rs"])).await;
+}
+
+#[tokio::test]
+async fn windows_backend_incomplete_changes_keep_cache_and_requested_files() {
+    assert_changes_with_requested_files(Fault::ChangesIncomplete, None).await;
+}
+
+#[tokio::test]
+async fn windows_backend_complete_empty_changes_are_known_empty() {
+    assert_changes_with_requested_files(Fault::ChangesEmpty, Some(&[])).await;
+}
+
+async fn assert_changes_with_requested_files(fault: Fault, expected: Option<&[&str]>) {
+    let f = Fixture::new();
+    source(&f);
+    let (config, agent) = configure(&f, fault, 7);
+    let runner = Runner::open(config).unwrap();
+    let (mut run, bytes) = request(&f);
+    run.return_paths = vec![format!("{}/artifact", run.workspace_key)];
+    run.return_chunked = true;
+    f.submit(&runner, &run, &bytes);
+
+    let terminal = terminal(&runner, run.job_id).await;
+    assert_eq!(terminal.outcome, Outcome::WindowsExit { code: 7 });
+    assert_eq!(
+        terminal.workspace_changes,
+        expected.map(|paths| paths.iter().map(|name| (*name).to_owned()).collect())
+    );
+    let manifest = runner
+        .record_path(run.job_id)
+        .with_file_name("windows-changes.json");
+    if let Some(paths) = expected {
+        let stored: Vec<String> = read_json(&manifest).unwrap();
+        assert_eq!(
+            stored,
+            paths
+                .iter()
+                .map(|name| format!("m{}/{name}", run.workspace_key))
+                .collect::<Vec<_>>()
+        );
+    } else {
+        assert!(!manifest.try_exists().unwrap());
+    }
+    let replay = runner.replay(run.job_id, 0).unwrap();
+    assert!(replay.iter().any(
+        |frame| matches!(frame, Frame::ReturnChunk(chunk) if chunk.data.0 == b"guest return")
+    ));
+    assert!(replay.iter().any(|frame| matches!(frame, Frame::ReturnManifest(manifest) if manifest.files.len() == 1 && manifest.files[0].cause().is_none())));
+    cleaned(runner.config(), run.job_id, &agent);
+    assert!(runner
+        .config()
+        .windows
+        .as_ref()
+        .unwrap()
+        .caches()
+        .disk(&run.workspace_key)
+        .is_file());
+}
+
 #[test]
 fn windows_backend_reports_workspace_changes_relative_to_checkout_root() {
     let f = Fixture::new();
@@ -1125,41 +1201,24 @@ fn windows_backend_reports_workspace_changes_relative_to_checkout_root() {
         ("/srv/work/a/b/c/repo", "m/srv/work/a/b/c/repo"),
     ] {
         let id = Uuid::now_v7();
-        let mut builder = tar::Builder::new(Vec::new());
-        for name in [
+        let paths = [
             format!("{member}/a.txt"),
+            format!("{member}/gone.txt"),
             format!("{member}/sub/b.txt"),
             // A sibling checkout beside the workspace, and one whose name
             // only shares the workspace's text prefix.
             format!("{member}-sibling/c.txt"),
             "m/Users/u/sibling/d.txt".into(),
+            "m/Users/u/sibling/gone.txt".into(),
             "m/srv/work/a/b/c/other/e.txt".into(),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(1);
-            header.set_cksum();
-            builder.append_data(&mut header, name, &b"x"[..]).unwrap();
-        }
-        let bytes = builder.into_inner().unwrap();
+        ];
         let job_directory = runner
             .config()
             .state_dir()
             .join("jobs")
             .join(id.to_string());
         fs::create_dir_all(&job_directory).unwrap();
-        let archive = job_directory.join("windows-changes.tar");
-        fs::write(&archive, bytes).unwrap();
-        prep::store_collection(
-            runner.config(),
-            id,
-            &archive,
-            &[
-                format!("{member}/gone.txt"),
-                "m/Users/u/sibling/gone.txt".into(),
-            ],
-        )
-        .unwrap();
+        atomic_json(&job_directory.join("windows-changes.json"), &paths).unwrap();
         let (mut r, _) = request(&f);
         r.workspace_key = key.into();
         let job = Job::new(id, Some(r), 0, 0, 4);
@@ -1170,20 +1229,6 @@ fn windows_backend_reports_workspace_changes_relative_to_checkout_root() {
                 .unwrap(),
             ["a.txt", "gone.txt", "sub/b.txt"],
             "{key}"
-        );
-        // The stored collection keeps its guest form for its other readers.
-        let stored: Vec<String> = read_json(
-            &runner
-                .config()
-                .state_dir()
-                .join("jobs")
-                .join(id.to_string())
-                .join("windows-changes.json"),
-        )
-        .unwrap();
-        assert!(
-            stored.contains(&format!("{member}/sub/b.txt")),
-            "{stored:?}"
         );
     }
 }

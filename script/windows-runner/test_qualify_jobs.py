@@ -12,7 +12,6 @@ import re
 import shutil
 import struct
 import subprocess
-import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -794,25 +793,20 @@ pwsh() {
                 with self.subTest(path=path, bad=bad), self.assertRaises(RuntimeError):
                     JOBS.check_requested_return(frames, "job", path, "escape")
 
-    def legacy_collection(self, job, workspace):
+    def write_change_names(self, job, workspace, *files):
         directory = self.root / "state/ally/jobs" / job
         directory.mkdir(parents=True)
-        name = f"m{workspace}/returned-legacy.txt"
-        with tarfile.open(directory / "windows-changes.tar", "w") as archive:
-            member = tarfile.TarInfo(name)
-            member.size = len(JOBS.RETURN_QUALIFICATION_BYTES)
-            archive.addfile(member, io.BytesIO(JOBS.RETURN_QUALIFICATION_BYTES))
-        (directory / "windows-changes.json").write_text(json.dumps([name]))
+        (directory / "windows-changes.json").write_text(json.dumps([f"m{workspace}/{file}" for file in files]))
         return directory
 
-    def test_no_requested_returns_requires_legacy_archive_and_change_manifest(self):
-        directory = self.legacy_collection("legacy", "/qualification/legacy")
-        JOBS.check_legacy_return(self.root, "legacy", "/qualification/legacy", [])
+    def test_no_requested_returns_requires_change_manifest_and_no_return_frames(self):
+        directory = self.write_change_names("names", "/qualification/names", "changed-source.txt")
+        JOBS.check_no_requested_returns(self.root, "names", "/qualification/names", [])
         with self.assertRaisesRegex(RuntimeError, "returned-file frames"):
-            JOBS.check_legacy_return(self.root, "legacy", "/qualification/legacy", self.return_frames())
+            JOBS.check_no_requested_returns(self.root, "names", "/qualification/names", self.return_frames())
         (directory / "windows-changes.json").write_text("[]")
         with self.assertRaisesRegex(RuntimeError, "omitted"):
-            JOBS.check_legacy_return(self.root, "legacy", "/qualification/legacy", [])
+            JOBS.check_no_requested_returns(self.root, "names", "/qualification/names", [])
 
     def test_return_cases_submit_real_commands_paths_and_validate_received_frames(self):
         channels = []
@@ -828,7 +822,7 @@ pwsh() {
                 name = request["workspace_key"].rsplit("/", 1)[1]
                 case = next(case for case in JOBS.RETURN_QUALIFICATION_CASES if case[0] == name)
                 if case[2] is None:
-                    self.legacy_collection(request["job_id"], request["workspace_key"])
+                    self.write_change_names(request["job_id"], request["workspace_key"], "changed-source.txt")
                 else:
                     assert frames is not None
                     frames.extend(self.return_frames(request["job_id"], request["return_paths"][0], case[3]))
@@ -861,6 +855,32 @@ pwsh() {
             self.assertEqual(payload, b"bundle")
             self.assertEqual(request["bundles"][0]["sha256"], JOBS.hashlib.sha256(payload).hexdigest())
             bridge.close.assert_called_once()
+
+    def test_large_unrequested_change_reports_names_returns_small_file_and_reuses_checkout(self):
+        calls = []
+
+        def job(_root, _runner, _evidence, name, workspace, script, commit, tree, data, requested_path=None):
+            self.assertEqual((commit, tree, data), ("commit", "tree", b"bundle"))
+            calls.append(workspace)
+            if name == "large-unrequested-change":
+                self.assertIn("[IO.File]::WriteAllBytes('large-unrequested.bin',[byte[]]::new(24MB))", script)
+                self.assertIn(r"WriteAllText('C:\t\large-change-marker','cache retained')", script)
+                self.assertIn("exit 37", script)
+                self.assertEqual(requested_path, f"{workspace}/changed-source.txt")
+                assert requested_path is not None
+                files = ["changed-source.txt", "large-unrequested.bin"]
+                self.write_change_names("large", workspace, *files)
+                return "large", dict(outcome=dict(type="windows_exit", code=37), workspace_changes=files), self.return_frames("large", requested_path)
+            self.assertEqual(name, "large-change-cache-reuse")
+            self.assertIn(r"ReadAllText('C:\t\large-change-marker') -cne 'cache retained'", script)
+            self.assertIsNone(requested_path)
+            return "next", dict(outcome=dict(type="windows_exit", code=0)), []
+
+        with patch.object(JOBS, "run_collection_job", side_effect=job):
+            JOBS.qualify_large_unrequested_change(self.root, self.runner, self.root, "commit", "tree", b"bundle")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertTrue((self.root / "return-manifest-large-unrequested-change.json").is_file())
 
     def test_return_case_without_manifest_fails_and_closes_bridge(self):
         channel = Mock()

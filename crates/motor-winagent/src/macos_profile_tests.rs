@@ -89,7 +89,7 @@ fn sessions() -> (Session, Session) {
 
 #[test]
 fn profiles_are_versioned_independently() {
-    assert_eq!(Profile::Windows.version(), 10);
+    assert_eq!(Profile::Windows.version(), 11);
     assert_eq!(Profile::Macos.version(), 3);
     assert_eq!(Protocol::new("n").unwrap().profile(), Profile::Windows);
     assert_eq!(
@@ -361,14 +361,14 @@ fn macos_rejects_collect() {
 
 #[test]
 fn macos_rejects_collected() {
-    assert_rejected_everywhere(Frame::Collected { bytes: vec![1, 2] });
+    assert_rejected_everywhere(Frame::Changed {
+        paths: vec!["m/Users/me/project/new.rs".into()],
+    });
 }
 
 #[test]
 fn macos_rejects_collect_end() {
-    assert_rejected_everywhere(Frame::CollectEnd {
-        deleted: vec!["m/Users/me/project/gone.rs".into()],
-    });
+    assert_rejected_everywhere(Frame::ChangesEnd { complete: true });
 }
 
 #[test]
@@ -433,7 +433,7 @@ fn windows_rejects_signal_in_every_phase() {
         (Peer::Agent, output(Stream::Stdout)),
         (Peer::Agent, Frame::exit(0)),
         (Peer::Host, Frame::Collect {}),
-        (Peer::Agent, Frame::CollectEnd { deleted: vec![] }),
+        (Peer::Agent, Frame::ChangesEnd { complete: true }),
         (Peer::Host, Frame::Dismount {}),
         (Peer::Agent, Frame::Dismounted { clean: true }),
     ];

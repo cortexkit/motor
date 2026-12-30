@@ -384,8 +384,8 @@ fn conversation<T: io::Read + io::Write>(pipe: T, args: &Args) -> io::Result<Pro
     session.send(&mut pipe, &Frame::Collect {})?;
     loop {
         match receive(&mut session, &mut pipe)? {
-            Frame::Collected { .. } => (),
-            Frame::CollectEnd { .. } => break,
+            Frame::Changed { .. } => (),
+            Frame::ChangesEnd { .. } => break,
             frame => return Err(invalid(format!("unexpected collection: {frame:?}"))),
         }
     }
@@ -693,7 +693,7 @@ mod tests {
                 bytes: output.as_bytes().into(),
             },
             Frame::exit(code),
-            Frame::CollectEnd { deleted: vec![] },
+            Frame::ChangesEnd { complete: true },
             Frame::Dismounted { clean: true },
         ] {
             motor_winagent::write_frame(&mut bytes, &frame).unwrap();

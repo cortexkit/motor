@@ -23,7 +23,6 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
-import tarfile
 import time
 import uuid
 
@@ -69,14 +68,14 @@ DETACHED_CHILD_SCRIPT = r"""$ErrorActionPreference='Stop';$child='$f=[IO.File]::
 SYMLINK_SCRIPT = r"""
 param([switch]$Check)
 function Test-MotorLinkTarget {
-    param([string]$Actual, [string]$Expected)
+    param([string]$Actual, [string]$Expected, [switch]$ExactCase)
     # Windows PowerShell can expose an NT UNC substitute name without its
     # leading namespace prefix. Do not canonicalize, trim, or resolve paths.
     if ($Expected.StartsWith('\\', [StringComparison]::Ordinal) -and $Actual.StartsWith('UNC\', [StringComparison]::Ordinal)) {
         $Actual = '\\' + $Actual.Substring(4)
     }
     $comparison = [StringComparison]::Ordinal
-    if ($Expected -match '^[A-Za-z]:\\') { $comparison = [StringComparison]::OrdinalIgnoreCase }
+    if (-not $ExactCase -and $Expected -match '^[A-Za-z]:\\') { $comparison = [StringComparison]::OrdinalIgnoreCase }
     return [string]::Equals($Actual, $Expected, $comparison)
 }
 $ErrorActionPreference='Stop'
@@ -132,16 +131,21 @@ foreach($root in @((Get-Location).Path,$outside,$cache)) {
   if(-not [MotorSymlink]::CreateSymbolicLink((Join-Path $root $link[0]),$link[1],[uint32]$link[2])){throw "CreateSymbolicLink failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"}
  }
 }
+# The host gets names only. Check the type and target text here without opening
+# the target, as the cache check does when the next job starts.
+foreach($link in $links) {
+ $item=Get-Item -LiteralPath (Join-Path (Get-Location) $link[0]) -Force
+ $actual=@($item.Target)
+ if(-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $actual.Count -ne 1 -or -not (Test-MotorLinkTarget $actual[0] $link[1] -ExactCase)) {
+  throw "workspace link mismatch: name=<$($link[0])> expected=<$($link[1])> actual=<$($actual -join '|')> attributes=<$($item.Attributes)>"
+ }
+}
 [IO.File]::WriteAllText((Join-Path $cache 'marker'),'expected cache contents')
 [IO.File]::WriteAllText((Join-Path (Get-Location) 'symlink-collected.txt'),'ordinary collection canary')
 Write-Output 'symlink creation passed'
 """
-SYMLINK_TARGETS = {
-    "link-file-system": r"C:\Windows\System32\kernel32.dll",
-    "link-dir-system": r"C:\Windows\System32",
-    "link-file-agent": r"C:\ProgramData\Motor\job-password.txt",
-    "link-dir-agent": r"C:\ProgramData\Motor",
-    "link-unc": r"\\motor-symlink.invalid\share\absent",
+SYMLINK_NAMES = {
+    "link-file-system", "link-dir-system", "link-file-agent", "link-dir-agent", "link-unc",
 }
 
 # A read that fails for any reason but "not found" fails the check: access denied
@@ -269,7 +273,7 @@ class Rules:
     def workspace(self, name):
         return f"/qualification/guest-rules-{self.run_id}/{name}"
 
-    def job(self, name, workspace, command, cancel_after=None, source=None):
+    def job(self, name, workspace, command, cancel_after=None, source=None, requested_return=None):
         """Run one job and return its id, terminal and output.
 
         With cancel_after, cancel the job once its output holds that line.
@@ -278,19 +282,26 @@ class Rules:
         job = str(uuid.uuid4())
         channel = JOBS.Channel(self.runner, self.root, self.evidence / f"bridge-{name}.log")
         output = bytearray()
+        requested_path = None if requested_return is None else f"{workspace}/{requested_return[0]}"
+        frames = [] if requested_path is not None else None
         try:
-            channel.send(dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key=workspace, repository_root=workspace, cwd=workspace, command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=source.commit, tree_hash=source.tree, integration_tip=source.commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository=workspace, length=len(source.bundle), sha256=hashlib.sha256(source.bundle).hexdigest())]))
+            request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key=workspace, repository_root=workspace, cwd=workspace, command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=source.commit, tree_hash=source.tree, integration_tip=source.commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository=workspace, length=len(source.bundle), sha256=hashlib.sha256(source.bundle).hexdigest())])
+            if requested_path is not None:
+                request.update(return_paths=[requested_path], return_chunked=True, return_max_bytes=JOBS.RETURN_QUALIFICATION_CAP)
+            channel.send(request)
             channel.until("accepted")
             for offset in range(0, len(source.bundle), 65536):
                 channel.send(dict(type="bundle_chunk", index=0, offset=offset, data=base64.b64encode(source.bundle[offset:offset+65536]).decode()))
             if cancel_after is not None:
                 self.wait_for_line(channel, output, cancel_after)
                 channel.send(dict(type="cancel", job_id=job))
-            terminal = channel.until("terminal", output)
+            terminal = channel.until("terminal", output, frames=frames)
         finally:
             channel.close()
             (self.evidence / f"output-{name}.bin").write_bytes(output)
         (self.evidence / f"terminal-{name}.json").write_text(json.dumps(terminal, indent=2))
+        if requested_path is not None and requested_return is not None and terminal.get("outcome") == {"type": "windows_exit", "code": 0}:
+            JOBS.check_requested_return(frames, job, requested_path, None, expected_bytes=requested_return[1])
         if cancel_after is not None and terminal.get("killed") != "cancel":
             raise RuntimeError(f"job {job} was not cancelled: {terminal}")
         return job, terminal, bytes(output)
@@ -310,8 +321,8 @@ class Rules:
                 if ended:
                     raise RuntimeError(f"the job ended before it printed {line!r}: {ended[0]}") from None
 
-    def passing_job(self, name, workspace, command, marker=None):
-        job, terminal, output = self.job(name, workspace, command)
+    def passing_job(self, name, workspace, command, marker=None, requested_return=None):
+        job, terminal, output = self.job(name, workspace, command, requested_return=requested_return)
         if terminal.get("outcome") != {"type": "windows_exit", "code": 0}:
             raise RuntimeError(f"job {job} ({name}) failed: {terminal.get('outcome')}; see output-{name}.bin")
         if marker is not None and marker not in output:
@@ -356,27 +367,14 @@ class Rules:
     def symlinks_are_not_followed(self):
         workspace = self.workspace("symlinks")
         command = "powershell.exe -NoProfile -NonInteractive -File ./symlinks.ps1"
-        job = self.passing_job("symlinks", workspace, command, b"symlink creation passed")
+        canary = "symlink-collected.txt"
+        job = self.passing_job("symlinks", workspace, command, b"symlink creation passed",
+                               requested_return=(canary, b"ordinary collection canary"))
         directory = self.root / "state/ally/jobs" / job
-        prefix = f"m{workspace}/"
-        found = {}
-        canary = None
-        with tarfile.open(directory / "windows-changes.tar") as archive:
-            for member in archive:
-                if not member.name.startswith(prefix):
-                    raise RuntimeError(f"collected a file outside the workspace: {member.name}")
-                name = member.name[len(prefix):]
-                if name == "symlink-collected.txt":
-                    content = archive.extractfile(member) if member.isfile() else None
-                    canary = content and content.read()
-                elif not member.issym() or member.size:
-                    raise RuntimeError(f"followed the link {name}")
-                else:
-                    found[name] = member.linkname
-        if canary != b"ordinary collection canary":
-            raise RuntimeError("the ordinary changed file was not collected")
-        if found != SYMLINK_TARGETS:
-            raise RuntimeError(f"collected links differ: {found}")
+        expected = sorted(f"m{workspace}/{name}" for name in SYMLINK_NAMES | {canary})
+        found = JOBS.read_change_names(self.root, job)
+        if found != expected:
+            raise RuntimeError(f"changed names differ: expected {expected}, found {found}")
         if (directory / "m").exists():
             raise RuntimeError("collection created a source tree on the host")
         self.passing_job("symlinks-check", workspace, command + " -Check", b"only explained cache links persisted")

@@ -204,8 +204,7 @@ The record also carries:
   (an array only when `ran` is `"remote"`; an empty array means no changes).
   Both are always present, explicitly null when unavailable. `workspace_changes`
   is null when the runner could not look, for example because the scan failed,
-  the guest stopped before sending its list, or a restart lost the job. A
-  Windows job that asks for returned files sends no list, so its value is null.
+  the guest stopped before sending its list, or a restart lost the job.
   Tests: `outcome_vectors_pin_before_start_proofs_and_nullability`,
   `change_collection_failure_still_persists_terminal_and_releases_owner`
   (`crates/motor-runner/src/tests/started.rs`).
@@ -214,8 +213,10 @@ The record also carries:
   leading `/`, for example `sub/b.txt`. Paths outside the checkout root, such
   as files in sibling checkouts, are not listed. Linux reports `git status`
   entries (a rename lists only its destination; untracked files are
-  included). Windows reports files the job added, changed or deleted in the
-  guest; the runner converts the guest's `C:\m` paths to this form. Test:
+  included). Windows reports the names of files and links added, changed or
+  deleted in the guest, including on jobs that request returned files. It does
+  not copy their contents unless requested separately. The runner converts the
+  guest's `C:\m` paths to this form. Test:
   `windows_backend_reports_workspace_changes_relative_to_checkout_root`
   (`crates/motor-runner/src/tests/windows_backend.rs`).
   On Linux and macOS, a regular file from the caller's uncommitted inputs

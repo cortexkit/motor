@@ -8,7 +8,7 @@
 //! [`Profile`] chosen when a [`Protocol`] or [`Session`] is constructed decides
 //! which frames and which order that conversation accepts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ pub mod source_seal;
 pub mod transport;
 
 /// Version of the Windows profile; the Windows agent sends it in its Hello.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Version of the macOS profile, versioned independently of the Windows one.
 /// Version 3 agents mount the job's build disk at a fixed guest path outside
 /// the shared folders, give it to jobs as `CARGO_TARGET_DIR`, and copy returned
@@ -38,6 +38,7 @@ pub const MACOS_PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Longest `BuildRelease` reason a macOS agent may send, in bytes.
 pub const MAX_RELEASE_REASON_BYTES: usize = 1024;
+/// Maximum total UTF-8 bytes in the Windows change names, before JSON encoding.
 pub const MAX_COLLECT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Both the checkout's target junction and Cargo's default point at this cache volume.
@@ -85,8 +86,8 @@ pub struct CacheTimings {
     pub volume_acl_updated: bool,
 }
 
-/// Tree and collection payloads are chunks of tar archives, not guest paths.
-/// Chunk sizes must account for JSON encoding overhead within the frame cap.
+/// Tree payloads are chunks of a tar archive. Chunk sizes must account for JSON
+/// encoding overhead within the frame cap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Frame {
@@ -167,6 +168,12 @@ pub enum Frame {
     },
     Cancel {},
     Collect {},
+    Changed {
+        paths: Vec<String>,
+    },
+    ChangesEnd {
+        complete: bool,
+    },
     CollectReturns {},
     ReturnChunk {
         bytes: Vec<u8>,
@@ -175,12 +182,6 @@ pub enum Frame {
         outcome: returned::Outcome,
     },
     ReturnEnd {},
-    Collected {
-        bytes: Vec<u8>,
-    },
-    CollectEnd {
-        deleted: Vec<String>,
-    },
     Dismount {},
     Dismounted {
         clean: bool,
@@ -303,6 +304,7 @@ pub enum State {
     ReleaseReported,
     Exited,
     Collecting,
+    AwaitReturnCollection,
     Returning,
     CollectionComplete,
     AwaitDismounted,
@@ -318,6 +320,7 @@ pub struct Protocol {
     nonce: String,
     state: State,
     collected_bytes: usize,
+    changed_paths: BTreeSet<String>,
     cache_reported: bool,
     cache_progress_frames: u32,
     returns: Option<returned::Request>,
@@ -345,6 +348,7 @@ impl Protocol {
             nonce,
             state: State::AwaitHello,
             collected_bytes: 0,
+            changed_paths: BTreeSet::new(),
             cache_reported: false,
             cache_progress_frames: 0,
             returns: None,
@@ -367,6 +371,10 @@ impl Protocol {
 
     pub fn collected_bytes(&self) -> usize {
         self.collected_bytes
+    }
+
+    pub fn changed_paths(&self) -> &BTreeSet<String> {
+        &self.changed_paths
     }
 
     /// `sender` identifies the actual transport direction, not a field provided
@@ -516,8 +524,34 @@ impl Protocol {
             (AwaitStarted | Running, Host, Cancel {}) => self.state,
             (Running, Agent, Output { .. }) => Running,
             (Running, Agent, Exit { .. }) => Exited,
-            (Exited, Host, Collect {}) if self.returns.is_none() => Collecting,
-            (Exited, Host, CollectReturns {}) if self.returns.is_some() => Returning,
+            (Exited, Host, Collect {}) => Collecting,
+            (Collecting, Agent, Changed { paths }) => {
+                for path in paths {
+                    validate_archive_path(path)?;
+                    if !path.starts_with("m/") || path.ends_with('/') {
+                        return Err(invalid(format!("change is not a source file path: {path}")));
+                    }
+                    if path.len() > MAX_COLLECT_BYTES - self.collected_bytes {
+                        return Err(invalid("changed paths exceed 16 MiB"));
+                    }
+                    if !self.changed_paths.insert(path.clone()) {
+                        return Err(invalid(format!("duplicate changed path: {path}")));
+                    }
+                    self.collected_bytes += path.len();
+                }
+                Collecting
+            }
+            (Collecting, Agent, ChangesEnd { complete }) => {
+                if !complete {
+                    self.changed_paths.clear();
+                }
+                if self.returns.is_some() {
+                    AwaitReturnCollection
+                } else {
+                    CollectionComplete
+                }
+            }
+            (AwaitReturnCollection, Host, CollectReturns {}) => Returning,
             (Returning, Agent, ReturnChunk { bytes }) => {
                 let request = self.returns.as_ref().unwrap();
                 if self.return_index >= request.paths.len()
@@ -557,26 +591,6 @@ impl Protocol {
                 if self.return_index == self.returns.as_ref().unwrap().paths.len() =>
             {
                 CollectionComplete
-            }
-            (Collecting, Agent, Frame::Collected { bytes }) => {
-                if bytes.len() > MAX_COLLECT_BYTES - self.collected_bytes {
-                    return Err(invalid("collect output exceeds 16 MiB"));
-                }
-                self.collected_bytes += bytes.len();
-                Collecting
-            }
-            (Collecting, Agent, CollectEnd { deleted }) => {
-                for path in deleted {
-                    validate_archive_path(path)?;
-                    if !path.starts_with("m/") {
-                        return Err(invalid(format!("deletion is not a source path: {path}")));
-                    }
-                    if path.len() > MAX_COLLECT_BYTES - self.collected_bytes {
-                        return Err(invalid("collect output exceeds 16 MiB"));
-                    }
-                    self.collected_bytes += path.len();
-                }
-                State::CollectionComplete
             }
             (State::CollectionComplete, Host, Dismount {}) => AwaitDismounted,
             (AwaitDismounted, Agent, Dismounted { clean: true }) => Complete,
@@ -1186,16 +1200,6 @@ pub const CARGO_FETCH_MANIFESTS: &str = "motor-cargo-fetch.json";
 /// Preflight the complete archive before writing any files. Directory prefixes
 /// participate in collision detection, so `a/x` and `A/y` cannot merge silently.
 pub fn validate_tree(reader: &mut (impl Read + io::Seek)) -> io::Result<()> {
-    validate_archive(reader, false)
-}
-
-/// Collected links are inert archive records, never extraction instructions.
-/// Keep this separate from the stricter host-to-guest staging format.
-pub fn validate_collection(reader: &mut (impl Read + io::Seek)) -> io::Result<()> {
-    validate_archive(reader, true)
-}
-
-fn validate_archive(reader: &mut (impl Read + io::Seek), collection: bool) -> io::Result<()> {
     reader.rewind()?;
     let mut archive = tar::Archive::new(&mut *reader);
     let mut names = BTreeMap::<String, String>::new();
@@ -1208,8 +1212,7 @@ fn validate_archive(reader: &mut (impl Read + io::Seek), collection: bool) -> io
         let bytes = entry.path_bytes();
         let path = std::str::from_utf8(&bytes).map_err(|_| invalid("tar path is not UTF-8"))?;
         let kind = entry.header().entry_type();
-        let link = collection && kind.is_symlink();
-        if !kind.is_file() && !kind.is_dir() && !link {
+        if !kind.is_file() && !kind.is_dir() {
             return Err(invalid(format!(
                 "tar links and non-file members are forbidden: {path}"
             )));
@@ -1219,20 +1222,6 @@ fn validate_archive(reader: &mut (impl Read + io::Seek), collection: bool) -> io
             bun::validate_seed_member(path, kind.is_dir())?;
             bun_seed = true;
             bun_manifest |= path == "bun-seed/manifest.json";
-        }
-        if collection && !path.starts_with("m/") {
-            return Err(invalid(format!(
-                "collect member is not a source path: {path}"
-            )));
-        }
-        if link {
-            let target = entry
-                .link_name_bytes()
-                .ok_or_else(|| invalid("link has no target"))?;
-            std::str::from_utf8(&target).map_err(|_| invalid("link target is not UTF-8"))?;
-            if target.is_empty() || entry.size() != 0 {
-                return Err(invalid("collected link must have a target and no payload"));
-            }
         }
         let path = path.trim_end_matches('/');
         if !entry.header().entry_type().is_dir() && matches!(path, "m" | "cargo-home" | "bun-seed")
@@ -1502,90 +1491,53 @@ pub fn inventory(root: &std::path::Path) -> io::Result<Inventory> {
     Ok(files)
 }
 
-/// Collection is a tar of new/changed files plus an explicit deletion list.
-/// Bound the tar builder as well as the host's incoming collection counter.
-pub fn collect_changes_to(
-    root: &std::path::Path,
+/// Report changes between inventories, or an incomplete list if the final scan failed.
+pub fn send_changed_paths(
     before: &Inventory,
-    writer: impl Write,
-) -> io::Result<Vec<String>> {
-    struct CollectWriter<W> {
-        writer: W,
-        count: usize,
-    }
-    impl<W: Write> Write for CollectWriter<W> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > MAX_COLLECT_BYTES - self.count {
-                return Err(invalid("collect output exceeds 16 MiB"));
-            }
-            let n = self.writer.write(bytes)?;
-            self.count += n;
-            Ok(n)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.writer.flush()
-        }
-    }
-    let after = inventory(root)?;
-    let mut builder = tar::Builder::new(CollectWriter { writer, count: 0 });
-    builder.follow_symlinks(false);
-    for (path, hash) in &after {
-        if before.get(path) != Some(hash) {
-            let relative = std::path::Path::new(path.strip_prefix("m/").unwrap());
-            let mut parents = vec![source_directory(root)?];
-            let mut parent = root.to_path_buf();
-            for component in relative.parent().unwrap().components() {
-                parent.push(component);
-                parents.push(source_directory(&parent)?);
-            }
-            let source = root.join(relative);
-            if is_reparse(&std::fs::symlink_metadata(&source)?) {
-                let target = std::fs::read_link(&source)?;
-                let target = target
-                    .to_str()
-                    .ok_or_else(|| invalid("link target is not UTF-8"))?;
-                append_source_link(&mut builder, path, target)?;
-            } else {
-                builder.append_file(path, &mut open_source_file(&source)?)?;
-            }
-        }
-    }
-    let deleted = before
-        .keys()
-        .filter(|path| !after.contains_key(*path))
-        .cloned()
-        .collect();
-    builder.into_inner()?.flush()?;
-    Ok(deleted)
-}
+    after: Option<&Inventory>,
+    mut send: impl FnMut(Frame) -> io::Result<()>,
+) -> io::Result<bool> {
+    let Some(after) = after else {
+        send(Frame::ChangesEnd { complete: false })?;
+        return Ok(false);
+    };
+    let changed = after
+        .iter()
+        .filter(|(path, hash)| before.get(*path) != Some(*hash))
+        .map(|(path, _)| path);
+    let deleted = before.keys().filter(|path| !after.contains_key(*path));
 
-#[cfg(test)]
-fn collect_changes(
-    root: &std::path::Path,
-    before: &Inventory,
-) -> io::Result<(Vec<u8>, Vec<String>)> {
-    let mut bytes = Vec::new();
-    let deleted = collect_changes_to(root, before, &mut bytes)?;
-    Ok((bytes, deleted))
-}
-
-fn append_source_link(
-    builder: &mut tar::Builder<impl Write>,
-    path: &str,
-    target: &str,
-) -> io::Result<()> {
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Symlink);
-    header.set_mode(0o777);
-    header.set_size(0);
-    // Path-based tar helpers normalize Windows separators. Preserve literal
-    // link text, including absolute and UNC targets, without resolving it.
-    if target.len() <= 100 {
-        header.set_link_name_literal(target.as_bytes())?;
-    } else {
-        builder.append_pax_extensions([("linkpath", target.as_bytes())])?;
+    // Inventoried path components exclude control characters, quotes and
+    // backslashes, so JSON adds only quotes and separators to the UTF-8 names.
+    const BATCH_BYTES: usize = MAX_FRAME_BYTES / 4;
+    const FRAME_OVERHEAD: usize = 64;
+    let mut paths = Vec::new();
+    let mut batch_bytes = FRAME_OVERHEAD;
+    let mut name_bytes = 0;
+    let mut complete = true;
+    for path in changed.chain(deleted) {
+        let encoded_bytes = path.len() + 3;
+        if path.len() > MAX_COLLECT_BYTES - name_bytes
+            || encoded_bytes > BATCH_BYTES - FRAME_OVERHEAD
+        {
+            complete = false;
+            break;
+        }
+        if encoded_bytes > BATCH_BYTES - batch_bytes {
+            send(Frame::Changed {
+                paths: std::mem::take(&mut paths),
+            })?;
+            batch_bytes = FRAME_OVERHEAD;
+        }
+        paths.push(path.clone());
+        batch_bytes += encoded_bytes;
+        name_bytes += path.len();
     }
-    builder.append_data(&mut header, path, io::empty())
+    if !paths.is_empty() {
+        send(Frame::Changed { paths })?;
+    }
+    send(Frame::ChangesEnd { complete })?;
+    Ok(complete)
 }
 
 #[cfg(test)]
@@ -1760,7 +1712,7 @@ mod tests {
     fn native_cache_timings_have_a_distinct_field_and_protocol_generation() {
         let value = serde_json::to_value(CacheTimings::default()).unwrap();
         assert!(value["native_attributes_ms"].is_u64());
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
     }
 
     #[test]
@@ -1943,6 +1895,8 @@ mod tests {
             (Peer::Host, Frame::Start {}),
             (Peer::Agent, Frame::Started {}),
             (Peer::Agent, Frame::exit(0)),
+            (Peer::Host, Frame::Collect {}),
+            (Peer::Agent, Frame::ChangesEnd { complete: true }),
             (Peer::Host, Frame::CollectReturns {}),
             (Peer::Agent, Frame::ReturnChunk { bytes: vec![1, 2] }),
         ] {
@@ -1971,6 +1925,10 @@ mod tests {
         protocol.accept(Peer::Host, &Frame::Start {}).unwrap();
         protocol.accept(Peer::Agent, &Frame::Started {}).unwrap();
         protocol.accept(Peer::Agent, &Frame::exit(0)).unwrap();
+        protocol.accept(Peer::Host, &Frame::Collect {}).unwrap();
+        protocol
+            .accept(Peer::Agent, &Frame::ChangesEnd { complete: true })
+            .unwrap();
         assert!(
             protocol
                 .accept(Peer::Host, &Frame::CollectReturns {})
@@ -2000,6 +1958,8 @@ mod tests {
             (Peer::Host, Frame::Start {}),
             (Peer::Agent, Frame::Started {}),
             (Peer::Agent, Frame::exit(0)),
+            (Peer::Host, Frame::Collect {}),
+            (Peer::Agent, Frame::ChangesEnd { complete: false }),
             (Peer::Host, Frame::CollectReturns {}),
             (Peer::Agent, Frame::ReturnChunk { bytes: vec![1, 2] }),
             (
@@ -2060,13 +2020,13 @@ mod tests {
             ),
             (Peer::Agent, Frame::exit(0xc0000005)),
             (Peer::Host, Frame::Collect {}),
-            (Peer::Agent, Frame::Collected { bytes: vec![1, 2] }),
             (
                 Peer::Agent,
-                Frame::CollectEnd {
-                    deleted: vec!["m/work/project/gone.rs".into()],
+                Frame::Changed {
+                    paths: vec!["m/work/project/gone.rs".into()],
                 },
             ),
+            (Peer::Agent, Frame::ChangesEnd { complete: true }),
             (Peer::Host, Frame::Dismount {}),
             (Peer::Agent, Frame::Dismounted { clean: true }),
         ]
@@ -2299,21 +2259,33 @@ mod tests {
     }
 
     #[test]
-    fn collection_bound_and_unclean_dismount_fail_closed() {
+    fn changed_names_bound_is_enforced_across_frames() {
         let mut protocol = Protocol::new("boot-a").unwrap();
         advance(&mut protocol, 14);
-        let chunk = Frame::Collected {
-            bytes: vec![0; CHUNK_BYTES],
-        };
-        for _ in 0..MAX_COLLECT_BYTES / CHUNK_BYTES {
-            protocol.accept(Peer::Agent, &chunk).unwrap();
+        let suffix = "é".repeat(125);
+        for batch in 0..64 {
+            let paths = (batch * 1024..(batch + 1) * 1024)
+                .map(|index| format!("m/{index:04x}{suffix}"))
+                .collect();
+            protocol
+                .accept(Peer::Agent, &Frame::Changed { paths })
+                .unwrap();
         }
         assert_eq!(protocol.collected_bytes(), MAX_COLLECT_BYTES);
-        assert!(
-            protocol
-                .accept(Peer::Agent, &Frame::Collected { bytes: vec![0] })
-                .is_err()
-        );
+        let error = protocol
+            .accept(
+                Peer::Agent,
+                &Frame::Changed {
+                    paths: vec!["m/extra".into()],
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("changed paths exceed 16 MiB"));
+        assert_eq!(protocol.state(), State::Failed);
+    }
+
+    #[test]
+    fn unclean_dismount_fails_closed() {
         let mut protocol = Protocol::new("boot-a").unwrap();
         advance(&mut protocol, 17);
         assert!(
@@ -2321,6 +2293,123 @@ mod tests {
                 .accept(Peer::Agent, &Frame::Dismounted { clean: false })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn change_list_refuses_bad_paths_and_duplicates_across_frames() {
+        for path in [
+            "m",
+            "m/",
+            "m/dir/",
+            "m/../escape",
+            "m/a\\b",
+            "cargo-home/file",
+            "m/CON",
+            "m/work/project/gone.rs",
+        ] {
+            let mut protocol = Protocol::new("boot-a").unwrap();
+            advance(&mut protocol, 15);
+            assert!(
+                protocol
+                    .accept(
+                        Peer::Agent,
+                        &Frame::Changed {
+                            paths: vec![path.into()]
+                        }
+                    )
+                    .is_err(),
+                "accepted {path:?}"
+            );
+            assert_eq!(protocol.state(), State::Failed);
+        }
+    }
+
+    #[test]
+    fn change_list_refuses_more_frames_after_changes_end() {
+        for frame in [
+            Frame::Changed {
+                paths: vec!["m/extra".into()],
+            },
+            Frame::ChangesEnd { complete: false },
+        ] {
+            let mut protocol = Protocol::new("boot-a").unwrap();
+            advance(&mut protocol, 16);
+            assert!(protocol.accept(Peer::Agent, &frame).is_err());
+            assert_eq!(protocol.state(), State::Failed);
+        }
+    }
+
+    #[test]
+    fn windows_returns_follow_changes_and_precede_dismount() {
+        fn exited() -> Protocol {
+            let mut protocol = Protocol::new("boot-a").unwrap();
+            advance(&mut protocol, 6);
+            protocol
+                .accept(
+                    Peer::Host,
+                    &Frame::RequestReturns {
+                        request: returned::Request {
+                            paths: vec!["artifact".into()],
+                            max_bytes: 4096,
+                        },
+                    },
+                )
+                .unwrap();
+            for (peer, frame) in transcript().into_iter().skip(6).take(7) {
+                protocol.accept(peer, &frame).unwrap();
+            }
+            protocol
+        }
+
+        assert!(
+            exited()
+                .accept(Peer::Host, &Frame::CollectReturns {})
+                .is_err()
+        );
+        let mut protocol = exited();
+        protocol.accept(Peer::Host, &Frame::Collect {}).unwrap();
+        assert!(
+            protocol
+                .accept(Peer::Host, &Frame::CollectReturns {})
+                .is_err()
+        );
+
+        let mut protocol = exited();
+        for (peer, frame) in [
+            (Peer::Host, Frame::Collect {}),
+            (
+                Peer::Agent,
+                Frame::Changed {
+                    paths: vec!["m/artifact".into()],
+                },
+            ),
+            (Peer::Agent, Frame::ChangesEnd { complete: true }),
+        ] {
+            protocol.accept(peer, &frame).unwrap();
+        }
+        assert!(protocol.accept(Peer::Host, &Frame::Dismount {}).is_err());
+
+        let mut protocol = exited();
+        for (peer, frame) in [
+            (Peer::Host, Frame::Collect {}),
+            (Peer::Agent, Frame::ChangesEnd { complete: true }),
+            (Peer::Host, Frame::CollectReturns {}),
+            (
+                Peer::Agent,
+                Frame::ReturnFileEnd {
+                    outcome: returned::Outcome::Failed {
+                        cause: returned::Failure::ReadError,
+                        size: None,
+                    },
+                },
+            ),
+            (Peer::Agent, Frame::ReturnEnd {}),
+            (Peer::Host, Frame::Dismount {}),
+            (Peer::Agent, Frame::Dismounted { clean: true }),
+        ] {
+            protocol.accept(peer, &frame).unwrap();
+        }
+        assert_eq!(protocol.state(), State::Complete);
     }
 
     #[test]
@@ -3165,15 +3254,53 @@ mod tests {
     }
 
     #[test]
-    fn collection_builder_rejects_oversized_output() {
-        let scratch = Scratch::new();
-        std::fs::write(scratch.0.join("large"), vec![1; MAX_COLLECT_BYTES]).unwrap();
+    fn change_list_stops_at_name_limit_and_bounds_each_frame() {
+        let suffix = "é".repeat(125);
+        let after = (0..=65536)
+            .map(|index| (format!("m/{index:05x}{suffix}"), [0; 32]))
+            .collect::<Inventory>();
+        let mut bytes = 0;
+        let mut chunks = 0;
+        let mut ends = Vec::new();
+        let complete = send_changed_paths(&Inventory::new(), Some(&after), |frame| {
+            assert!(ends.is_empty());
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &frame)?;
+            assert!(wire.len() < MAX_FRAME_BYTES / 2);
+            match frame {
+                Frame::Changed { paths } => {
+                    chunks += 1;
+                    bytes += paths.iter().map(String::len).sum::<usize>();
+                    assert!(bytes <= MAX_COLLECT_BYTES);
+                }
+                Frame::ChangesEnd { complete } => ends.push(complete),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(chunks > 1);
+        assert!(bytes > MAX_COLLECT_BYTES - 258);
+        assert_eq!(ends, [false]);
+        assert!(!complete);
+    }
+
+    #[test]
+    fn failed_change_scan_sends_only_incomplete_end_and_propagates_channel_error() {
+        let mut frames = Vec::new();
         assert!(
-            collect_changes(&scratch.0, &Inventory::new())
-                .unwrap_err()
-                .to_string()
-                .contains("16 MiB")
+            !send_changed_paths(&Inventory::new(), None, |frame| {
+                frames.push(frame);
+                Ok(())
+            })
+            .unwrap()
         );
+        assert_eq!(frames, [Frame::ChangesEnd { complete: false }]);
+        let error = send_changed_paths(&Inventory::new(), None, |_| {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[cfg(unix)]
@@ -3202,7 +3329,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn collection_returns_file_directory_and_dangling_links_without_target_bytes() {
+    fn change_list_names_file_directory_and_dangling_links_without_targets() {
         use std::os::unix::fs::symlink;
         let scratch = Scratch::new();
         let source = scratch.0.join("m");
@@ -3221,30 +3348,24 @@ mod tests {
         }
         assert!(open_source_file(&source.join("file")).is_err());
         assert!(source_directory(&source.join("directory")).is_err());
-        let (bytes, deleted) = collect_changes(&source, &Inventory::new()).unwrap();
-        assert!(deleted.is_empty());
-        validate_collection(&mut Cursor::new(&bytes)).unwrap();
-        assert!(validate_tree(&mut Cursor::new(&bytes)).is_err());
-        let mut found = BTreeMap::new();
-        for entry in tar::Archive::new(&bytes[..]).entries().unwrap() {
-            let mut entry = entry.unwrap();
-            assert!(entry.header().entry_type().is_symlink());
-            let mut payload = Vec::new();
-            entry.read_to_end(&mut payload).unwrap();
-            assert!(payload.is_empty());
-            found.insert(
-                entry.path().unwrap().into_owned(),
-                entry.link_name().unwrap().unwrap().into_owned(),
-            );
-        }
-        assert_eq!(found.len(), links.len());
-        for (name, target) in links {
-            assert_eq!(
-                found[&std::path::PathBuf::from(format!("m/{name}"))],
-                target
-            );
-        }
         let before = inventory(&source).unwrap();
+        let mut frames = Vec::new();
+        send_changed_paths(&Inventory::new(), Some(&before), |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            frames,
+            [
+                Frame::Changed {
+                    paths: ["m/dangling", "m/directory", "m/file", "m/unc"]
+                        .map(str::to_owned)
+                        .into()
+                },
+                Frame::ChangesEnd { complete: true },
+            ]
+        );
         std::fs::write(outside.join("secret"), "changed target bytes").unwrap();
         assert_eq!(inventory(&source).unwrap(), before);
         std::fs::remove_file(source.join("file")).unwrap();
@@ -3256,33 +3377,42 @@ mod tests {
         assert_ne!(inventory(&source).unwrap()["m/file"], before["m/file"]);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn collection_validation_does_not_admit_hardlinks_or_non_source_paths() {
-        for members in [
-            vec![("m/a", tar::EntryType::Link)],
-            vec![("cargo-home/a", tar::EntryType::Regular)],
-            vec![("m/../outside", tar::EntryType::Regular)],
-        ] {
-            assert!(validate_collection(&mut archive(&members)).is_err());
+    fn change_list_names_junction_without_walking_its_target() {
+        let scratch = cortexkit_test_support::ScratchDir::new("windows-change-names");
+        let source = scratch.path().join("source");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("canary"), b"not in the source").unwrap();
+        for name in ["junction", "TaRgEt"] {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/c", "mklink", "/J"])
+                .arg(source.join(name))
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
         }
-    }
-
-    #[test]
-    fn collected_link_text_preserves_windows_absolute_unc_and_long_targets() {
-        for target in [
-            r"C:\Windows\System32".to_owned(),
-            r"\\server\share\file".to_owned(),
-            format!(r"C:\{}\file", "long".repeat(80)),
-        ] {
-            let mut builder = tar::Builder::new(Vec::new());
-            append_source_link(&mut builder, "m/link", &target).unwrap();
-            let bytes = builder.into_inner().unwrap();
-            validate_collection(&mut Cursor::new(&bytes)).unwrap();
-            let mut archive = tar::Archive::new(&bytes[..]);
-            let entry = archive.entries().unwrap().next().unwrap().unwrap();
-            assert_eq!(entry.link_name_bytes().unwrap().as_ref(), target.as_bytes());
-            assert!(entry.header().entry_type().is_symlink());
-        }
+        let after = inventory(&source).unwrap();
+        let mut frames = Vec::new();
+        assert!(
+            send_changed_paths(&Inventory::new(), Some(&after), |frame| {
+                frames.push(frame);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            frames,
+            [
+                Frame::Changed {
+                    paths: vec!["m/junction".into()]
+                },
+                Frame::ChangesEnd { complete: true },
+            ]
+        );
     }
 
     pub(super) struct Scratch(pub(super) std::path::PathBuf);
@@ -3307,7 +3437,7 @@ mod tests {
     }
 
     #[test]
-    fn extraction_and_collection_include_only_changed_sources() {
+    fn change_list_includes_new_large_modified_and_deleted_sources() {
         let scratch = Scratch::new();
         let source = scratch.0.join("m");
         let home = scratch.0.join("cargo-home");
@@ -3317,6 +3447,7 @@ mod tests {
             &mut archive(&[
                 ("m/work/project/a.rs", tar::EntryType::Regular),
                 ("m/work/project/gone.rs", tar::EntryType::Regular),
+                ("m/work/project/unchanged.rs", tar::EntryType::Regular),
                 ("cargo-home/registry/index/a", tar::EntryType::Regular),
             ]),
             &source,
@@ -3326,19 +3457,36 @@ mod tests {
         let before = inventory(&source).unwrap();
         std::fs::write(source.join("work/project/a.rs"), "changed").unwrap();
         std::fs::remove_file(source.join("work/project/gone.rs")).unwrap();
+        std::fs::write(
+            source.join("work/project/new.bin"),
+            vec![1; 24 * 1024 * 1024],
+        )
+        .unwrap();
+        std::fs::create_dir(source.join("work/project/empty")).unwrap();
         std::fs::create_dir(source.join("work/project/target")).unwrap();
         std::fs::write(source.join("work/project/target/ignored"), "artifact").unwrap();
-        let (bytes, deleted) = collect_changes(&source, &before).unwrap();
-        assert_eq!(deleted, vec!["m/work/project/gone.rs"]);
-        let mut archive = tar::Archive::new(&bytes[..]);
-        let members = archive
-            .entries()
+        let mut frames = Vec::new();
+        assert!(
+            send_changed_paths(&before, Some(&inventory(&source).unwrap()), |frame| {
+                frames.push(frame);
+                Ok(())
+            })
             .unwrap()
-            .map(|e| e.unwrap().path().unwrap().into_owned())
-            .collect::<Vec<_>>();
+        );
         assert_eq!(
-            members,
-            vec![std::path::PathBuf::from("m/work/project/a.rs")]
+            frames,
+            [
+                Frame::Changed {
+                    paths: [
+                        "m/work/project/a.rs",
+                        "m/work/project/new.bin",
+                        "m/work/project/gone.rs"
+                    ]
+                    .map(str::to_owned)
+                    .into()
+                },
+                Frame::ChangesEnd { complete: true },
+            ]
         );
     }
 }

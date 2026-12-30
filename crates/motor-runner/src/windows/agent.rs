@@ -1111,6 +1111,17 @@ fn materialize_attempt(
                 }
             };
             io.enter(Phase::Collect)?;
+            io.send(&Frame::Collect {})?;
+            let complete = loop {
+                match io.reply(&mut resources)? {
+                    Frame::Changed { .. } => (),
+                    Frame::ChangesEnd { complete } => break complete,
+                    _ => return Err(invalid("unexpected change-list frame")),
+                }
+            };
+            if complete {
+                super::prep::store_changed_paths(&thread_config, id, io.protocol.changed_paths())?;
+            }
             if returning {
                 let job_directory = thread_config.state_dir().join("jobs").join(id.to_string());
                 let mut collection =
@@ -1130,17 +1141,6 @@ fn materialize_attempt(
                     .lock()
                     .unwrap()
                     .insert(id, collection.finish()?);
-            } else {
-                io.send(&Frame::Collect {})?;
-                let mut collected = super::prep::LegacyCollection::new(&thread_config, id)?;
-                let deleted = loop {
-                    match io.reply(&mut resources)? {
-                        Frame::Collected { bytes } => collected.write_all(&bytes)?,
-                        Frame::CollectEnd { deleted } => break deleted,
-                        _ => return Err(invalid("unexpected collect frame")),
-                    }
-                };
-                collected.finish(&deleted)?;
             }
             io.enter(Phase::Dismount)?;
             io.send(&Frame::Dismount {})?;
@@ -1617,13 +1617,15 @@ mod tests {
         };
         transport.enter(Phase::Collect).unwrap();
         transport.send(&Frame::Collect {}).unwrap();
-        for bytes in [vec![1; 3], vec![2; 5]] {
-            let chunk = Frame::Collected { bytes };
+        for path in ["m/a", "m/xyz"] {
+            let chunk = Frame::Changed {
+                paths: vec![path.into()],
+            };
             motor_winagent::write_frame(&mut peer, &chunk).unwrap();
             assert_eq!(transport.receive().unwrap(), Some(chunk));
         }
         if dismount {
-            let end = Frame::CollectEnd { deleted: vec![] };
+            let end = Frame::ChangesEnd { complete: true };
             motor_winagent::write_frame(&mut peer, &end).unwrap();
             assert_eq!(transport.receive().unwrap(), Some(end));
             transport.enter(Phase::Dismount).unwrap();

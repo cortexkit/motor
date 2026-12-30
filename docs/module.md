@@ -946,6 +946,9 @@ cancelled or reaches its time limit (tests:
 `return_chunked_collects_file_after_cancel`, and
 `return_chunked_collects_file_after_timeout`).
 
+On Windows, `workspace_changes` is a separate list of names. To receive a
+file's contents, name it in `return_paths`.
+
 The names of returned files come only from the job's own request, never from the
 server's list: a server or a job's machine can be taken over, and the names lead into the
 checkout. `ck-motor` keeps the requested paths with every job. It gives the files these

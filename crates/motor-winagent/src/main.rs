@@ -61,11 +61,10 @@ mod guest {
         Command, Frame, Inventory, JOB_USER, PROTOCOL_VERSION, Peer, Protocol, SERVICE_NAME,
         Stream, cache_has_modify_grant,
         cache_steps::{CacheLimits, CacheReporter, CacheStep, watch_cache},
-        collect_changes_to,
         environment::{bash_launch, git_native_bin, read_user_environment},
         inventory, mapped_cwd, pipestatus, read_frame,
         returned::{CacheRoot, CacheTarget, collect_with_cache_target},
-        unpack_tree, write_frame,
+        send_changed_paths, unpack_tree, write_frame,
     };
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::{
@@ -2049,9 +2048,29 @@ mod guest {
             &command,
             (warnings, archive),
         )?;
-        let collect = receive(&mut protocol, &rx, &port.stop)?;
+        if receive(&mut protocol, &rx, &port.stop)? != (Frame::Collect {}) {
+            return Err(invalid("expected collect"));
+        }
+        milestone!(
+            "collection started mode=changes baseline_entries={}",
+            before.len()
+        );
+        let scan = || {
+            let _identity = user.impersonate()?;
+            inventory(Path::new(SOURCE_ROOT))
+        };
+        let after = scan()
+            .inspect_err(|e| crate::hyperv_diag::cleanup_failure(Step::CollectChanges, e))
+            .ok();
+        let complete = send_changed_paths(&before, after.as_ref(), |frame| {
+            send(&mut protocol, &mut port, &frame)
+        })?;
+        milestone!(
+            "collection finished mode=changes complete={complete} name_bytes={}",
+            protocol.collected_bytes()
+        );
         if let Some(request) = returns {
-            if collect != (Frame::CollectReturns {}) {
+            if receive(&mut protocol, &rx, &port.stop)? != (Frame::CollectReturns {}) {
                 return Err(invalid("expected requested-file collection"));
             }
             milestone!(
@@ -2087,55 +2106,6 @@ mod guest {
             milestone!(
                 "collection complete mode=returns returned_files={returned_files} failed_files={} returned_bytes={returned_bytes}",
                 request.paths.len() - returned_files
-            );
-        } else {
-            if collect != (Frame::Collect {}) {
-                return Err(invalid("expected collect"));
-            }
-            milestone!(
-                "collection started mode=changes baseline_entries={}",
-                before.len()
-            );
-            struct Chunks<'a> {
-                protocol: &'a mut Protocol,
-                port: &'a mut Port,
-                archive_bytes: &'a mut usize,
-            }
-            impl Write for Chunks<'_> {
-                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                    let n = bytes.len().min(CHUNK_BYTES);
-                    send(
-                        self.protocol,
-                        self.port,
-                        &Frame::Collected {
-                            bytes: bytes[..n].to_vec(),
-                        },
-                    )?;
-                    *self.archive_bytes += n;
-                    Ok(n)
-                }
-                fn flush(&mut self) -> io::Result<()> {
-                    Ok(())
-                }
-            }
-            let mut archive_bytes = 0;
-            let deleted = {
-                let _identity = user.impersonate()?;
-                collect_changes_to(
-                    Path::new(SOURCE_ROOT),
-                    &before,
-                    Chunks {
-                        protocol: &mut protocol,
-                        port: &mut port,
-                        archive_bytes: &mut archive_bytes,
-                    },
-                )
-                .inspect_err(|e| crate::hyperv_diag::cleanup_failure(Step::CollectChanges, e))?
-            };
-            let deleted_entries = deleted.len();
-            send(&mut protocol, &mut port, &Frame::CollectEnd { deleted })?;
-            milestone!(
-                "collection complete mode=changes archive_bytes={archive_bytes} deleted_entries={deleted_entries}"
             );
         }
         if receive(&mut protocol, &rx, &port.stop)? != (Frame::Dismount {}) {

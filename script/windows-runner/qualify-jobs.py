@@ -9,7 +9,6 @@ from pathlib import Path
 import queue
 import struct
 import subprocess
-import tarfile
 import threading
 import time
 import uuid
@@ -568,6 +567,8 @@ def qualify_crash_dumps(root, runner, evidence):
 
 
 RETURN_QUALIFICATION_BYTES = b"motor requested return qualification"
+RETURN_QUALIFICATION_CAP = 4096
+CHANGED_SOURCE = "changed-source.txt"
 
 
 def returned_file_script(path):
@@ -579,17 +580,17 @@ RETURN_QUALIFICATION_CASES = (
     ("requested-return-exact-bytes", returned_file_script("returned-file.bin"), "returned-file.bin", None),
     ("requested-return-junction-refused", r"$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path 'return-junction' -Target $env:WINDIR -ErrorAction Stop | Out-Null; if(-not (Test-Path -LiteralPath 'return-junction\win.ini' -PathType Leaf)){throw 'outside junction canary missing'}", "return-junction/win.ini", "escape"),
     ("requested-return-ads-refused", "$ErrorActionPreference='Stop'; [IO.File]::WriteAllText('file.txt','ordinary file'); Set-Content -LiteralPath 'file.txt' -Stream 'hidden' -Value 'ADS must not be returned' -ErrorAction Stop; if((Get-Item -LiteralPath 'file.txt' -Stream 'hidden' -ErrorAction Stop).Length -le 0){throw 'ADS canary missing'}", "file.txt:hidden", "escape"),
-    ("no-requested-returns-preserves-changed-source", returned_file_script("returned-legacy.txt"), None, None),
+    ("no-requested-returns-preserves-changed-source", returned_file_script(CHANGED_SOURCE), None, None),
 )
 
 
-def check_requested_return(frames, job, path, cause):
+def check_requested_return(frames, job, path, cause, *, expected_bytes=RETURN_QUALIFICATION_BYTES, cap_bytes=RETURN_QUALIFICATION_CAP):
     returned = [frame for frame in frames if frame["type"].startswith("return_")]
     manifests = [frame for frame in returned if frame["type"] == "return_manifest"]
     if len(manifests) != 1 or any(frame["type"] not in ("return_chunk", "return_manifest") for frame in returned):
         raise RuntimeError("requested return did not deliver exactly one chunked manifest")
     manifest = manifests[0]
-    if any(frame.get("job_id") != job for frame in returned) or manifest.get("cap_bytes") != 4096:
+    if any(frame.get("job_id") != job for frame in returned) or manifest.get("cap_bytes") != cap_bytes:
         raise RuntimeError("requested return has the wrong job or cap")
     files = manifest.get("files")
     if not isinstance(files, list) or len(files) != 1 or files[0].get("path") != path:
@@ -617,29 +618,54 @@ def check_requested_return(frames, job, path, cause):
                 raise RuntimeError("requested return delivered chunks after the manifest")
             continue
         chunk = base64.b64decode(frame["data"], validate=True)
-        if frame.get("path_index") != 0 or frame.get("offset") != len(data) or not chunk or len(data) + len(chunk) > 4096:
+        if frame.get("path_index") != 0 or frame.get("offset") != len(data) or not chunk or len(data) + len(chunk) > cap_bytes:
             raise RuntimeError("requested return chunks have an invalid index, offset or size")
         data.extend(chunk)
-    digest = hashlib.sha256(RETURN_QUALIFICATION_BYTES).hexdigest()
-    if bytes(data) != RETURN_QUALIFICATION_BYTES or hashlib.sha256(data).hexdigest() != digest:
+    digest = hashlib.sha256(expected_bytes).hexdigest()
+    if bytes(data) != expected_bytes or hashlib.sha256(data).hexdigest() != digest:
         raise RuntimeError("requested return bytes or SHA-256 differ from the fixture")
     if entry != dict(path=path, size=len(data), sha256=digest, chunks=len(chunks)) or manifest.get("total_bytes") != len(data):
         raise RuntimeError("requested return manifest size or SHA-256 differs from received bytes")
     return manifest
 
 
-def check_legacy_return(root, job, workspace, frames):
+def read_change_names(root, job):
+    return json.loads((root / "state/ally/jobs" / job / "windows-changes.json").read_text(encoding="utf-8"))
+
+
+def check_change_names(root, job, workspace, *files):
+    changes = read_change_names(root, job)
+    missing = {f"m{workspace}/{file}" for file in files} - set(changes)
+    if missing:
+        raise RuntimeError(f"changed-source manifest omitted {sorted(missing)}")
+
+
+def check_no_requested_returns(root, job, workspace, frames):
     if any(frame["type"].startswith("return_") for frame in frames):
         raise RuntimeError("job without requested returns delivered returned-file frames")
-    member_name = f"m{workspace}/returned-legacy.txt"
-    directory = root / "state/ally/jobs" / job
-    with tarfile.open(directory / "windows-changes.tar") as archive:
-        member = archive.extractfile(member_name)
-        if member is None or member.read() != RETURN_QUALIFICATION_BYTES:
-            raise RuntimeError("legacy changed-source file is missing or corrupt")
-    changes = json.loads((directory / "windows-changes.json").read_text())
-    if member_name not in changes:
-        raise RuntimeError("legacy changed-source manifest omitted the created file")
+    check_change_names(root, job, workspace, CHANGED_SOURCE)
+
+
+def run_collection_job(root, runner, evidence, name, workspace, script, commit, tree, data, requested_path=None):
+    job = str(uuid.uuid4())
+    channel = Channel(runner, root, evidence / f"bridge-{name}.log")
+    try:
+        command = "powershell.exe -NoProfile -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key=workspace, repository_root=workspace, cwd=workspace, command=command, env={}, weight_hint=4, timeout=120, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository=workspace, length=len(data), sha256=hashlib.sha256(data).hexdigest())])
+        if requested_path is not None:
+            request.update(return_paths=[requested_path], return_chunked=True, return_max_bytes=RETURN_QUALIFICATION_CAP)
+        channel.send(request)
+        channel.until("accepted")
+        for offset in range(0, len(data), 65536):
+            channel.send(dict(type="bundle_chunk", index=0, offset=offset, data=base64.b64encode(data[offset:offset+65536]).decode()))
+        output = bytearray()
+        frames = []
+        terminal = channel.until("terminal", output, frames=frames)
+        (evidence / f"terminal-{name}.json").write_text(json.dumps(terminal, indent=2))
+        (evidence / f"output-{name}.bin").write_bytes(output)
+        return job, terminal, frames
+    finally:
+        channel.close()
 
 
 def qualify_return_cases(root, runner, evidence):
@@ -651,30 +677,39 @@ def qualify_return_cases(root, runner, evidence):
     for name, script, relative, cause in RETURN_QUALIFICATION_CASES:
         workspace = f"/qualification/{name}"
         requested_path = None if relative is None else f"{workspace}/{relative}"
-        job = str(uuid.uuid4())
-        channel = Channel(runner, root, evidence / f"bridge-{name}.log")
-        try:
-            command = "powershell.exe -NoProfile -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode("ascii")
-            request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key=workspace, repository_root=workspace, cwd=workspace, command=command, env={}, weight_hint=4, timeout=120, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository=workspace, length=len(data), sha256=hashlib.sha256(data).hexdigest())])
-            if requested_path is not None:
-                request.update(return_paths=[requested_path], return_chunked=True, return_max_bytes=4096)
-            channel.send(request)
-            channel.until("accepted")
-            for offset in range(0, len(data), 65536):
-                channel.send(dict(type="bundle_chunk", index=0, offset=offset, data=base64.b64encode(data[offset:offset+65536]).decode()))
-            output = bytearray()
-            frames = []
-            terminal = channel.until("terminal", output, frames=frames)
-            require_gate_success(terminal)
-            if requested_path is None:
-                check_legacy_return(root, job, workspace, frames)
-            else:
-                manifest = check_requested_return(frames, job, requested_path, cause)
-                (evidence / f"return-manifest-{name}.json").write_text(json.dumps(manifest, indent=2))
-            (evidence / f"terminal-{name}.json").write_text(json.dumps(terminal, indent=2))
-            print(f"PASS {name} job={job}", flush=True)
-        finally:
-            channel.close()
+        job, terminal, frames = run_collection_job(root, runner, evidence, name, workspace, script, commit, tree, data, requested_path)
+        require_gate_success(terminal)
+        if requested_path is None:
+            check_no_requested_returns(root, job, workspace, frames)
+        else:
+            manifest = check_requested_return(frames, job, requested_path, cause)
+            (evidence / f"return-manifest-{name}.json").write_text(json.dumps(manifest, indent=2))
+        print(f"PASS {name} job={job}", flush=True)
+
+
+def qualify_large_unrequested_change(root, runner, evidence, commit, tree, data):
+    workspace = f"/qualification/large-change-{uuid.uuid4().hex}"
+    large = "large-unrequested.bin"
+    cache_marker = r"C:\t\large-change-marker"
+    script = returned_file_script(CHANGED_SOURCE) + f"""
+[IO.File]::WriteAllBytes('{large}',[byte[]]::new(24MB))
+[IO.File]::WriteAllText('{cache_marker}','cache retained')
+exit 37
+"""
+    requested_path = f"{workspace}/{CHANGED_SOURCE}"
+    job, terminal, frames = run_collection_job(root, runner, evidence, "large-unrequested-change", workspace, script, commit, tree, data, requested_path)
+    if terminal.get("outcome") != {"type": "windows_exit", "code": 37}:
+        raise RuntimeError(f"large change job did not preserve exit code 37: {terminal}")
+    check_change_names(root, job, workspace, large, CHANGED_SOURCE)
+    if terminal.get("workspace_changes") != sorted([large, CHANGED_SOURCE]):
+        raise RuntimeError(f"large change job did not report both paths: {terminal}")
+    manifest = check_requested_return(frames, job, requested_path, None)
+    (evidence / "return-manifest-large-unrequested-change.json").write_text(json.dumps(manifest, indent=2))
+
+    check_cache = f"$ErrorActionPreference='Stop'; if([IO.File]::ReadAllText('{cache_marker}') -cne 'cache retained'){{throw 'cache marker changed'}}"
+    next_job, terminal, _ = run_collection_job(root, runner, evidence, "large-change-cache-reuse", workspace, check_cache, commit, tree, data)
+    require_gate_success(terminal)
+    print(f"PASS large-unrequested-change job={job} cache_reused_by={next_job}", flush=True)
 
 
 def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
@@ -690,9 +725,14 @@ def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
     data = bundle.read_bytes()
     if len(data) <= 65536:
         raise RuntimeError("fixture did not produce a multi-frame bundle")
+    qualify_large_unrequested_change(root, runner, evidence, commit, tree, data)
     canary = root / "state/ally/prep-cargo/.host-only-canary"
     canary.parent.mkdir(parents=True, exist_ok=True)
     canary.write_text("host-private-prep-home")
+    workspace = "/qualification/workspace"
+    large_output = "large-output.bin"
+    expected_output = b'c' * (2 * 1024 * 1024)
+    requested_path = f"{workspace}/{large_output}"
     samples = []
     for iteration in range(5):
         job = str(uuid.uuid4())
@@ -700,13 +740,15 @@ def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
         try:
             command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + GO_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
             request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key="/qualification/workspace", repository_root="/qualification/workspace", cwd="/qualification/workspace", command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository="/qualification/workspace", length=len(data), sha256=hashlib.sha256(data).hexdigest())])
+            request.update(return_paths=[requested_path], return_chunked=True, return_max_bytes=len(expected_output))
             channel.send(request)
             channel.until("accepted")
             for offset in range(0, len(data), 65536):
                 channel.send(dict(type="bundle_chunk", index=0, offset=offset, data=base64.b64encode(data[offset:offset+65536]).decode()))
             output = bytearray()
             clock = ClockProbe()
-            terminal = channel.until("terminal", output, clock=clock)
+            frames = []
+            terminal = channel.until("terminal", output, frames=frames, clock=clock)
             if len(clock.samples) != 1:
                 raise RuntimeError("missing or duplicate guest UTC sample")
             (evidence / f"clock-{iteration}.json").write_text(json.dumps(clock.samples, indent=2))
@@ -715,11 +757,8 @@ def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
             require_gate_success(terminal)
             if output.count(b'Z') < 1024 * 1024:
                 raise RuntimeError("large stdout collection was truncated")
-            collection = root / "state/ally/jobs" / job / "windows-changes.tar"
-            with tarfile.open(collection) as archive:
-                member = archive.extractfile("m/qualification/workspace/large-output.bin")
-                if member is None or member.read() != b'c' * (2 * 1024 * 1024):
-                    raise RuntimeError("large source output collection is missing or corrupt")
+            check_change_names(root, job, workspace, large_output)
+            check_requested_return(frames, job, requested_path, None, expected_bytes=expected_output, cap_bytes=len(expected_output))
             event_file = root / "evidence" / f"{job}.jsonl"
             events = [json.loads(line.lstrip('\ufeff')) for line in event_file.read_text(encoding="utf-8-sig").splitlines()]
             for expected in ("created-offline", "host-isolation-sample", "normal-off", "nothing-left-behind"):
