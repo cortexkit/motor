@@ -210,7 +210,7 @@ def validate(manifest, server, *, require_rune=False):
     if manifest.get("rust_profile") != server["rust_profile"]:
         raise ValueError("macOS Rust profile differs from build-server")
     chains = manifest.get("rust_toolchains", {})
-    # The current sealed image predates the Rust 1.99.1 pin; a new seal must include it.
+    # Older macOS manifests may predate the Rust 1.99.1 pin; new ones must include it.
     if require_rune and RUNE_RUST not in chains:
         raise ValueError("missing Rust 1.99.1 pins for the new macOS image")
     rebuild = REBUILD_RUST in chains

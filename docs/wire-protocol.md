@@ -231,6 +231,10 @@ The record also carries:
   fit and all remaining large inputs are reported as changed without reading
   their contents for the comparison. Files at or below 64 MiB are not charged
   to this budget and keep their usual Git conversion behavior.
+  Tests: `workspace_changes_omit_unchanged_large_snapshot_file`,
+  `workspace_changes_compare_macos_staging_with_the_callers_snapshot`,
+  `large_file_budget_allows_exact_fit_and_stops_after_first_nonfit` and
+  `large_comparison_matches_git_sha256_and_requires_declared_length_and_eof`.
 - Optional `pipestatus`: the exit code of each part of the command's last
   pipeline, in order, as 2 to 64 integers from 0 to 255. `outcome` holds only
   what bash reports, the code of the last part, so `false | cat` is
