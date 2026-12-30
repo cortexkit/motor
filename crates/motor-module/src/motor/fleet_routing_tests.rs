@@ -604,7 +604,7 @@ async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
             assert_eq!(request.network, None);
             assert_eq!(
                 motor.boat_only_refusal(&request),
-                online.then_some("--boat-only requires a network-free job; Linux jobs are online by default in your Remote Builds settings")
+                online.then_some("--boat-only requires a network-free job; Linux jobs are online by default in your Remote Builds settings; use --offline")
             );
             let stream = if direct {
                 motor.run_direct_authorized(
@@ -641,6 +641,87 @@ async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
     }
     assert_eq!(h.runs.load(Ordering::SeqCst), 10);
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn explicit_offline_reaches_the_lease_and_run_and_allows_spill_on_both_routes() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let base = Config {
+        linux_jobs_online_by_default: true,
+        ..config(&h)
+    };
+    let motor = test_motor(base.clone(), &scratch.0.join("state"), peer).unwrap();
+    let mut params = serde_json::to_value(request(&repo)).unwrap();
+    params["network"] = serde_json::json!("offline");
+    for network_routing in [false, true] {
+        let motor = motor.with_request_config(Config {
+            network_routing,
+            ..base.clone()
+        });
+        for direct in [false, true] {
+            let request = serde_json::from_value(params.clone()).unwrap();
+            let mut stream = if direct {
+                motor.run_direct_authorized(request, None, Default::default(), false, true, [7; 32])
+            } else {
+                motor.run_agent(request, None, None)
+            }
+            .unwrap();
+            let id = stream.job_id;
+            assert!(!motor.hosted_state(id).unwrap().fleet_no_spill);
+            let accepted = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match stream.records.recv().await.unwrap().unwrap() {
+                        StreamRecord::Accepted(accepted) => break accepted,
+                        StreamRecord::Terminal(terminal) => panic!("refused: {terminal:?}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(accepted.network.is_none());
+            let (_, terminal) = records(stream).await;
+            assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+            let body = lease_bodies(&h)
+                .into_iter()
+                .find(|body| body["job_id"] == id.to_string())
+                .unwrap();
+            assert_eq!(body["net"], false);
+            assert_eq!(body["allow_spill"], true);
+            let frames = h.frames.lock().unwrap();
+            assert!(frames.iter().any(|frame| matches!(frame, Frame::Run(run) if run.job_id == id && run.network.is_none())));
+        }
+    }
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn an_unknown_network_mode_is_refused_before_placement() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let motor = test_motor(
+        Config {
+            network_routing: true,
+            ..config(&h)
+        },
+        &scratch.0.join("state"),
+        peer,
+    )
+    .unwrap();
+    let request = request(&repo).with_network(Network::from("future-mode".to_owned()));
+    let (_, terminal) = records(motor.run_agent(request, None, None).unwrap()).await;
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::NetworkUnsupported
+        }
+    );
+    assert!(lease_bodies(&h).is_empty());
+    assert!(h.frames.lock().unwrap().is_empty());
+    motor.close().await;
 }
 
 #[tokio::test]

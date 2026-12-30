@@ -45,6 +45,8 @@ pub mod first;
 mod job_id;
 mod last_pipe;
 pub mod list;
+#[cfg(test)]
+mod network_tests;
 mod operator;
 mod output_incomplete;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
@@ -101,6 +103,7 @@ that contains --cwd (default: the current directory), and streams its stdout
 and stderr here as they arrive.
 
 At the Balanced safety level, Linux jobs have internet access by default.
+Use --offline to run one job without it.
 Check network_routing and linux_jobs_online_by_default with `ck config show motor`.
 Windows and macOS jobs are always offline.
 
@@ -258,6 +261,7 @@ pub struct RunArgs {
     pub vcpus: Option<u32>,
     pub memory_mib: Option<u64>,
     pub net: bool,
+    pub offline: bool,
     pub platform: Option<motor_protocol::Platform>,
     pub siblings: Vec<PathBuf>,
     pub env: BTreeMap<String, String>,
@@ -295,6 +299,9 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
             parsed.command = words.cloned().collect();
             if parsed.command.iter().all(|word| word.trim().is_empty()) {
                 return Err("no command after --".into());
+            }
+            if parsed.net && parsed.offline {
+                return Err("--net and --offline cannot be combined".into());
             }
             if parsed.hosted && parsed.allow_spill {
                 return Err("--hosted and --allow-spill cannot be combined".into());
@@ -365,6 +372,7 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
             }
             match option.key {
                 OptionKey::Net => parsed.net = true,
+                OptionKey::Offline => parsed.offline = true,
                 OptionKey::AllowSpill => parsed.allow_spill = true,
                 OptionKey::Hosted => parsed.hosted = true,
                 OptionKey::BoatOnly => parsed.boat_only = true,
@@ -760,6 +768,8 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     }
     if args.net {
         request = request.with_network(motor_protocol::Network::Outbound);
+    } else if args.offline {
+        request = request.with_network(motor_protocol::Network::from("offline".to_owned()));
     }
     if let Some(platform) = &args.platform {
         request = request.with_platform(platform.clone());
@@ -3232,6 +3242,7 @@ mod tests {
                 vcpus: Some(4),
                 memory_mib: Some(16384),
                 net: false,
+                offline: false,
                 platform: None,
                 siblings: vec!["/a".into(), "/b".into()],
                 env: [("CI", "1"), ("RUSTFLAGS", "-D=warnings")]
@@ -3306,32 +3317,6 @@ mod tests {
         };
         assert!(args.boat_only);
         assert!(!args.hosted && !args.allow_spill);
-    }
-
-    #[test]
-    fn net_flag_sends_outbound_network_and_default_omits_it() {
-        let scratch = cortexkit_test_support::ScratchDir::new("cli-net");
-        crate::snapshot::git(scratch.path(), &["init", "--quiet"]).unwrap();
-        for net in [false, true] {
-            let mut words = vec!["--cwd".to_owned(), scratch.path().display().to_string()];
-            if net {
-                words.push("--net".into());
-            }
-            words.extend(["--".into(), "true".into()]);
-            let Ok(Invocation::Run(args)) = parse_args(&words) else {
-                panic!("expected a run")
-            };
-            assert_eq!(args.net, net);
-            let request = build_request(&args).unwrap();
-            let params = serde_json::to_value(&request).unwrap();
-            if net {
-                assert_eq!(request.network, Some(motor_protocol::Network::Outbound));
-                assert_eq!(params["network"], "outbound");
-            } else {
-                assert_eq!(request.network, None);
-                assert!(params.get("network").is_none(), "{params}");
-            }
-        }
     }
 
     #[test]

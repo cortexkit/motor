@@ -12,18 +12,25 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
-    let motor = test_motor(h.config(), &scratch.0.join("state"), peer.clone()).unwrap();
+    let config = Config {
+        network_routing: true,
+        linux_jobs_online_by_default: true,
+        ..h.config()
+    };
+    let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
     let mut ineligible = Vec::new();
+    let offline = || request(&repo).with_network(Network::from("offline".to_owned()));
+    ineligible.push((request(&repo), "use --offline"));
     let mut net = request(&repo);
     net.network = Some(motor_protocol::Network::Outbound);
     ineligible.push((net, "network-free"));
-    let mut long = request(&repo);
+    let mut long = offline();
     long.timeout = Some(crate::hosted::BOAT_MAX_TIMEOUT_S + 1);
     ineligible.push((long, "timeout"));
-    let mut untimed = request(&repo);
+    let mut untimed = offline();
     untimed.timeout = None;
     ineligible.push((untimed, "timeout"));
-    let mut gate = request(&repo);
+    let mut gate = offline();
     gate.queue_wait_limit_s = Some(1);
     ineligible.push((gate, "--queue-wait"));
     for (request, reason) in ineligible {
@@ -42,7 +49,7 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
         "",
     ));
     let stream = motor
-        .run_direct_boat_only_authorized(request(&repo), None, Default::default(), [7; 32])
+        .run_direct_boat_only_authorized(offline(), None, Default::default(), [7; 32])
         .unwrap();
     let id = stream.job_id;
     let (_, terminal) = records(stream).await;
@@ -63,6 +70,7 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
     let bodies = lease_bodies(&h);
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0]["placement"], "boat");
+    assert_eq!(bodies[0]["net"], false);
     assert_eq!(bodies[0]["allow_spill"], true);
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
 

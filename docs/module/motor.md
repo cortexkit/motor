@@ -104,7 +104,7 @@ To keep jobs offline unless they request access, turn off only `/linux_jobs_onli
 ck motor run --net -- cargo fetch
 ```
 
-Turn off `/network_routing` to block internet access for build commands. Remote Builds then refuses jobs that request it. Leaving out `--net` uses your settings. There is no flag to take a single job offline. Windows and macOS commands are always offline.
+Turn off `/network_routing` to block internet access for build commands. Remote Builds then refuses jobs that request it. To take a single job offline regardless of the settings, use `--offline` (agents can send `network: "offline"`). The server may still fetch dependencies before the command starts. Windows and macOS commands are always offline.
 
 **Offline applies to the command.** Before it starts, the server can still download dependencies. See [Go projects](#go-projects) and [JavaScript projects](#javascript-projects).
 
@@ -452,7 +452,7 @@ Default: `true`.
 
 ### `/network_routing`
 
-Allows Linux jobs to use the internet. While it is on, a job that asks for internet access (`--net`, or the network option in an agent request) gets it, and [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) decides about jobs that don't ask.
+Allows Linux jobs to use the internet. While it is on, a job that asks for internet access (`--net`, or `network: "outbound"` in an agent request) gets it, and [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) decides about jobs that don't specify a network mode.
 
 When it is off, no job gets internet access, even if `/linux_jobs_online_by_default` is on. A job that asks is refused before start as `network_unsupported`, and the refusal names this setting. A job that doesn't ask runs offline.
 
@@ -513,7 +513,8 @@ Main options:
 - `--memory N`: memory in GiB. On Linux, the amount to reserve; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Refused if you turned off [`/memory_sizes`](#/memory_sizes).
 - `--timeout SECONDS`: stop the command after this long. Default 3600, at most 7200, or lower if [`/direct_exec_max_timeout_secs`](#/direct_exec_max_timeout_secs) says so.
 - `--queue-wait SECONDS`: how long to wait for a server before refusing the job. Default 43200 (12 hours). Waiting does not use up the command's timeout.
-- `--net`: ask for outbound internet access (Linux only). Needed only if [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) is off. Refused if [`/network_routing`](#/network_routing) is off. Leaving it out doesn't make a job offline.
+- `--net`: ask for outbound internet access (Linux only). Needed only if [`/linux_jobs_online_by_default`](#/linux_jobs_online_by_default) is off. Refused if [`/network_routing`](#/network_routing) is off.
+- `--offline`: run this Linux command without internet access, whatever the settings say. Cannot be combined with `--net`. Has no effect on Windows or macOS.
 - `--cwd PATH`: the folder to run in. Its Git checkout is the one sent. Default: the current folder.
 - `--sibling PATH`: also send this neighbouring repository, read-only. Repeatable.
 - `--env NAME=VALUE`: set a build variable for the job. Repeatable. Nothing is inherited from your shell.
@@ -730,7 +731,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **A linked worktree is refused.** Remote Builds needs to find the worktree's main checkout through Git. Run from the main checkout instead.
 
-**`network_unsupported`.** Usually the job asked for internet access, but [`/network_routing`](#/network_routing) is off, or the job is on Windows or macOS, where jobs never get it. If the setting is the reason, the refusal names it. Turn it on, or run the job without `--net`. A Linux job that is online by default is refused with this reason too if its server can't give it internet access; it doesn't run offline instead.
+**`network_unsupported`.** Usually the job asked for internet access, but [`/network_routing`](#/network_routing) is off, or the job is on Windows or macOS, where jobs never get it. If the setting is the reason, the refusal names it. Turn it on, or run the command offline. A Linux job that is online by default is refused with this reason too if its server can't give it internet access; use `--offline` if it can run without internet access.
 
 **"memory_sizes is disabled".** The job asked for a memory size, but [`/memory_sizes`](#/memory_sizes) is off. Set it to `true`, or run the job without a memory size.
 

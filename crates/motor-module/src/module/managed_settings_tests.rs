@@ -336,6 +336,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     assert!(provides.contains(&json!(MEMORY_CAPABILITY)));
     assert!(provides.contains(&json!(MACOS_CAPABILITY)));
     assert!(!provides.contains(&json!(NETWORK_CAPABILITY)));
+    assert!(provides.contains(&json!("exec-remote-offline/v1")));
     daemon.reply(corr, json!({"op":"catalog.update"})).await;
     let (corr, ready) = daemon.request("catalog.update").await;
     assert_eq!(ready["ready"], true);
@@ -377,6 +378,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     let (corr, update) = daemon.request("catalog.update").await;
     let provides = update["capabilities"]["provides"].as_array().unwrap();
     assert!(provides.contains(&json!(NETWORK_CAPABILITY)));
+    assert!(provides.contains(&json!("exec-remote-offline/v1")));
     assert!(!provides.contains(&json!(MEMORY_CAPABILITY)));
     assert!(provides.contains(&json!(WINDOWS_CAPABILITY)));
     daemon.reply(corr, json!({"op":"catalog.update"})).await;

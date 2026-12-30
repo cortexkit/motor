@@ -99,6 +99,11 @@ pub struct Motor {
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const _: () = assert!(UPLOAD_CHUNK_BYTES.div_ceil(3) * 4 + 1024 <= motor_protocol::MAX_FRAME_BYTES);
 
+fn is_offline(network: &Network) -> bool {
+    // Older protocol types preserve this wire value as an unknown mode.
+    String::from(network.clone()) == "offline"
+}
+
 mod agent_run;
 pub(crate) mod builds;
 pub(crate) mod cancel_any;
@@ -389,21 +394,25 @@ impl Motor {
         )
     }
     fn effective_network(&self, request: &RunRequest) -> Option<Network> {
-        request.network.clone().or_else(|| {
-            (self.config.network_routing
+        match &request.network {
+            Some(network) if is_offline(network) => None,
+            Some(network) => Some(network.clone()),
+            None => (self.config.network_routing
                 && self.config.linux_jobs_online_by_default
                 && matches!(request.platform, None | Some(Platform::Linux)))
-            .then_some(Network::Outbound)
-        })
+            .then_some(Network::Outbound),
+        }
     }
 
     pub(crate) fn boat_only_refusal(&self, request: &RunRequest) -> Option<&'static str> {
         if !matches!(request.platform, None | Some(Platform::Linux)) {
             Some("--boat-only requires a Linux job")
-        } else if request.network.is_some() {
-            Some("--boat-only requires a network-free job; --net is not spill-eligible")
         } else if self.effective_network(request).is_some() {
-            Some("--boat-only requires a network-free job; Linux jobs are online by default in your Remote Builds settings")
+            if request.network.is_some() {
+                Some("--boat-only requires a network-free job; --net is not spill-eligible")
+            } else {
+                Some("--boat-only requires a network-free job; Linux jobs are online by default in your Remote Builds settings; use --offline")
+            }
         } else if request.queue_wait_limit_s.is_some() {
             Some("--boat-only can't be combined with --queue-wait")
         } else if request.timeout.is_none() {
@@ -1211,18 +1220,25 @@ impl Motor {
                 )
                 .await;
         }
-        if request.network.is_some() && (!self.config.network_routing || fixed_vm) {
+        let network_refusal = request.network.as_ref().and_then(|network| {
+            if fixed_vm {
+                // Turning on network routing doesn't give these VMs network.
+                Some(crate::setting_refusals::NETWORK_UNAVAILABLE.into())
+            } else if !self.config.network_routing {
+                Some(crate::setting_refusals::network_routing_off())
+            } else if *network != Network::Outbound {
+                Some("unknown job network mode".into())
+            } else {
+                None
+            }
+        });
+        if let Some(detail) = network_refusal {
             return self
                 .refused(
                     id,
                     RefusalReason::NetworkUnsupported,
                     None,
-                    // Turning on network routing doesn't give these VMs network.
-                    Some(if fixed_vm {
-                        crate::setting_refusals::NETWORK_UNAVAILABLE.into()
-                    } else {
-                        crate::setting_refusals::network_routing_off()
-                    }),
+                    Some(detail),
                     tx,
                 )
                 .await;

@@ -737,6 +737,62 @@ mod tests {
         assert_hosted_restart(false, false).await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn explicit_offline_survives_restart_and_rebooking_with_an_online_default() {
+        let _clock = HeldClock::new();
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.lease_replies.lock().unwrap().push_back((
+            503,
+            serde_json::json!({"error":"no_capacity"}),
+            "30",
+        ));
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let config = Config {
+            network_routing: true,
+            linux_jobs_online_by_default: true,
+            ..h.config()
+        };
+        let before = test_motor(config.clone(), &root, ssh.clone()).unwrap();
+        let request = Harness::request(&repo).with_network(Network::from("offline".to_owned()));
+        let stream = before.run(request).unwrap();
+        let id = stream.job_id;
+        let saved = before.storage.job(id).unwrap().resume.unwrap();
+        assert!(saved["request"].get("network").is_none(), "{saved}");
+        until("the original broker wait", || {
+            waits.text().contains("hosted broker retry wait")
+        })
+        .await;
+        drop(stream);
+        before.close().await;
+
+        let after = test_motor(config, &root, ssh).unwrap();
+        assert!(after.storage.job(id).unwrap().resume.unwrap()["request"]
+            .get("network")
+            .is_none());
+        after.resume_finishes().await;
+        let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+        let terminal = terminal_without_more_time(job).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+        let bookings = lease_bodies(&h);
+        assert_eq!(bookings.len(), 2);
+        assert_eq!(bookings[0]["queue_key"], id.to_string());
+        assert_eq!(bookings[1]["queue_key"], bookings[0]["queue_key"]);
+        assert_ne!(bookings[1]["job_id"], bookings[0]["job_id"]);
+        assert!(bookings.iter().all(|body| body["net"] == false));
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        assert!(h
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| { matches!(frame, Frame::Run(run) if run.network.is_none()) }));
+        after.close().await;
+    }
+
     /// Runs a job whose ck-motor stopped before it had saved a copy of its files.
     /// `copied_at_ms` is when the job's caller was told that they are copied.
     async fn restart_without_a_copy(
