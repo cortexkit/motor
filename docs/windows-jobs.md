@@ -258,11 +258,8 @@ use `CK_REMOTE_SOURCE_COMMIT` in a build stamp.
 `MOTOR_PIPESTATUS=1` among the variables the runner sends is a request to the
 agent, not a variable for the job: it asks for `pipestatus` in the agent's exit
 message, and is sent only when the command contains a `|`. The agent acts only on
-that exact value and never passes the name on. The request exists because runners
-and guest images are updated separately. An older runner refuses an exit message
-with a field it does not know and would lose the job's result; it also never sends
-the request, so it never gets the field. An older agent passes the variable to the
-job and reports nothing. The agent protocol version is unchanged. Tests:
+that exact value and never passes the name on. The exit message omits the field
+unless the runner asks for it and the job records pipeline statuses. Tests:
 `only_the_exact_request_for_a_piped_command_asks_for_a_record`
 (`crates/motor-winagent/src/pipestatus.rs`),
 `windows_backend_reports_the_exit_codes_of_a_pipeline_it_asked_for`
@@ -338,17 +335,19 @@ target. Test: `windows_backend_stages_a_tracked_symlink_as_a_file_holding_its_ta
 through a SID-specific local-security-policy assignment, not Developer Mode or
 administrator membership. Jobs can create file and directory symlinks, including
 absolute and UNC targets. Junctions and directory mount points already required
-no such privilege. After the Job Object empties, collection runs impersonated as
-the job user: it hashes link text and emits zero-payload symlink tar records,
-never target bytes. Reparse directories are not traversed, a reparse source root
-is refused, and unsupported reparse types fail rather than being followed.
-Case-insensitive `target` subtrees remain excluded. The Linux runner saves this
-archive as inert bytes plus a validated source-path manifest; it never unpacks
-returned links onto the host. Staging still forbids link archive entries. Tests:
-`collection_returns_file_directory_and_dangling_links_without_target_bytes`,
-`collected_link_text_preserves_windows_absolute_unc_and_long_targets`,
-`collected_links_are_only_inert_tar_bytes_on_the_host`, and
-See the native Windows qualification.
+no such privilege. After the command exits, the guest scans the workspace as
+the job user. It lists added, changed, and deleted files and links, not
+directories. It does not follow links or include anything under a directory
+named `target` (regardless of case). The guest sends only names. The runner
+stores the list with the job and reports the paths inside the checkout; it
+keeps no copy of files that weren't requested. If the scan fails or the names
+exceed 16 MiB, the list is unavailable. Files named in `return_paths` are
+returned separately, whether or not the list is available. The archive used to
+stage the checkout into the guest still rejects link entries. Tests:
+`change_list_names_file_directory_and_dangling_links_without_targets`,
+`windows_backend_incomplete_changes_keep_cache_and_requested_files`.
+The [Windows guest qualification](../script/windows-runner/qualify-guest-rules.py)
+also checks that links are reported by name in a real VM.
 
 ## 5. What a Windows job may build
 

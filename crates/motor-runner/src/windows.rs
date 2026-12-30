@@ -205,14 +205,13 @@ impl VmConfig {
 /// backend reports in `workspace_changes`: a '/'-separated path relative to the
 /// job's checkout root (the workspace key).
 ///
-/// The guest sees host path P at `C:\m` + P, so a collection member is
-/// `m/` followed by the host path without its leading '/'. The guest collects
+/// The guest sees host path P at `C:\m` + P, so a changed name is `m/`
+/// followed by the host path without its leading '/'. The guest scans
 /// everything under `C:\m`, which also holds sibling checkouts. The Linux
 /// backend runs `git status` in the checkout root, and sibling checkouts sit
 /// beside the checkout rather than inside it, so Linux never reports them.
 /// Members outside the checkout root are therefore left out here too.
-/// The stored collection keeps the `m/` form because other readers of the
-/// job directory depend on it; only the reported list is converted.
+/// The stored list keeps the guest's `m/` names; only the reported list is converted.
 fn checkout_relative(key: &str, member: &str) -> Option<String> {
     let host = member.strip_prefix("m/")?;
     let root = key.trim_matches('/');
