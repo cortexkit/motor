@@ -827,11 +827,15 @@ fn assert_run_accepted(runner: &Runner, request: &Run) {
     );
 }
 
+/// The limit for a condition that a test expects to come true. It only bounds a
+/// failure: threads of a loaded build server can be delayed for many seconds.
+const CONDITION_LIMIT: Duration = Duration::from_secs(30);
+
 async fn until_with_diagnostics(
     mut predicate: impl FnMut() -> bool,
     diagnostics: impl FnOnce() -> String,
 ) {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(CONDITION_LIMIT, async {
         while !predicate() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

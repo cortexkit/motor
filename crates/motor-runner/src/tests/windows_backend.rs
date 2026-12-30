@@ -653,7 +653,7 @@ async fn setup_finished(runner: &Runner, id: Uuid) {
     .await;
 }
 async fn phase(agent: &Agent, wanted: u64) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(CONDITION_LIMIT, async {
         while agent.phase.load(Ordering::SeqCst) != wanted {
             // Preparation and the fake agent run on OS threads. Wait for their
             // progress instead of competing with them for CPU via yield_now.
@@ -1293,14 +1293,8 @@ async fn windows_backend_slow_output_storage_preserves_exit_and_ordered_streams(
     let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !runner.config().windows_runtime.output_blocked(r.job_id) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    entered.recv_timeout(CONDITION_LIMIT).unwrap();
+    until(|| runner.config().windows_runtime.output_blocked(r.job_id)).await;
     // A delay while the host writes storage must not count as the guest failing
     // to reply, even when it exceeds the reply timeout.
     a.clock
@@ -1493,13 +1487,7 @@ async fn windows_backend_started_write_failure_destroys_unreleased_vm_and_dispat
     assert_eq!(first_terminal.retry_after_ms(), None);
     assert_eq!(first_terminal.ran, Some(Ran::None));
     assert!(failed.load(Ordering::SeqCst));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while a.stops.load(Ordering::SeqCst) != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until(|| a.stops.load(Ordering::SeqCst) == 1).await;
     assert_eq!(a.starts.load(Ordering::SeqCst), 0);
     cleaned(runner.config(), first.job_id, &a);
     assert!(runner
@@ -1538,13 +1526,7 @@ async fn windows_backend_missing_exit_is_unknown_but_post_exit_failures_preserve
         if stalled != 0 {
             phase(&a, stalled).await;
             if fault == Fault::UnitExit {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while a.host_phase.load(Ordering::SeqCst) != 8 {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                })
-                .await
-                .unwrap();
+                until(|| a.host_phase.load(Ordering::SeqCst) == 8).await;
             }
             a.clock.store(59_999, Ordering::SeqCst);
             assert!(runner.job_status(r.job_id).unwrap().terminal.is_none());
@@ -1986,13 +1968,7 @@ async fn windows_backend_cancel_during_boot_never_releases_command() {
         terminal(&runner, r.job_id).await.outcome,
         Outcome::Cancelled
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while a.stops.load(Ordering::SeqCst) != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until(|| a.stops.load(Ordering::SeqCst) == 1).await;
     // FakeChild represents this job's VM unit and records a stop before joining
     // the fake agent thread. Resources stops that child before deleting the VM
     // files, so the stop counter alone does not prove that file cleanup finished.
@@ -2060,7 +2036,7 @@ async fn windows_backend_cancel_during_staging_reconciles_terminal_owner() {
         .to_string();
     assert!(busy.contains(&format!("held by {}", r.job_id)), "{busy}");
     runner.maintenance().unwrap();
-    let ended = rx.recv_timeout(Duration::from_secs(5));
+    let ended = rx.recv_timeout(CONDITION_LIMIT);
     // Always reap the fixture worker, including when the regression is red.
     if ended.is_err() {
         WindowsBackend
@@ -2101,9 +2077,9 @@ async fn windows_backend_tombstone_at_execution_gate_is_reconciled() {
         .unwrap()
         .state = JobState::Tombstone;
     runner.maintenance().unwrap();
-    let reclaimed = tokio::time::timeout(Duration::from_secs(5), async {
+    let reclaimed = tokio::time::timeout(CONDITION_LIMIT, async {
         while crate::windows::probe_slot(runner.config()).is_err() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
@@ -3111,18 +3087,13 @@ async fn windows_backend_unreleased_prepared_and_execution_drop_each_clean_once(
             drop(prepared);
         }
         let vm = runner.config().windows.as_ref().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while vm
-                .layout_root
+        until(|| {
+            !vm.layout_root
                 .join("staging")
                 .join(setup.id.to_string())
                 .exists()
-            {
-                tokio::task::yield_now().await;
-            }
         })
-        .await
-        .unwrap();
+        .await;
         cleaned(runner.config(), setup.id, &a);
         assert_eq!(a.starts.load(Ordering::SeqCst), 0);
     }
@@ -3578,13 +3549,7 @@ async fn windows_backend_hard_cancel_discards_cache_before_reuse() {
     for attempt in 0..2 {
         let (request, bytes) = request(&f);
         f.submit(&runner, &request, &bytes);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while agent.starts.load(Ordering::SeqCst) != attempt + 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        until(|| agent.starts.load(Ordering::SeqCst) == attempt + 1).await;
         let disk = caches.disk(&request.workspace_key);
         assert_eq!(
             fs::read(&disk).unwrap(),
