@@ -972,7 +972,10 @@ mod tests {
 
         let build = first_command("m1");
         let command = tools::command_after(&build);
-        assert!(command.starts_with(&format!("{build}/usr/bin/python3 -B - ")));
+        // The account check comes before the inventory, both after the build.
+        let checks = command.strip_prefix(build.as_str()).unwrap();
+        assert!(checks.starts_with("ids=$(/bin/ps "));
+        assert!(checks.contains("esac\n/usr/bin/python3 -B - "));
         assert!(!command.contains(source.to_str().unwrap()));
         assert!(command.contains("runpy.run_path(\"./parity.py\")"));
         assert!(

@@ -211,6 +211,23 @@ mod execution {
         // std applies gid/uid and clears supplementary groups before resolving
         // current_dir; a pre_exec credential drop runs too late for that lookup.
         process.as_std_mut().gid(user.gid).uid(user.uid);
+        // std clears the group list after it has set the gid. On macOS the list's
+        // first entry is the effective gid, so clearing it as root puts root's
+        // group back, and the command would start with it. Set the gid once more:
+        // the account may, because it already is its real gid.
+        // The hook calls only libc credential functions and constructs OS errors.
+        let gid = user.gid;
+        unsafe {
+            process.pre_exec(move || {
+                if libc::setgid(gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getegid() != gid {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                Ok(())
+            });
+        }
         Ok(())
     }
     /// After clearing, the group list must hold no supplementary group. macOS
@@ -1296,6 +1313,32 @@ mod execution {
                 command.spawn().unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
+        }
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        #[ignore = "operator: root inside disposable guest with motorjob; never on the host"]
+        async fn macos_qualification_command_keeps_no_right_of_root() {
+            assert_eq!(
+                std::env::var("MOTOR_MACOS_GUEST_QUALIFICATION").as_deref(),
+                Ok("1")
+            );
+            assert_eq!(unsafe { libc::geteuid() }, 0);
+            let entry = unsafe { libc::getpwnam(c"motorjob".as_ptr()) };
+            assert!(!entry.is_null());
+            let (uid, gid) = unsafe { ((*entry).pw_uid, (*entry).pw_gid) };
+            let mut command = tokio::process::Command::new(BASH);
+            command.args([
+                "-c",
+                "/bin/ps -o ruid=,uid=,svuid=,rgid=,gid=,svgid= -p $$; :",
+            ]);
+            set_credentials(&mut command, User { uid, gid }).unwrap();
+            let output = command.output().await.unwrap();
+            let ids: Vec<u32> = String::from_utf8(output.stdout)
+                .unwrap()
+                .split_whitespace()
+                .map(|id| id.parse().unwrap())
+                .collect();
+            assert_eq!(ids, [uid, uid, uid, gid, gid, gid]);
         }
 
         struct Fixture {

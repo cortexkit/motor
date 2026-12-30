@@ -47,7 +47,10 @@ pub(super) fn command_after(build_disk_command: &str) -> String {
     // The guest agent supplies its normal job environment. The parity check is
     // last so that it cannot skip the disk checks and its exit reaches the host.
     format!(
-        r#"{build_disk_command}/usr/bin/python3 -B - <<'MOTOR_VERIFY_TOOLS'
+        r#"{build_disk_command}ids=$(/bin/ps -o ruid=,uid=,svuid=,rgid=,gid=,svgid= -p $$)
+echo "account numbers:" $ids
+case " "$ids" " in *" 0 "*|"  ") echo "toolchain verification: the command started with a right of root" >&2; exit 1 ;; esac
+/usr/bin/python3 -B - <<'MOTOR_VERIFY_TOOLS'
 import json
 import os
 from pathlib import Path
