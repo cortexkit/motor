@@ -351,7 +351,11 @@ fn workspace_changes_compare_macos_staging_with_the_callers_snapshot() {
     let mut request = f.request();
     write(&f.source.join("source"), "caller edit\n");
     write(&f.source.join("caller-new"), "caller addition\n");
-    git(&f.source, &["add", "."]);
+    std::fs::File::create(f.source.join("large-caller-input"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    git(&f.source, &["-c", "core.bigFileThreshold=1", "add", "."]);
     git(
         &f.source,
         &[
@@ -387,6 +391,9 @@ fn workspace_changes_compare_macos_staging_with_the_callers_snapshot() {
             .join(request.job_id.to_string())
             .join("Users/motor/project")
     );
+    // The guest checkout cannot resolve the blob through its own Git metadata.
+    host::rename(staged.workspace.join(".git"), f.scratch.join("guest-git")).unwrap();
+    write(&staged.workspace.join(".git"), "gitdir: missing\n");
     let changes = || {
         f.staging.trees.changes_for_guest(
             &staged.workspace,
@@ -398,9 +405,10 @@ fn workspace_changes_compare_macos_staging_with_the_callers_snapshot() {
     write(&staged.workspace.join("source"), "job edit\n");
     write(&staged.workspace.join("job-new"), "job addition\n");
     write(&staged.workspace.join("target/output"), "ignored\n");
+    host::remove_file(staged.workspace.join("large-caller-input")).unwrap();
     let mut edited = changes().unwrap();
     edited.sort();
-    assert_eq!(edited, ["job-new", "source"]);
+    assert_eq!(edited, ["job-new", "large-caller-input", "source"]);
 
     request.base_commit = None;
     let mut legacy = f

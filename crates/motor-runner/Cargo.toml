@@ -43,6 +43,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 cortexkit-cow = "=0.1.1"
 
 [target.'cfg(unix)'.dependencies]
+# Git blob IDs for large workspace inputs; also used by rustls.
+aws-lc-rs = { version = "1.19", default-features = false }
 # The remote compile cache gateway: HTTP/1.1 parsing, SigV4 signing and TLS to
 # the object store.
 hmac = "0.12"
