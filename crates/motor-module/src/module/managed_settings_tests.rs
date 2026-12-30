@@ -10,13 +10,16 @@ use tokio::{
     time::timeout,
 };
 
+mod storage;
+
 const DEADLINE: Duration = Duration::from_secs(8);
 
 struct Daemon {
     handler: Handler,
     wire: TcpStream,
     serve: JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
-    _scratch: cortexkit_test_support::ScratchDir,
+    scratch: cortexkit_test_support::ScratchDir,
+    handle: Option<ModuleHandle>,
 }
 
 impl Daemon {
@@ -25,6 +28,16 @@ impl Daemon {
     }
 
     async fn start_with(gate: bool, handler: impl FnOnce(Config) -> Handler) -> Self {
+        let mut daemon = Self::start_mode(gate, true, handler).await;
+        daemon.install_handle();
+        daemon
+    }
+
+    async fn start_mode(
+        gate: bool,
+        managed: bool,
+        handler: impl FnOnce(Config) -> Handler,
+    ) -> Self {
         let scratch = cortexkit_test_support::ScratchDir::new("motor-managed-settings");
         let path = scratch.join("connection.json");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -48,10 +61,12 @@ impl Daemon {
             broker_url: Some("http://127.0.0.1:1".into()),
             ..Default::default()
         };
-        let handler = handler(config)
-            .with_module_id("motor")
-            .with_managed_settings(scratch.join("cortexkit/motor.jsonc"))
-            .unwrap();
+        let mut handler = handler(config).with_module_id("motor");
+        if managed {
+            handler = handler
+                .with_managed_settings(scratch.join("cortexkit/motor.jsonc"))
+                .unwrap();
+        }
         let serving = handler.clone();
         let register = tokio::spawn(async move {
             subc_client_rs::serve_with_handle(&path, manifest("motor"), serving)
@@ -79,18 +94,25 @@ impl Daemon {
         subc_protocol::manifest::validate_hello_provider_declarations(&body).unwrap();
         assert!(body["manifest"]["provider_declarations"]["claustrum"].is_object());
         assert!(!body.to_string().contains(NETWORK_CAPABILITY));
-        assert!(handler
-            .health()
-            .await
-            .detail
-            .unwrap()
-            .contains("waiting for settings from the CortexKit service"));
+        if managed {
+            assert!(handler
+                .health()
+                .await
+                .detail
+                .unwrap()
+                .contains("waiting for settings from the CortexKit service"));
+        }
+        std::fs::create_dir_all(scratch.join("cortexkit/motor")).unwrap();
         let descriptor = StorageDescriptor {
             module_id: "motor".into(),
             storage_namespace: "motor".into(),
             isolation: cortexkit_store_types::Isolation::Module,
             backend: StorageBackend::Sqlite {
-                path: scratch.join("motor.db").to_str().unwrap().into(),
+                path: scratch
+                    .join("cortexkit/motor/store.db")
+                    .to_str()
+                    .unwrap()
+                    .into(),
             },
         };
         let ack = ModuleHelloAckBody {
@@ -113,25 +135,33 @@ impl Daemon {
         )
         .await;
         let (handle, serve) = timeout(DEADLINE, register).await.unwrap().unwrap();
-        handler.set_module_handle(handle);
         Self {
             handler,
             wire,
             serve: tokio::spawn(serve),
-            _scratch: scratch,
+            scratch,
+            handle: Some(handle),
         }
     }
 
+    fn install_handle(&mut self) {
+        self.handler.set_module_handle(self.handle.take().unwrap());
+    }
+
     async fn request(&mut self, op: &str) -> (u64, Value) {
-        let frame = timeout(DEADLINE, read_frame(&mut self.wire))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let frame = self.next().await;
         assert_eq!(frame.header.ty, FrameType::Request);
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
         assert_eq!(body["op"], op, "{body}");
         (frame.header.corr, body)
+    }
+
+    async fn next(&mut self) -> Frame {
+        timeout(DEADLINE, read_frame(&mut self.wire))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
     }
 
     async fn reply(&mut self, corr: u64, body: Value) {

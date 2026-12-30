@@ -1,6 +1,7 @@
 //! Facts for translated messages. Health and diagnostics describe the computer,
 //! not the outcome of any particular build, so neither asserts `started`.
 
+use crate::storage::StoreDamage;
 use cortexkit_causes::{Cause, CauseDefinition, CauseList, Group, ValueSpec, ValueType};
 
 #[derive(Clone, Copy)]
@@ -71,6 +72,36 @@ pub(crate) const JOB_STORE_UNREADABLE: Reason = Reason::new(
     "job_store_unreadable", Group::DISK,
     "Remote Builds cannot read its build records. Keep the files and review a sanitized diagnostic report before sharing it.",
 );
+
+impl StoreDamage {
+    pub(crate) fn reason(self) -> Reason {
+        match self {
+            Self::NewerFormat(_) => JOB_STORE_NEWER,
+            Self::CheckpointNotJson | Self::JournalCorrupt => JOB_STORE_UNREADABLE,
+        }
+    }
+
+    pub(crate) const DAMAGED_CODE: &str = "store_damaged";
+    pub(crate) const NEWER_CODE: &str = "store_newer";
+
+    pub(crate) fn is_refusal_code(code: &str) -> bool {
+        matches!(code, Self::DAMAGED_CODE | Self::NEWER_CODE)
+    }
+
+    pub(crate) fn refusal_code(self) -> &'static str {
+        match self {
+            Self::NewerFormat(_) => Self::NEWER_CODE,
+            Self::CheckpointNotJson | Self::JournalCorrupt => Self::DAMAGED_CODE,
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NewerFormat(_) => "A newer version of Remote Builds wrote the build history. Update Remote Builds.",
+            Self::CheckpointNotJson | Self::JournalCorrupt => "The build history is damaged, so no build can start. Keep the file and run `ck doctor`.",
+        }
+    }
+}
 pub(crate) const LOW_DISK_SPACE: Reason = Reason::new(
     "low_disk_space", Group::DISK,
     "Too little disk space is free for large uploads. Free up space on the volume that holds the build records.",

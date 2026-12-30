@@ -4,6 +4,7 @@
 
 use super::{direct_envelope, SubcClient, SubmitError};
 use crate::motor::builds;
+use crate::storage::StoreDamage;
 use std::time::Duration;
 use subc_client_rs::{CallError, CallOptions};
 
@@ -53,7 +54,10 @@ fn failure(error: &CallError, what: &str) -> String {
 /// commands are turned off, says what to do, so it stands alone.
 fn route_failure(error: CallError) -> SubmitError {
     match error.route_open_refusal() {
-        Some(refusal) if refusal.code.starts_with("motor_") => {
+        Some(refusal)
+            if refusal.code.starts_with("motor_")
+                || StoreDamage::is_refusal_code(&refusal.code) =>
+        {
             SubmitError::NotSent(refusal.message.clone())
         }
         _ => unreachable(&error),

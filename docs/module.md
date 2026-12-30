@@ -25,8 +25,10 @@ components. They do not ship in this repository.
   nonce. `PATH` must reach `ssh` and `git`. `HOME` and `XDG_DATA_HOME` locate the
   development storage fallback. No runner secret is passed in the environment.
 - The module registers not ready with a settings-independent manifest. It
-  publishes settings-dependent capabilities in a catalog update and becomes
-  ready once it has applied its first settings view and opened storage.
+  waits for settings and keeps trying if it cannot open the build history for
+  now. If the history is damaged or was written by a newer version, Remote
+  Builds refuses build requests, its health shows the reason, and the saved
+  history stays unchanged. Builds that already run on a server go on.
 - Vault permission: the manifest's `provider_declarations` ask the credential
   vault for one thing, an account token for the audience `cortexkit-runners`, so
   a new computer needs no grant made by hand. The module's own secrets need no
@@ -464,8 +466,7 @@ runner or broker itself. The background sampler runs bounded job-status and
 account probes. The account probe uses the same non-booking credential check as
 `hosted.check`, without publishing token claims. Three failed account probes
 or a stale sample degrade module health. Busy queues alone do not degrade it.
-Failing detail starts with the machine-readable reason followed by `; `,
-before the caller-machine summary.
+Failing detail starts with the reason, before the rest of the machine's report.
 
 `health.check` returns an English `summary` and a matching `causes` entry when
 something prevents a build from starting. Apps can translate the cause; older
@@ -476,10 +477,13 @@ whether any particular job started.
 The summary is one sentence of at most 200 characters, with at most one
 command at its end. Every state in which no build can start has one: not ready, first
 check, checks that fail, signed out, locked vault, account service or broker out of
-reach, account not enabled, ck-motor too old, and a clock that is behind. The sentence
-never changes the status. Only a module that isn't ready is `failing`, and only failed or
-missing checks are `degraded`; an update that nobody watches is taken back if a module
-that was `ok` isn't `ok` after it. The check knows a clock that is behind from the time
+reach, account not enabled, Remote Builds too old, a clock that is behind, and
+build history that is damaged or was written by a newer version. The sentence
+never changes the status. Remote Builds reports `failing` while it waits for
+settings or storage, and also when it is ready to answer but cannot read the
+saved history. Failed or missing checks are `degraded`. An unattended upgrade
+rolls back a module that was `ok` before the upgrade but isn't `ok` afterward.
+The check knows a clock that is behind from the time
 in the account's token, and doesn't notice one that is ahead. Test:
 `every_state_without_builds_has_a_sentence_and_keeps_its_status`
 (`crates/motor-module/src/health_cache_tests.rs`).

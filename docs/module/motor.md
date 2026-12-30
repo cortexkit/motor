@@ -763,6 +763,8 @@ A job refused before start never ran. The most common reasons:
 | `network_unsupported` | The job needs internet access, by request or by default, and can't get it. |
 | `platform_unsupported` | The broker cannot place the requested platform for your account, or the selected runner does not serve it. |
 | `request_rejected` | The request isn't allowed, for example a memory size no server can hold or a direct run without an allowed timeout. |
+| `store_damaged` | The build history is damaged. Keep the file and run `ck doctor`. No build was started. |
+| `store_newer` | A newer version of Remote Builds wrote the build history. Update Remote Builds. No build was started. |
 | `runner_authentication_failed` | Your sign-in or the permission for the server wasn't accepted, or the vault that keeps your sign-in is locked. |
 | `transfer_interrupted` | The upload was cut off or stalled. |
 | `runner_disk_full` | The runner is low on disk space. |

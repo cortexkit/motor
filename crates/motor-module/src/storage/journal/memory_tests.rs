@@ -36,16 +36,17 @@ fn replay_memory_does_not_grow_with_segment_or_torn_tail() {
     drop(file);
     let mut value = serde_json::json!({});
     let (result, peak) = crate::allocation_tests::peak(|| {
-        recover(
-            &root,
-            &mut value,
-            Position {
-                version: 1,
-                epoch,
-                seq: 0,
-                checkpoint_at_ms: 0,
-            },
-        )
+        let position = Position {
+            version: 1,
+            epoch,
+            seq: 0,
+            checkpoint_at_ms: 0,
+        };
+        let checkpoint_seq = position.seq;
+        let replay = replay(&root, &mut value, position, |path| {
+            open_store_file(path, StoreDamage::JournalCorrupt)
+        })?;
+        recover(&root, replay, checkpoint_seq)
     });
     let journal = result.unwrap();
     eprintln!("journal replay: peak_heap_bytes={peak}");

@@ -135,6 +135,12 @@ pub(super) fn unavailable_code(code: &str) -> bool {
 }
 
 pub(super) fn transient_call_error(error: &CallError) -> bool {
+    if error
+        .code()
+        .is_some_and(crate::storage::StoreDamage::is_refusal_code)
+    {
+        return false;
+    }
     matches!(
         error,
         CallError::OutcomeUnknown(_) | CallError::StaleRouteHandle(_)

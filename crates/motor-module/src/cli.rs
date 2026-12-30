@@ -67,6 +67,10 @@ mod records;
 #[cfg(test)]
 mod return_tests;
 mod returned_files;
+mod route_errors;
+#[cfg(test)]
+use route_errors::route_open_refusal_is_transient;
+use route_errors::{connection_error, stream_failure, submit_error};
 mod secret_files;
 #[cfg(test)]
 mod wsl_tests;
@@ -1602,6 +1606,14 @@ async fn consume<C: ExecClient + ?Sized>(
                 return EXIT_UNKNOWN;
             }
             Err(failure) => {
+                if failure
+                    .code
+                    .as_deref()
+                    .is_some_and(crate::storage::StoreDamage::is_refusal_code)
+                {
+                    let _ = writeln!(err, "ck motor {name}: {}", failure.message);
+                    return EXIT_REFUSED;
+                }
                 if failure.code.as_deref() == Some(crate::module::OUTPUT_UNAVAILABLE) {
                     // The job's end is known, so nothing here is uncertain but the output.
                     let _ = writeln!(err, "ck motor {name}: {}", failure.message);
@@ -2001,6 +2013,10 @@ fn settle_named(
         }
         (_, Outcome::RefusedBeforeStart { reason }) => {
             let reason: String = reason.clone().into();
+            if crate::storage::StoreDamage::is_refusal_code(&reason) {
+                let _ = writeln!(err, "ck motor {name}: {}", detail.unwrap_or(&reason));
+                return EXIT_REFUSED;
+            }
             let detail = detail.map(|detail| format!(": {detail}")).unwrap_or_default();
             let retry = terminal
                 .retry_after_ms
@@ -2261,68 +2277,12 @@ impl SubcClient {
     }
 }
 
-fn stream_failure(error: CallError) -> StreamFailure {
-    let code = if matches!(error, CallError::OutcomeUnknown(_)) {
-        Some("outcome_unknown")
-    } else if error.close_reason().is_some() || error.is_route_dead() {
-        Some("route_closed")
-    } else {
-        error.code()
-    };
-    StreamFailure {
-        code: code.map(str::to_owned),
-        message: error.to_string(),
-    }
-}
-
 fn direct_envelope(op: &str, params: impl serde::Serialize, secret: Option<&str>) -> Vec<u8> {
     let mut value = json!({"op":op,"params":params});
     if let Some(secret) = secret {
         value["direct_secret"] = json!(secret);
     }
     serde_json::to_vec(&value).expect("serializable request")
-}
-
-fn submit_error(error: CallError, module_id: &str) -> SubmitError {
-    match error {
-        CallError::NotSent(_) | CallError::StaleRouteHandle(_) => {
-            SubmitError::NotSent(error.to_string())
-        }
-        _ if error
-            .code()
-            .is_some_and(|code| REFUSED_BEFORE_JOB.contains(&code)) =>
-        {
-            SubmitError::NotSent(error.to_string())
-        }
-        _ if error.code() == Some("motor_job_not_found") => {
-            SubmitError::NotSent(format!("{module_id} has no such job for this caller"))
-        }
-        _ => SubmitError::Unknown(error.to_string()),
-    }
-}
-
-fn connection_error(error: CallError) -> SubmitError {
-    if error.code() == Some("capability_unprovided")
-        || route_open_refusal_is_transient(error.not_sent_cause())
-    {
-        SubmitError::CapabilityUnavailable(error.to_string())
-    } else if error.code().is_some() {
-        SubmitError::NotSent(error.to_string())
-    } else {
-        SubmitError::Unknown(error.to_string())
-    }
-}
-
-/// A route.open the daemon refused because the module was changing state, for
-/// example `target_unavailable` while a new ck-motor build is placed. The SDK
-/// retries these only within its own route deadline, which can end before the
-/// new placement is up, so the caller keeps waiting within its own limit.
-fn route_open_refusal_is_transient(cause: Option<subc_client_rs::NotSentCause>) -> bool {
-    matches!(
-        cause,
-        Some(subc_client_rs::NotSentCause::RouteOpenRefused { code })
-            if subc_client_rs::is_retryable_route_open_code(&code)
-    )
 }
 
 #[async_trait]
