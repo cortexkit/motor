@@ -1,6 +1,7 @@
 //! One sender orders all signed host requests under one durable counter.
 use crate::{
     billing::{sign_request, Request},
+    metrics::HeartbeatMetrics,
     server::{unix_ms, Runtime},
 };
 use anyhow::Result;
@@ -64,7 +65,7 @@ pub struct Sender {
     /// Whether a waiting usage report goes before a waiting heartbeat. They
     /// take turns, so that neither can hold the other back.
     usage_turn: bool,
-    metrics: Option<std::sync::mpsc::Receiver<Request>>,
+    metrics: Option<HeartbeatMetrics>,
     #[cfg(test)]
     heartbeats: Heartbeats,
     #[cfg(test)]
@@ -109,10 +110,13 @@ fn kind(request: &Request) -> &'static str {
 }
 impl Sender {
     #[cfg(test)]
-    pub fn test_metrics(&mut self) -> std::sync::mpsc::SyncSender<Request> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.metrics = Some(rx);
-        tx
+    pub(crate) fn test_metrics(
+        &mut self,
+        elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    ) -> crate::metrics::LatestSample {
+        let latest = crate::metrics::LatestSample::default();
+        self.metrics = Some(HeartbeatMetrics::new(latest.clone()).with_elapsed_clock(elapsed_ms));
+        latest
     }
     #[cfg(test)]
     pub fn test_endpoint(&mut self, endpoint: String) {
@@ -173,9 +177,6 @@ impl Sender {
         }
     }
     pub fn send_next(&mut self, now_ms: u64) -> Result<()> {
-        // Drain even during backoff: diagnostics must never build an outbox
-        // behind the heartbeat and settlement traffic needed for placement.
-        let metrics = self.metrics.as_ref().and_then(|r| r.try_recv().ok());
         if now_ms < self.retry.at_ms {
             return Ok(());
         }
@@ -198,9 +199,6 @@ impl Sender {
             request
         };
         let Some(request) = request else {
-            if let Some(metrics) = metrics {
-                self.send_metrics(metrics, now_ms)?;
-            }
             return Ok(());
         };
         self.usage_turn = request.job.is_none();
@@ -213,7 +211,7 @@ impl Sender {
             // Add it only to the signed bytes, so retries recheck holdings and
             // a heartbeat restored from the outbox cannot confirm after restart.
             let mut sent = request.clone();
-            if request.path.ends_with("/heartbeat") {
+            let heartbeat = if request.path.ends_with("/heartbeat") {
                 let mut heartbeat: Heartbeat = serde_json::from_slice(&request.body)?;
                 let gone = host.closed_gone(&self.last_closed_subjects);
                 // A persisted heartbeat can outlive the hold or an enabled setting.
@@ -235,15 +233,34 @@ impl Sender {
                     heartbeat.free_vcpus,
                     heartbeat.free_mem_mib,
                 ));
-            }
+                Some(heartbeat)
+            } else {
+                None
+            };
             // Waiting for the host lock can outlast the broker's timestamp window.
+            let signing_ms = self.signing_time();
+            // Metrics travel only in the signed copy. A lost reply must
+            // not cause a retry to resend the sample.
+            let body = heartbeat.and_then(|heartbeat| {
+                self.metrics
+                    .as_ref()?
+                    .try_take_due(signing_ms)
+                    .and_then(|sample| heartbeat.encode_with_metrics(&sample, signing_ms))
+            });
+            let attached = body.is_some();
+            if let Some(body) = body {
+                sent.body = body;
+            }
             let headers = sign_request(
                 &mut host,
                 &self.runtime.host_id,
                 &sent,
-                self.signing_time(),
+                signing_ms,
                 &self.key,
             )?;
+            if let Some(metrics) = self.metrics.as_mut().filter(|_| attached) {
+                metrics.mark_signed(signing_ms);
+            }
             (headers, sent.body)
         };
         let response = self
@@ -351,62 +368,6 @@ impl Sender {
         }
         Ok(())
     }
-    fn send_metrics(&self, request: Request, now_ms: u64) -> Result<()> {
-        if now_ms.saturating_sub(request.created_ms) >= 60_000 {
-            return Ok(());
-        }
-        let headers = {
-            let mut host = self.runtime.host.lock().expect("host lock");
-            // Recheck after collection: an admission can publish a heartbeat
-            // while the sampler is running. A refused usage report that waits
-            // for its next attempt can stay queued for days and does not count.
-            if self.next_request(&host.snapshot.outbox, now_ms).is_some() {
-                return Ok(());
-            }
-            sign_request(
-                &mut host,
-                &self.runtime.host_id,
-                &request,
-                self.signing_time(),
-                &self.key,
-            )?
-        };
-        let response = self
-            .client
-            .post(format!("{}{}", self.endpoint, request.path))
-            .timeout(METRICS_TIMEOUT)
-            .header("CK-Host", headers.host)
-            .header("CK-Timestamp", headers.timestamp.to_string())
-            .header("CK-Counter", headers.counter.to_string())
-            .header("CK-Signature", headers.signature)
-            .header("Content-Type", "application/json")
-            .body(request.body)
-            .send();
-        match response {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let mut body = Vec::new();
-                use std::io::Read;
-                let _ = response.take(512).read_to_end(&mut body);
-                let reply = motor_lease::metrics::parse_reply(status, &body);
-                // A timed-out metrics request can arrive after a heartbeat
-                // used a higher counter. The broker rejects only the old
-                // sample; the heartbeat and its host state remain valid.
-                match reply {
-                    motor_lease::metrics::MetricsReply::Accepted => {}
-                    motor_lease::metrics::MetricsReply::AuthFailed => {
-                        tracing::debug!(status, "host_metrics_dropped")
-                    }
-                    motor_lease::metrics::MetricsReply::BadRequest { field } => {
-                        tracing::warn!(status, field, "host_metrics_dropped")
-                    }
-                    _ => tracing::warn!(status, "host_metrics_dropped"),
-                }
-            }
-            Err(_) => tracing::warn!("host_metrics_push_failed"),
-        }
-        Ok(())
-    }
     /// Records the closed accounts a heartbeat reply lists. The heartbeat
     /// already succeeded: a journal failure here is logged, and the broker
     /// lists the same subjects again in its next reply.
@@ -463,8 +424,6 @@ fn lifecycle_state(mut heartbeat: Heartbeat) -> Heartbeat {
     heartbeat
 }
 
-const METRICS_TIMEOUT: Duration = Duration::from_secs(3);
-
 pub fn run(runtime: Arc<Runtime>, key: SigningKey, storage: std::path::PathBuf) -> Result<()> {
     run_sender(runtime, key, storage, None)
 }
@@ -479,49 +438,6 @@ pub fn run_service(
     flush: std::sync::mpsc::Receiver<Flush>,
 ) -> Result<()> {
     run_sender(runtime, key, storage, Some(flush))
-}
-
-fn start_metrics_sampler(
-    host_id: String,
-    storage: std::path::PathBuf,
-) -> std::sync::mpsc::Receiver<Request> {
-    let (metrics_tx, metrics_rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut sampler = crate::metrics::Sampler::default();
-        // Prime CPU counters so busy_pct describes an interval, not uptime.
-        let _ = sampler.sample(&storage, unix_ms());
-        // Offset the minute timer from heartbeat boundaries: otherwise an idle
-        // host could drop every sample behind the heartbeat due at that instant.
-        let mut next = std::time::Instant::now() + Duration::from_millis(RETRY_MS / 2);
-        loop {
-            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
-            next = std::time::Instant::now() + Duration::from_secs(60);
-            let result = sampler.sample(&storage, unix_ms()).and_then(|sample| {
-                let body = sample.encode(unix_ms()).map_err(anyhow::Error::msg)?;
-                Ok(Request {
-                    path: format!("/v1/hosts/{host_id}/metrics"),
-                    body,
-                    job: None,
-                    created_ms: sample.at_ms,
-                })
-            });
-            match result {
-                Ok(request) => {
-                    // The sender takes a sample only after pending heartbeats
-                    // and usage reports, so a busy host can still hold the
-                    // previous minute's sample. Say so: otherwise the gap
-                    // shows only as missing rows on the broker's side.
-                    if let Err(std::sync::mpsc::TrySendError::Full(_)) =
-                        metrics_tx.try_send(request)
-                    {
-                        tracing::info!("host_metrics_sample_skipped");
-                    }
-                }
-                Err(_) => tracing::warn!("host_metrics_sample_failed"),
-            }
-        }
-    });
-    metrics_rx
 }
 
 fn run_sender(
@@ -539,11 +455,10 @@ fn run_sender(
         }
         std::thread::sleep(Duration::from_millis(250));
     });
-    let metrics = crate::metrics::start_on(std::env::consts::OS, || {
-        start_metrics_sampler(runtime.host_id.clone(), storage)
-    });
     let mut sender = Sender::new(runtime, key)?;
-    sender.metrics = metrics;
+    sender.metrics = crate::metrics::start_on(std::env::consts::OS, || {
+        HeartbeatMetrics::new(crate::metrics::start_sampler(storage))
+    });
     loop {
         if sender.send_next(unix_ms()).is_err() {
             tracing::warn!("host_request_retry");
