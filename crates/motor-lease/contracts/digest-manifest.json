@@ -3,7 +3,7 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-    "revision": "d1fd3129f18609ff0c868916ab95088e370c2256",
+    "revision": "503d3df806ef91c4c534f3f438efe19698bc167a",
     "kind": "canonical"
   },
   "files": [
@@ -13,6 +13,14 @@
       "source_repository": "cortexkit-cloud",
       "source_commit": "d1fd3129f18609ff0c868916ab95088e370c2256",
       "source_path": "docs/runners-contract.md",
+      "canonical": true
+    },
+    {
+      "path": "cloud/heartbeat-metrics.json",
+      "sha256": "5b2e10b1a6be82340b6e6aa5b4872fbcf4b23d924d9be149bb045abbd988268f",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "503d3df806ef91c4c534f3f438efe19698bc167a",
+      "source_path": "test-vectors/runners/heartbeat-metrics.json",
       "canonical": true
     },
     {

@@ -63,6 +63,7 @@ fn cloud_final_files_match_their_manifest_digests() {
         serde_json::from_slice(&std::fs::read(root.join("digest-manifest.json")).unwrap()).unwrap();
     for path in [
         "cloud/runners-contract.md",
+        "cloud/heartbeat-metrics.json",
         "cloud/heartbeat-deadlines.json",
         "cloud/wait-s-lease.json",
         "cloud/budget-reserved.json",
@@ -126,6 +127,10 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
         (
             "runners-contract.md",
             "5d3654492aaaea7849b8314e6067b1d73c8b4a7dcb60c948cada89b7593b1811",
+        ),
+        (
+            "heartbeat-metrics.json",
+            "5b2e10b1a6be82340b6e6aa5b4872fbcf4b23d924d9be149bb045abbd988268f",
         ),
         (
             "heartbeat-deadlines.json",

@@ -6,6 +6,31 @@ use serde_json::{json, Value};
 
 use crate::*;
 
+// Diagnostic data has no effect on placement, even when it fails validation.
+// The remaining members must still decode as a strict heartbeat.
+#[derive(serde::Deserialize)]
+struct IncomingHeartbeat {
+    #[serde(default, rename = "metrics")]
+    _metrics: Option<serde::de::IgnoredAny>,
+    #[serde(flatten)]
+    state: Heartbeat,
+}
+
+#[test]
+fn accepting_diagnostics_does_not_relax_heartbeat_fields() {
+    let decode = |extra: &str| {
+        let body = format!(
+            r#"{{"free_vcpus":1,"free_mem_mib":0,"queued":0,"warm":[],"running":[],"healthy":true,{extra}}}"#
+        );
+        serde_json::from_str::<IncomingHeartbeat>(&body).is_ok()
+    };
+    assert!(decode(r#""metrics":{"unreadable":true}"#));
+    assert!(decode(r#""metrics":null"#));
+    assert!(!decode(r#""measurements":{}"#));
+    assert!(!decode(r#""metrics":{},"healthy":false"#));
+    assert!(!decode(r#""metrics":{},"metrics":{}"#));
+}
+
 pub struct FakeConfig {
     pub worker_bearer: String,
     pub subject: String,
@@ -212,8 +237,8 @@ impl FakeBroker {
             }
             self.settle_due(now_ms);
             return match route {
-                "heartbeat" => match serde_json::from_slice(request.body) {
-                    Ok(body) => self.heartbeat(host_id, body, now_ms),
+                "heartbeat" => match serde_json::from_slice::<IncomingHeartbeat>(request.body) {
+                    Ok(body) => self.heartbeat(host_id, body.state, now_ms),
                     Err(_) => BrokerReply::error(400, "bad_request"),
                 },
                 "usage" => match serde_json::from_slice(request.body) {
@@ -679,7 +704,7 @@ impl FakeBroker {
 }
 
 fn json_request(request: &BrokerRequest<'_>) -> bool {
-    request.body.len() <= 65536
+    request.body.len() <= MAX_REQUEST_BYTES
         && request.content_type.is_some_and(|value| {
             value
                 .split(';')

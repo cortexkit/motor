@@ -3,6 +3,29 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
+impl crate::Heartbeat {
+    /// Add a placement host's sample to the bytes being signed, never to the
+    /// queued heartbeat. On any failure send the ordinary heartbeat instead.
+    pub fn encode_with_metrics(&self, sample: &HostMetrics, signing_ms: u64) -> Option<Vec<u8>> {
+        // Null counters are allowed for monitors, not for placement hosts.
+        sample.cpu.as_ref()?;
+        sample.mem.as_ref()?;
+        sample.encode(signing_ms).ok()?;
+        #[derive(Serialize)]
+        struct Measured<'a> {
+            #[serde(flatten)]
+            heartbeat: &'a crate::Heartbeat,
+            metrics: &'a HostMetrics,
+        }
+        let body = serde_json::to_vec(&Measured {
+            heartbeat: self,
+            metrics: sample,
+        })
+        .ok()?;
+        (body.len() <= crate::MAX_REQUEST_BYTES).then_some(body)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostMetrics {

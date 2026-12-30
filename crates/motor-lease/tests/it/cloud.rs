@@ -217,6 +217,93 @@ fn cloud_stated_memory_tokens_accept_the_stated_and_raised_figures() {
 }
 
 #[test]
+fn heartbeat_measurements_are_optional_and_covered_by_the_host_signature() {
+    let v = vector("heartbeat-metrics.json");
+    let clock = v["clock_ms"].as_u64().unwrap();
+    let key = seed(v["seed_hex"].as_str().unwrap());
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    let mut broker = broker();
+    let host = cases[0]["request"]["headers"]["CK-Host"].as_str().unwrap();
+    broker.register_host(host.into(), key.verifying_key());
+    for (index, case) in cases.iter().enumerate() {
+        let req = &case["request"];
+        let body = req["body"].as_str().unwrap().as_bytes();
+        let mut value: Value = serde_json::from_slice(body).unwrap();
+        let sample =
+            serde_json::from_value(value.as_object_mut().unwrap().remove("metrics").unwrap())
+                .unwrap();
+        let heartbeat: Heartbeat = serde_json::from_value(value).unwrap();
+        let encoded = heartbeat.encode_with_metrics(&sample, clock);
+        assert_eq!(encoded.as_deref(), (index == 0).then_some(body));
+        // The outbox holds only the placement fields, not time-sensitive samples.
+        assert!(serde_json::from_slice::<Heartbeat>(body).is_err());
+        let path = req["pathname"].as_str().unwrap();
+        let counter = req["headers"]["CK-Counter"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            host_message_bytes("POST", path, body, clock, counter),
+            case["signed_string"].as_str().unwrap().as_bytes()
+        );
+        let signed = HostHeaders::sign(host, "POST", path, body, clock, counter, &key).unwrap();
+        assert_eq!(signed.signature, req["headers"]["CK-Signature"]);
+        // Even a dropped sample must not invalidate an authenticated heartbeat.
+        let reply = broker.handle(
+            BrokerRequest {
+                content_type: Some("application/json"),
+                method: "POST",
+                path,
+                bearer: None,
+                host_headers: Some(&signed),
+                body,
+            },
+            clock,
+        );
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            reply.body,
+            serde_json::from_str::<Value>(case["reply"]["body"].as_str().unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn heartbeat_measurements_never_push_a_request_over_the_envelope_limit() {
+    let v = vector("heartbeat-metrics.json");
+    let mut value: Value =
+        serde_json::from_str(v["cases"][0]["request"]["body"].as_str().unwrap()).unwrap();
+    let mut sample: metrics::HostMetrics =
+        serde_json::from_value(value.as_object_mut().unwrap().remove("metrics").unwrap()).unwrap();
+    let mut heartbeat: Heartbeat = serde_json::from_value(value).unwrap();
+    let now = sample.at_ms;
+    assert!(heartbeat
+        .encode_with_metrics(&sample, now + 300_000)
+        .is_some());
+    assert!(heartbeat
+        .encode_with_metrics(&sample, now + 300_001)
+        .is_none());
+    let base = heartbeat.encode_with_metrics(&sample, now).unwrap().len();
+    // Pad the serializer's input, independently of placement validation.
+    heartbeat.revoked_ack.push(String::new());
+    let with_array = heartbeat.encode_with_metrics(&sample, now).unwrap().len();
+    assert!(with_array > base);
+    heartbeat.revoked_ack[0] = "a".repeat(65_536 - with_array);
+    assert_eq!(
+        heartbeat.encode_with_metrics(&sample, now).unwrap().len(),
+        65_536
+    );
+    heartbeat.revoked_ack[0].push('b');
+    assert!(serde_json::to_vec(&heartbeat).unwrap().len() < 65_536);
+    assert!(heartbeat.encode_with_metrics(&sample, now).is_none());
+    heartbeat.revoked_ack.clear();
+    sample.mem = None;
+    assert!(heartbeat.encode_with_metrics(&sample, now).is_none());
+}
+
+#[test]
 fn cloud_host_metrics_serializer_signer_and_refusals_match_pinned_bytes() {
     use metrics::*;
     let v = vector("host-metrics.json");

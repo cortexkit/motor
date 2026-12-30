@@ -12,6 +12,9 @@ pub mod types;
 pub use auth::*;
 pub use types::*;
 
+/// Maximum encoded broker request size. Individual routes can impose smaller limits.
+pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
 #[cfg(test)]
 extern crate self as motor_lease;
 #[cfg(test)]
