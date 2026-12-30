@@ -109,7 +109,7 @@ fn kind(request: &Request) -> &'static str {
     }
 }
 impl Sender {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn test_metrics(
         &mut self,
         elapsed_ms: Arc<std::sync::atomic::AtomicU64>,

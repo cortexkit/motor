@@ -56,7 +56,7 @@ impl HeartbeatMetrics {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_elapsed_clock(
         mut self,
         elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
