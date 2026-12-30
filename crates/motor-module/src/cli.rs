@@ -769,7 +769,7 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     if args.net {
         request = request.with_network(motor_protocol::Network::Outbound);
     } else if args.offline {
-        request = request.with_network(motor_protocol::Network::from("offline".to_owned()));
+        request = request.with_network(motor_protocol::Network::Offline);
     }
     if let Some(platform) = &args.platform {
         request = request.with_platform(platform.clone());

@@ -1,4 +1,5 @@
 use crate::{managed_settings::Declaration, storage::JobAttribution, Config, JobStream, Motor};
+use cortexkit_exec_remote_types::NETWORK_OFFLINE_CAPABILITY;
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use motor_protocol::*;
 use serde::Deserialize;
@@ -147,7 +148,6 @@ pub const OPERATIONS: &[&str] = &[
 pub(crate) const WINDOWS_CAPABILITY: &str = "exec-remote-windows/v1";
 pub(crate) const MACOS_CAPABILITY: &str = "exec-remote-macos/v1";
 pub(crate) const NETWORK_CAPABILITY: &str = "exec-remote-net/v1";
-pub(crate) const OFFLINE_CAPABILITY: &str = "exec-remote-offline/v1";
 /// Always advertised: an `exec.run` request may carry `return_paths`, and the
 /// job's stream then has a `return_result` record before its terminal record.
 /// Callers send non-empty `return_paths` only to a module that lists it.
@@ -184,7 +184,7 @@ fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
         "doctor/v1".into(),
         MACOS_CAPABILITY.into(),
         WINDOWS_CAPABILITY.into(),
-        OFFLINE_CAPABILITY.into(),
+        NETWORK_OFFLINE_CAPABILITY.into(),
         FLOW_SCOPES_CAPABILITY.into(),
         RETURN_CAPABILITY.into(),
         RETURN_CHUNKED_CAPABILITY.into(),

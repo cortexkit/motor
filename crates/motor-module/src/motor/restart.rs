@@ -757,7 +757,7 @@ mod tests {
             ..h.config()
         };
         let before = test_motor(config.clone(), &root, ssh.clone()).unwrap();
-        let request = Harness::request(&repo).with_network(Network::from("offline".to_owned()));
+        let request = Harness::request(&repo).with_network(Network::Offline);
         let stream = before.run(request).unwrap();
         let id = stream.job_id;
         let saved = before.storage.job(id).unwrap().resume.unwrap();

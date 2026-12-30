@@ -32,7 +32,7 @@ cortexkit-cli-output = "=0.1.0"
 cortexkit-doctor = { version = "=0.7.8", default-features = false }
 # Named directly for caller-facing placement and returned-file records;
 # motor-protocol shadows the latter with runner-protocol types of the same names.
-cortexkit-exec-remote-types = "=0.2.26"
+cortexkit-exec-remote-types = "=0.2.27"
 cortexkit-worktree-include = "=0.1.0"
 cortexkit-store-types = { workspace = true }
 cortexkit-tls = { version = "=0.1.3", features = ["tokio"] }

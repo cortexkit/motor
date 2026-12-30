@@ -99,11 +99,6 @@ pub struct Motor {
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const _: () = assert!(UPLOAD_CHUNK_BYTES.div_ceil(3) * 4 + 1024 <= motor_protocol::MAX_FRAME_BYTES);
 
-fn is_offline(network: &Network) -> bool {
-    // Older protocol types preserve this wire value as an unknown mode.
-    String::from(network.clone()) == "offline"
-}
-
 mod agent_run;
 pub(crate) mod builds;
 pub(crate) mod cancel_any;
@@ -395,7 +390,7 @@ impl Motor {
     }
     fn effective_network(&self, request: &RunRequest) -> Option<Network> {
         match &request.network {
-            Some(network) if is_offline(network) => None,
+            Some(Network::Offline) => None,
             Some(network) => Some(network.clone()),
             None => (self.config.network_routing
                 && self.config.linux_jobs_online_by_default

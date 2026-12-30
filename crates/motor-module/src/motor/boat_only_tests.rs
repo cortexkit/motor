@@ -19,7 +19,7 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
     };
     let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
     let mut ineligible = Vec::new();
-    let offline = || request(&repo).with_network(Network::from("offline".to_owned()));
+    let offline = || request(&repo).with_network(Network::Offline);
     ineligible.push((request(&repo), "use --offline"));
     let mut net = request(&repo);
     net.network = Some(motor_protocol::Network::Outbound);
