@@ -7,8 +7,10 @@ use serde_json::{json, Value};
 use crate::*;
 
 // Diagnostic data has no effect on placement, even when it fails validation.
-// The remaining members must still decode as a strict heartbeat.
+// Flattening gives Heartbeat only its own fields, so the envelope must
+// reject any unclaimed fields itself.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IncomingHeartbeat {
     #[serde(default, rename = "metrics")]
     _metrics: Option<serde::de::IgnoredAny>,
@@ -26,7 +28,11 @@ fn accepting_diagnostics_does_not_relax_heartbeat_fields() {
     };
     assert!(decode(r#""metrics":{"unreadable":true}"#));
     assert!(decode(r#""metrics":null"#));
+    assert!(decode(r#""draining":true,"closed_gone":[]"#));
     assert!(!decode(r#""measurements":{}"#));
+    assert!(!decode(r#""metrics":{},"drainng":true"#));
+    assert!(!decode(r#""metrics":{},"draining":0"#));
+    assert!(!decode(r#""metrics":{},"reservation_active":false"#));
     assert!(!decode(r#""metrics":{},"healthy":false"#));
     assert!(!decode(r#""metrics":{},"metrics":{}"#));
 }
