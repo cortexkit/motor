@@ -190,7 +190,7 @@ Every error body is exactly `{"error":"<code>"}`, with no other member, except `
 which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order
 and may also carry `reason` at the end (see [Limit per account](#limit-per-account)),
 `bad_request`, which may also carry `field` as described below, and `no_capacity`,
-which may also carry `reason`, `account_limit`, `first_job_id`, `overflow`, `queue` and `can_go_first` as described below.
+which may also carry `reason`, `account_limit`, `first_job_id`, `overflow`, `queue`, `can_go_first` and `overflow_open` as described below.
 
 **The `bad_request` field.** A 400 `bad_request` raised while validating a request body carries an
 optional string member `field`, after `error`, naming what failed:
@@ -288,12 +288,24 @@ would say little about the wait. A job that isn't a waiter gets no `queue`, such
 must ignore members of `queue` it does not know. No other route sends it.
 `test-vectors/runners/queue-place.json` records exact request and reply bytes, with the heartbeats.
 
-**The `no_capacity` member `can_go_first`.** A 503 `no_capacity` reply to `POST /v1/leases` may end with
+**The `no_capacity` member `can_go_first`.** A 503 `no_capacity` reply to `POST /v1/leases` may carry
 `"can_go_first":true`, after `error`, `reason`, `first_job_id`, `overflow` and `queue`. It means that
 [`POST /v1/leases/first`](#post-v1leasesfirst) would work for this job now and would put it ahead of at
 least one other: the account has the right, the job sent a `queue_key` and is a waiter, it is not first
 already, and its project has another waiter that is first or has waited longer. Otherwise the member is
 absent; it is never `false`. No other route sends it.
+
+**The `no_capacity` member `overflow_open`.** A 503 `no_capacity` reply to a `POST /v1/leases` with
+`allow_spill` `false` may end with `"overflow_open":true`. It means that Boat takes jobs at this time and
+that the account may use it, so the same job with `allow_spill` `true` could start sooner. If `overflow` is
+there too, the job must also stay within the limits that `overflow` names.
+
+The member is absent, never `false`, when Boat takes no new jobs (not paid for, starts used up, paused after
+hanging starts, switched off or without an image), when Boat can't run the platform or the account
+[may not use Boat](#boat-placements), and when the broker doesn't know. A client gives no advice to use Boat then.
+It is never sent to a lease with `allow_spill` `true`. The broker looks once a minute for each account, and the
+member promises no machine: all of them can be busy. It says nothing about `net`, because the broker has no
+rule for it. No other route sends it. `test-vectors/runners/overflow-open.json` records exact request and reply bytes.
 
 | Status | Code |
 | --- | --- |
@@ -1255,8 +1267,8 @@ object and uses the same placement-host schema and limits, including 16 KiB for 
 of the value and the five-minute limit on `at_ms`. The heartbeat signature covers the member;
 it has no signature, timestamp header or counter of its own. A syntactically valid JSON value
 that fails metrics validation is dropped and counted in the broker's logs. It changes neither
-the heartbeat's status nor its reply body. The heartbeat envelope still has its ordinary
-body-size and JSON limits. `test-vectors/runners/heartbeat-metrics.json` records exact signed
+the heartbeat's status nor its reply body. The whole heartbeat body, with or without
+the member, may have 65,536 bytes; a larger one is refused with 400 `bad_request`, `field: "body"`. `test-vectors/runners/heartbeat-metrics.json` records exact signed
 samples. Enable the member only on a broker that accepts it.
 
 Only a `macos-arm64` host sends `reservation_active: true`, from the **request** for a

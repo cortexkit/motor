@@ -3,15 +3,15 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-    "revision": "503d3df806ef91c4c534f3f438efe19698bc167a",
+    "revision": "65d61ddbc376918e745b78da53f67442e20ba9f1",
     "kind": "canonical"
   },
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "5d3654492aaaea7849b8314e6067b1d73c8b4a7dcb60c948cada89b7593b1811",
+      "sha256": "31117172c32ef199e13eca983d20f71d0c144a40af3b6931fa372ab79a6dc93e",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "d1fd3129f18609ff0c868916ab95088e370c2256",
+      "source_commit": "65d61ddbc376918e745b78da53f67442e20ba9f1",
       "source_path": "docs/runners-contract.md",
       "canonical": true
     },
@@ -89,9 +89,9 @@
     },
     {
       "path": "cloud/project-first.json",
-      "sha256": "e1d5010884ab4034abb49d2e968e6ea16cc005cff92bc27eb90a521c7a906926",
+      "sha256": "ce5ff12555acbb3287dfa6f2646beae50c463c38ef6ef2835a70fd4822fbd243",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "bb106bb8e7b0eef73b3ca8fe1dd45934e3cf15ea",
+      "source_commit": "65d61ddbc376918e745b78da53f67442e20ba9f1",
       "source_path": "test-vectors/runners/project-first.json",
       "canonical": true
     },
@@ -101,6 +101,14 @@
       "source_repository": "cortexkit-cloud",
       "source_commit": "ff6d3f0e370139dfbaf75f689a6b468822cdc0b1",
       "source_path": "test-vectors/runners/overflow-blocked.json",
+      "canonical": true
+    },
+    {
+      "path": "cloud/overflow-open.json",
+      "sha256": "6d9bd6d8968eaad4136d8282178eaab3bac6f90001c7cbc2744dd48553734b91",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "65d61ddbc376918e745b78da53f67442e20ba9f1",
+      "source_path": "test-vectors/runners/overflow-open.json",
       "canonical": true
     },
     {
@@ -153,9 +161,9 @@
     },
     {
       "path": "cloud/no-spill-lease.json",
-      "sha256": "167deadc03d9a1d8e43edf80af8a7ab840ee9641fe485c9c70a8859af0229b94",
+      "sha256": "532c22a130eb480a3d139a9151181cbdb8f848ef57489972672fa64dd7a732ff",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "db284d495f77190f2b3795fb7904e20a07e671dc",
+      "source_commit": "65d61ddbc376918e745b78da53f67442e20ba9f1",
       "source_path": "test-vectors/runners/no-spill-lease.json",
       "canonical": true
     },

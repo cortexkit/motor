@@ -246,6 +246,29 @@ fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
         hint.append(&mut label, 120);
         assert_eq!(label, format!("waiting{expected}"), "{body}");
     }
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/overflow-open.json"
+    ))
+    .unwrap();
+    for (name, expected) in [
+        ("open", "; --allow-spill can start sooner"),
+        (
+            "and_a_limit",
+            "; a time limit of 1 hour or less with --allow-spill can start sooner",
+        ),
+        ("workspace_busy", "; --allow-spill can start sooner"),
+        ("closed", ""),
+        ("not_allowed", ""),
+    ] {
+        let body = vectors[name]["reply"]["body_bytes"].as_str().unwrap();
+        let mut label = "waiting".to_owned();
+        WaitHint {
+            command_line: true,
+            ..hint(&serde_json::from_str(body).unwrap())
+        }
+        .append(&mut label, 120);
+        assert_eq!(label, format!("waiting{expected}"), "{name}");
+    }
     let unknown = serde_json::json!({"error": "no_capacity", "overflow_open": "yes"});
     let mut label = "waiting".to_owned();
     WaitHint {

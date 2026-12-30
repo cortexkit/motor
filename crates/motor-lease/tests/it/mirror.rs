@@ -74,6 +74,7 @@ fn cloud_final_files_match_their_manifest_digests() {
         "cloud/cpu-probe.json",
         "cloud/project-first.json",
         "cloud/overflow-blocked.json",
+        "cloud/overflow-open.json",
         "cloud/workspace-busy.json",
         "cloud/host-reservation.json",
         "cloud/account-deletion/runners.json",
@@ -126,7 +127,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "5d3654492aaaea7849b8314e6067b1d73c8b4a7dcb60c948cada89b7593b1811",
+            "31117172c32ef199e13eca983d20f71d0c144a40af3b6931fa372ab79a6dc93e",
         ),
         (
             "heartbeat-metrics.json",
@@ -166,7 +167,11 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
         ),
         (
             "project-first.json",
-            "e1d5010884ab4034abb49d2e968e6ea16cc005cff92bc27eb90a521c7a906926",
+            "ce5ff12555acbb3287dfa6f2646beae50c463c38ef6ef2835a70fd4822fbd243",
+        ),
+        (
+            "overflow-open.json",
+            "6d9bd6d8968eaad4136d8282178eaab3bac6f90001c7cbc2744dd48553734b91",
         ),
         (
             "overflow-blocked.json",
@@ -242,7 +247,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
         ),
         (
             "no-spill-lease.json",
-            "167deadc03d9a1d8e43edf80af8a7ab840ee9641fe485c9c70a8859af0229b94",
+            "532c22a130eb480a3d139a9151181cbdb8f848ef57489972672fa64dd7a732ff",
         ),
         (
             "explicit-only-leases.json",

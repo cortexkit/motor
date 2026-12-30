@@ -83,9 +83,10 @@
       },
       "body": {
         "error": "no_capacity",
-        "can_go_first": true
+        "can_go_first": true,
+        "overflow_open": true
       },
-      "body_bytes": "{\"error\":\"no_capacity\",\"can_go_first\":true}"
+      "body_bytes": "{\"error\":\"no_capacity\",\"can_go_first\":true,\"overflow_open\":true}"
     }
   },
   "first": {
@@ -146,9 +147,10 @@
         "error": "no_capacity",
         "reason": "project_first",
         "first_job_id": "build-younger",
-        "can_go_first": true
+        "can_go_first": true,
+        "overflow_open": true
       },
-      "body_bytes": "{\"error\":\"no_capacity\",\"reason\":\"project_first\",\"first_job_id\":\"build-younger\",\"can_go_first\":true}"
+      "body_bytes": "{\"error\":\"no_capacity\",\"reason\":\"project_first\",\"first_job_id\":\"build-younger\",\"can_go_first\":true,\"overflow_open\":true}"
     }
   }
 }
