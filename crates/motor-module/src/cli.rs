@@ -2108,12 +2108,27 @@ fn memory_kill_message(terminal: &TerminalRecord) -> Option<String> {
         (None, Some(reserved)) => format!(" (reserved: {reserved} MiB)"),
         (None, None) => String::new(),
     };
+    // Jobs may use memory that others leave unused, and the server stops the one
+    // furthest above its reservation first. A rerun of that job would only bring
+    // the server into the same position again.
+    let over = matches!(
+        (terminal.memory_peak_working_mib(), terminal.memory_stated_mib()),
+        (Some(peak), Some(reserved)) if peak > reserved
+    );
+    let (own_limit, advice) = if over {
+        (
+            "",
+            "it used more than was reserved for it: ask for more memory, or check why it needs so much",
+        )
+    } else {
+        (", not by its own limit", "rerun it as is")
+    };
     Some(match cause {
         cortexkit_exec_remote_types::OOM_KILL_CAUSE_HOST_PRESSURE => format!(
-            "job_id={id} was stopped because the server ran short of memory, not by its own limit{figures}; rerun it as is"
+            "job_id={id} was stopped because the server ran short of memory{own_limit}{figures}; {advice}"
         ),
         cortexkit_exec_remote_types::OOM_KILL_CAUSE_HOST_OOM => format!(
-            "job_id={id} was killed by the server's out-of-memory killer, not by its own limit{figures}; rerun it as is"
+            "job_id={id} was killed by the server's out-of-memory killer{own_limit}{figures}; {advice}"
         ),
         other => format!("job_id={id} was stopped for memory ({other}){figures}"),
     })
@@ -3777,21 +3792,34 @@ mod tests {
     fn a_server_memory_stop_is_reported_but_a_job_limit_stop_is_left_to_the_runner() {
         let id = Uuid::now_v7();
         let killed = TerminalRecord::new(id, Outcome::Signal { signal: 9 }, 0, 0, 0)
-            .with_memory_peak_working_mib(6486)
             .with_memory_stated_mib(6144);
-        for (cause, line) in [
+        let advice = "it used more than was reserved for it: ask for more memory, or check why it needs so much";
+        for (cause, peak, line) in [
             (
                 "host_pressure",
-                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak memory observed: 6486 MiB; reserved: 6144 MiB); rerun it as is\n"),
+                6144,
+                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak memory observed: 6144 MiB; reserved: 6144 MiB); rerun it as is\n"),
+            ),
+            (
+                "host_pressure",
+                6486,
+                format!("ck motor run: job_id={id} was stopped because the server ran short of memory (peak memory observed: 6486 MiB; reserved: 6144 MiB); {advice}\n"),
             ),
             (
                 "host_oom",
-                format!("ck motor run: job_id={id} was killed by the server's out-of-memory killer, not by its own limit (peak memory observed: 6486 MiB; reserved: 6144 MiB); rerun it as is\n"),
+                5000,
+                format!("ck motor run: job_id={id} was killed by the server's out-of-memory killer, not by its own limit (peak memory observed: 5000 MiB; reserved: 6144 MiB); rerun it as is\n"),
             ),
-            ("job_limit", String::new()),
+            (
+                "host_oom",
+                6486,
+                format!("ck motor run: job_id={id} was killed by the server's out-of-memory killer (peak memory observed: 6486 MiB; reserved: 6144 MiB); {advice}\n"),
+            ),
+            ("job_limit", 6486, String::new()),
         ] {
             let terminal = killed
                 .clone()
+                .with_memory_peak_working_mib(peak)
                 .with_oom_kill(cortexkit_exec_remote_types::OomKill::new(cause));
             let mut err = Vec::new();
             assert_eq!(settle(&terminal, &mut err), 137);

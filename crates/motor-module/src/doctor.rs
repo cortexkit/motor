@@ -159,7 +159,7 @@ fn unreadable(store: &Path, damage: StoreDamage, reason: &str) -> Result<Finding
         "store.unreadable",
         damage.reason().cause(),
         Severity::Error,
-        "Remote Builds can't open its job store, so it won't start; send a doctor report so it can be recovered without losing running jobs.",
+        "Remote Builds can't open its build history, so it starts no builds; send a doctor report so it can be recovered without losing running builds.",
         [("store", store_path(store)), ("reason", EvidenceValue::Code(reason.into()))],
     )
 }
@@ -415,8 +415,8 @@ mod tests {
                 &finding,
                 "store.unreadable",
                 Severity::Error,
-                "Remote Builds can't open its job store, so it won't start; \
-                 send a doctor report so it can be recovered without losing running jobs.",
+                "Remote Builds can't open its build history, so it starts no builds; \
+                 send a doctor report so it can be recovered without losing running builds.",
             );
             let [_, reason] = finding.evidence() else {
                 panic!("expected store and reason evidence: {finding:?}")
