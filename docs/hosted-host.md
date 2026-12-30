@@ -38,6 +38,19 @@ On macOS and Windows, the runner reports metrics under its monitor ID;
 
 For installer inputs and service setup, see [Installing the runner](runner-install.md#macos-and-windows-hosts).
 
+## Linux host measurements
+
+`motor-host` includes the latest CPU, memory and disk sample in a signed
+heartbeat at most once a minute. It does not send the same sample to `/metrics`
+or store it for retry. A missing, invalid or oversized sample does not stop
+the heartbeat or a usage report. The broker can discard a sample and still
+accept the heartbeat, so a successful heartbeat alone does not confirm that
+the measurements arrived.
+
+Before upgrading a Linux host, check that its broker accepts the optional
+`metrics` member. The sample must fit in 16 KiB and the whole heartbeat in
+64 KiB. See the [broker contract](../crates/motor-lease/contracts/cloud/runners-contract.md).
+
 ## Linux job VM provisioning
 
 Pass the registered host ID to the installer. Keep it and other host-specific
