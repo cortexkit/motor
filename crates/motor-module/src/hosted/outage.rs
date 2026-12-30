@@ -28,6 +28,16 @@ pub(super) fn is_outage(error: Error) -> bool {
     error == Error::BrokerTransport || error.no_token_yet()
 }
 
+fn server_wait_text(endpoint: &str, since: &str, platform: &str) -> String {
+    // Keep the hint short enough for an agent's progress record.
+    let detail = if super::proxy::macos_local_network(endpoint, platform) {
+        "macOS may block CortexKit from the local network (System Settings, Privacy & Security, Local Network)".into()
+    } else {
+        format!("a firewall may block {endpoint}")
+    };
+    format!("{SERVER_UNREACHABLE_LABEL} since {since}; {detail}")
+}
+
 impl Client {
     /// The broker gave a real answer. Says whether that ended an outage.
     pub(super) fn answered(&self) -> bool {
@@ -80,10 +90,7 @@ impl Client {
         let since = wait_hint::utc_since(now_ms.saturating_sub(away.as_millis() as u64), now_ms);
         let wait = LeaseWait {
             cause: WaitCause::ServerUnreachable,
-            text: format!(
-                // Short enough for the progress of an agent's job.
-                "{SERVER_UNREACHABLE_LABEL} since {since}; a firewall may block {endpoint}"
-            ),
+            text: server_wait_text(endpoint, &since, std::env::consts::OS),
         };
         self.progress
             .hosted_rebook_wait(Some(wait), WaitHint::default());
@@ -176,6 +183,33 @@ impl Client {
             if tokio::time::Instant::now() >= limit.at().unwrap_or(deadline) {
                 return Err(error);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_wait_names_local_network_permission_only_for_macos_local_addresses() {
+        let since = "12:34:56 UTC";
+        let prefix = format!("the build server, which can't be reached since {since}");
+        assert_eq!(
+            server_wait_text("builder.local:8443", since, "macos"),
+            format!(
+                "{prefix}; macOS may block CortexKit from the local network \
+                     (System Settings, Privacy & Security, Local Network)"
+            )
+        );
+        for (endpoint, platform) in [
+            ("10.0.0.1:8443", "windows"),
+            ("builder.example:8443", "macos"),
+        ] {
+            assert_eq!(
+                server_wait_text(endpoint, since, platform),
+                format!("{prefix}; a firewall may block {endpoint}")
+            );
         }
     }
 }

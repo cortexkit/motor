@@ -3,7 +3,7 @@
 //! of macOS and Windows.
 
 use cortexkit_tls::proxy::{self, ConnectOptions, ProxyError, ProxyErrorCode, ProxyStream};
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 /// Lets reqwest ask for the proxy at each new connection.
 pub(super) fn for_reqwest() -> reqwest::Proxy {
@@ -109,13 +109,39 @@ pub(super) async fn not_the_server(endpoint: &str) -> String {
 
 /// For people, when nothing at `endpoint` answered and no proxy is in between. A
 /// server that restarts looks the same, so the sentence doesn't decide it.
-pub(super) fn no_way_through(endpoint: &str) -> String {
+pub(super) fn no_way_through(endpoint: &str, platform: &str) -> String {
     let port = endpoint.rsplit_once(':').map_or("8443", |(_, port)| port);
+    let advice = if macos_local_network(endpoint, platform) {
+        "Check that CortexKit is allowed under System Settings, Privacy & Security, Local Network. \
+         If it is, this network blocks the connection:"
+    } else {
+        "If that stays so, this network blocks it:"
+    };
     format!(
-        "No connection gets through to the build server at {endpoint}. If that stays so, this \
-         network blocks it: ask its administrator to allow connections to the build servers, \
+        "No connection gets through to the build server at {endpoint}. {advice} \
+         ask its administrator to allow connections to the build servers, \
          such as {endpoint}, on port {port}."
     )
+}
+
+/// Whether the address itself points to a network macOS may gate on permission.
+/// Do not resolve host names: a connection failure can include a DNS failure.
+pub(super) fn macos_local_network(endpoint: &str, platform: &str) -> bool {
+    if platform != "macos" {
+        return false;
+    }
+    let host = endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    match endpoint.parse::<IpAddr>().or_else(|_| host.parse()) {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => host
+            .rsplit_once('.')
+            .is_some_and(|(name, suffix)| !name.is_empty() && suffix.eq_ignore_ascii_case("local")),
+    }
 }
 
 /// Whether ssh may go straight to a server on the internet. It isn't told of the
@@ -214,6 +240,66 @@ mod tests {
 
     fn is_child() -> bool {
         std::env::var_os(CHILD).is_some()
+    }
+
+    #[test]
+    fn macos_local_network_hint_matches_only_local_addresses() {
+        for endpoint in [
+            "10.0.0.1:8443",
+            "172.16.0.1:8443",
+            "172.31.255.254:8443",
+            "192.168.1.1:8443",
+            "169.254.1.1:8443",
+            "[fc00::1]:8443",
+            "[fdff::1]:8443",
+            "[fe80::1]:8443",
+            "[febf::1]:8443",
+            "builder.local:8443",
+            "builder.LOCAL:8443",
+        ] {
+            assert!(macos_local_network(endpoint, "macos"), "{endpoint}");
+            for platform in ["linux", "windows"] {
+                assert!(
+                    !macos_local_network(endpoint, platform),
+                    "{platform}: {endpoint}"
+                );
+            }
+        }
+        for endpoint in [
+            "172.15.255.254:8443",
+            "172.32.0.1:8443",
+            "127.0.0.1:8443",
+            "100.64.0.1:8443",
+            "[::1]:8443",
+            "[fe7f::1]:8443",
+            "[fec0::1]:8443",
+            "[::ffff:10.0.0.1]:8443",
+            "builder:8443",
+            "builder.local.example:8443",
+        ] {
+            assert!(!macos_local_network(endpoint, "macos"), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn connection_refusal_checks_macos_permission_before_suggesting_a_firewall_rule() {
+        assert_eq!(
+            no_way_through("[fd00::2]:7443", "macos"),
+            "No connection gets through to the build server at [fd00::2]:7443. Check that \
+             CortexKit is allowed under System Settings, Privacy & Security, Local Network. \
+             If it is, this network blocks the connection: ask its administrator to allow \
+             connections to the build servers, such as [fd00::2]:7443, on port 7443."
+        );
+        for (endpoint, platform) in [("builder.local:7443", "linux"), (SERVER, "macos")] {
+            assert_eq!(
+                no_way_through(endpoint, platform),
+                format!(
+                    "No connection gets through to the build server at {endpoint}. If that \
+                         stays so, this network blocks it: ask its administrator to allow \
+                         connections to the build servers, such as {endpoint}, on port 7443."
+                )
+            );
+        }
     }
 
     #[tokio::test]

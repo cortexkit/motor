@@ -288,6 +288,7 @@ pub(super) async fn connect(
     purpose: Purpose,
 ) -> Result<Channel, Box<ConnectFailure>> {
     let claims = claims(id, lease, key, purpose).map_err(|e| ConnectFailure::at("claims", e))?;
+    let no_connection = || super::proxy::no_way_through(&lease.endpoint, std::env::consts::OS);
     tokio::time::timeout(Duration::from_secs(60), async {
         let tls_failed = |error| ConnectFailure::at("tls", error);
         let config = client_config(lease.endpoint_spki_sha256.clone()).map_err(tls_failed)?;
@@ -295,9 +296,7 @@ pub(super) async fn connect(
             .await
             .map_err(|fault| {
                 let mut failure = ConnectFailure::not_connected(fault);
-                failure
-                    .proxy_fault
-                    .get_or_insert_with(|| super::proxy::no_way_through(&lease.endpoint));
+                failure.proxy_fault.get_or_insert_with(no_connection);
                 failure
             })?;
         // SNI is only a TLS routing hint. The verifier above uses neither names
@@ -317,7 +316,7 @@ pub(super) async fn connect(
             }
             Err(_) => {
                 return Err(Box::new(ConnectFailure {
-                    proxy_fault: Some(super::proxy::no_way_through(&lease.endpoint)),
+                    proxy_fault: Some(no_connection()),
                     ..*tls_failed(Error::Connect)
                 }))
             }
