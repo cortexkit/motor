@@ -3,7 +3,14 @@
 use anyhow::Context;
 use anyhow::Result;
 use motor_lease::metrics::*;
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const SAMPLE_INTERVAL_MS: u64 = 60_000;
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(SAMPLE_INTERVAL_MS);
 
 pub(crate) fn start_on<T>(os: &str, start_sampler: impl FnOnce() -> T) -> Option<T> {
     if os == "linux" {
@@ -12,6 +19,96 @@ pub(crate) fn start_on<T>(os: &str, start_sampler: impl FnOnce() -> T) -> Option
         tracing::info!(os, "host metrics disabled: host counters require Linux; the runner reports its own metrics");
         None
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct LatestSample(Arc<Mutex<Option<HostMetrics>>>);
+
+impl LatestSample {
+    pub(crate) fn publish(&self, sample: HostMetrics) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(sample);
+        }
+    }
+
+    pub(crate) fn try_take(&self) -> Option<HostMetrics> {
+        self.0.try_lock().ok()?.take()
+    }
+}
+
+pub(crate) struct HeartbeatMetrics {
+    latest: LatestSample,
+    // Monotonic time prevents a forward wall-clock change from shortening the interval.
+    since: Instant,
+    last_signing_ms: Option<u64>,
+    #[cfg(test)]
+    monotonic_clock: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
+}
+
+impl HeartbeatMetrics {
+    pub(crate) fn new(latest: LatestSample) -> Self {
+        Self {
+            latest,
+            since: Instant::now(),
+            last_signing_ms: None,
+            #[cfg(test)]
+            monotonic_clock: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_elapsed_clock(
+        mut self,
+        elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        let start = self.since;
+        self.monotonic_clock = Some(Box::new(move || {
+            start + Duration::from_millis(elapsed_ms.load(std::sync::atomic::Ordering::Relaxed))
+        }));
+        self
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.monotonic_clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
+    pub(crate) fn try_take_due(&self, signing_ms: u64) -> Option<HostMetrics> {
+        if self.now().saturating_duration_since(self.since) < SAMPLE_INTERVAL
+            || self
+                .last_signing_ms
+                .is_some_and(|last| signing_ms.saturating_sub(last) < SAMPLE_INTERVAL_MS)
+        {
+            return None;
+        }
+        self.latest.try_take()
+    }
+
+    pub(crate) fn mark_signed(&mut self, signing_ms: u64) {
+        self.since = self.now();
+        self.last_signing_ms = Some(signing_ms);
+    }
+}
+
+pub(crate) fn start_sampler(storage: PathBuf) -> LatestSample {
+    let latest = LatestSample::default();
+    let slot = latest.clone();
+    std::thread::spawn(move || {
+        let mut sampler = Sampler::default();
+        // Prime CPU counters so the first published busy_pct describes an interval.
+        let _ = sampler.sample(&storage, crate::server::unix_ms());
+        loop {
+            std::thread::sleep(SAMPLE_INTERVAL);
+            match sampler.sample(&storage, crate::server::unix_ms()) {
+                Ok(sample) => slot.publish(sample),
+                Err(_) => tracing::warn!("host_metrics_sample_failed"),
+            }
+        }
+    });
+    latest
 }
 
 #[derive(Default)]
@@ -291,5 +388,39 @@ mod startup_tests {
             assert!(sampler.is_none(), "enabled metrics push on {os}");
         }
         assert_eq!(start_on("linux", || 42), Some(42));
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_slot_does_not_make_the_sender_wait_or_drop_the_sample() {
+        let latest = LatestSample::default();
+        latest.publish(without_host_counters(42));
+        let guard = latest.0.lock().unwrap();
+        let reader = latest.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(reader.try_take()).unwrap());
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(guard);
+        worker.join().unwrap();
+        assert!(result.unwrap().is_none());
+        assert_eq!(latest.try_take().unwrap().at_ms, 42);
+    }
+
+    #[test]
+    fn a_poisoned_slot_is_treated_as_unavailable() {
+        let latest = LatestSample::default();
+        let writer = latest.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = writer.0.lock().unwrap();
+            panic!("poison the metrics slot");
+        })
+        .join()
+        .is_err());
+        latest.publish(without_host_counters(42));
+        assert!(latest.try_take().is_none());
     }
 }

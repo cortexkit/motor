@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod metrics;
+
 struct NoVm;
 impl Control for NoVm {
     fn host_available_mib(&self) -> anyhow::Result<u64> {
@@ -164,23 +166,6 @@ async fn heartbeat_step_publishes_terminal_disk_idle_and_expiry_while_attached()
             .as_deref(),
         Some(JOB)
     );
-}
-
-fn metrics_request(ms: u64) -> motor_host::billing::Request {
-    let vector: Value = serde_json::from_str(include_str!(
-        "../../../motor-lease/contracts/cloud/host-metrics.json"
-    ))
-    .unwrap();
-    motor_host::billing::Request {
-        path: "/v1/hosts/host/metrics".into(),
-        body: vector["cases"][0]["request"]["body"]
-            .as_str()
-            .unwrap()
-            .as_bytes()
-            .to_vec(),
-        job: None,
-        created_ms: ms,
-    }
 }
 
 fn queue_heartbeat(runtime: &Runtime, ms: u64) {
@@ -366,7 +351,9 @@ fn send_next_signs_with_the_clock_sampled_under_the_host_lock() {
     let public = key.verifying_key();
     let mut sender = Sender::new(runtime.clone(), key).unwrap();
     sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
+    let clock_reads = AtomicU64::new(0);
     sender.signing_clock = Some(Box::new(move || {
+        assert_eq!(clock_reads.fetch_add(1, Ordering::Relaxed), 0);
         assert!(
             runtime.host.try_lock().is_err(),
             "sample after locking host"
@@ -398,180 +385,6 @@ fn manual_signing_clock(sender: &mut Sender, ms: u64) -> Arc<AtomicU64> {
     let clock = time.clone();
     sender.signing_clock = Some(Box::new(move || clock.load(Ordering::Relaxed)));
     time
-}
-
-#[test]
-fn metrics_yield_to_heartbeat_and_usage_and_share_counters_in_send_order() {
-    let ms = NOW * 1000;
-    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
-    runtime.host.lock().unwrap().start_billing(ms).unwrap();
-    let initial = runtime.host.lock().unwrap().snapshot.counter;
-    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-    let public = key.verifying_key();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut sender = Sender::new(runtime.clone(), key).unwrap();
-    sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
-    manual_signing_clock(&mut sender, ms);
-    let tx = sender.test_metrics();
-    let broker = std::thread::spawn(move || {
-        let mut auth = HostAuthenticator::default();
-        auth.register("host".into(), public);
-        for (index, route) in ["heartbeat", "metrics", "usage", "heartbeat"]
-            .iter()
-            .enumerate()
-        {
-            let (mut stream, _) = listener.accept().unwrap();
-            let (path, body, headers) = signed_request(&stream);
-            assert!(path.ends_with(route), "{path}");
-            assert_eq!(headers.counter, initial + index as u64 + 1);
-            auth.verify("POST", &path, &body, &headers, ms).unwrap();
-            let (status, reply) = match *route {
-                "metrics" => (204, String::new()),
-                "usage" => (
-                    200,
-                    json!({"job_id":JOB,"settled_vcpu_ms":18000,"released_vcpu_ms":12000})
-                        .to_string(),
-                ),
-                _ => (200, json!({"ignored":[],"closed_subjects":[]}).to_string()),
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
-    });
-    tx.send(metrics_request(ms)).unwrap();
-    queue_heartbeat(&runtime, ms);
-    sender.send_next(ms).unwrap();
-    assert!(sender.send_next(ms).is_ok());
-    assert_eq!(runtime.host.lock().unwrap().snapshot.counter, initial + 1);
-    tx.send(metrics_request(ms)).unwrap();
-    sender.send_next(ms).unwrap();
-    {
-        let mut host = runtime.host.lock().unwrap();
-        started(&mut host, JOB, 1);
-        end(&mut host, JOB, 3, ms + 18_000, terminal(JOB, "exit"));
-        host.terminal_delivered(JOB, ms + 18_000).unwrap();
-    }
-    tx.send(metrics_request(ms)).unwrap();
-    queue_heartbeat(&runtime, ms + 18_000);
-    sender.send_next(ms + 18_000).unwrap();
-    sender.send_next(ms + 18_000).unwrap();
-    broker.join().unwrap();
-    assert_eq!(runtime.host.lock().unwrap().snapshot.counter, initial + 4);
-    assert!(runtime.host.lock().unwrap().snapshot.outbox.is_empty());
-}
-
-#[test]
-fn metrics_arrive_while_the_broker_refuses_a_usage_report() {
-    let ms = NOW * 1000 + 18_000;
-    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
-    {
-        let mut host = runtime.host.lock().unwrap();
-        host.start_billing(NOW * 1000).unwrap();
-        started(&mut host, JOB, 1);
-        end(&mut host, JOB, 3, ms, terminal(JOB, "exit"));
-        host.terminal_delivered(JOB, ms).unwrap();
-    }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut sender = Sender::new(
-        runtime.clone(),
-        ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
-    )
-    .unwrap();
-    sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
-    manual_signing_clock(&mut sender, ms);
-    let tx = sender.test_metrics();
-    let broker = std::thread::spawn(move || {
-        let mut counter = 0;
-        for route in ["heartbeat", "usage", "metrics", "heartbeat", "usage"] {
-            let (mut stream, _) = listener.accept().unwrap();
-            let (path, _, headers) = signed_request(&stream);
-            assert!(path.ends_with(route), "expected {route}, got {path}");
-            assert!(headers.counter > counter);
-            counter = headers.counter;
-            let (status, reply) = match route {
-                "metrics" => (204, ""),
-                "usage" => (503, r#"{"error":"unavailable"}"#),
-                _ => (200, r#"{"ignored":[],"closed_subjects":[]}"#),
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
-    });
-    queue_heartbeat(&runtime, ms);
-    sender.send_next(ms).unwrap();
-    sender.send_next(ms).unwrap();
-    // The refused report stays queued, but its next attempt is not due.
-    tx.send(metrics_request(ms)).unwrap();
-    sender.send_next(ms + 1_000).unwrap();
-    // A waiting heartbeat and a report that is due still go first.
-    queue_heartbeat(&runtime, ms + 2_000);
-    tx.send(metrics_request(ms + 2_000)).unwrap();
-    sender.send_next(ms + 2_000).unwrap();
-    tx.send(metrics_request(ms + 15_000)).unwrap();
-    sender.send_next(ms + 15_000).unwrap();
-    broker.join().unwrap();
-    let host = runtime.host.lock().unwrap();
-    assert_eq!(host.snapshot.outbox.len(), 1);
-    assert_eq!(host.snapshot.outbox[0].job.as_deref(), Some(JOB));
-}
-
-#[test]
-fn metrics_timeout_is_dropped_and_heartbeat_publication_does_not_wait() {
-    use std::time::{Duration, Instant};
-    let ms = NOW * 1000;
-    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
-    runtime.host.lock().unwrap().start_billing(ms).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut sender = Sender::new(
-        runtime.clone(),
-        ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
-    )
-    .unwrap();
-    sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
-    let tx = sender.test_metrics();
-    tx.send(metrics_request(ms)).unwrap();
-    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    let broker = std::thread::spawn(move || {
-        let (stalled, _) = listener.accept().unwrap();
-        let (path, _, metrics) = signed_request(&stalled);
-        assert!(path.ends_with("/metrics"));
-        seen_tx.send(()).unwrap();
-        let (mut heartbeat, _) = listener.accept().unwrap();
-        let (path, _, headers) = signed_request(&heartbeat);
-        assert!(path.ends_with("/heartbeat"));
-        assert!(headers.counter > metrics.counter);
-        write!(
-            heartbeat,
-            "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"ignored\":[]}}"
-        )
-        .unwrap();
-        drop(stalled);
-    });
-    let worker = std::thread::spawn(move || {
-        let start = Instant::now();
-        sender.send_next(ms).unwrap();
-        assert!(start.elapsed() >= Duration::from_secs(2));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        sender.send_next(ms + 1).unwrap();
-    });
-    seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    // Publishing takes only the host-state lock, not the blocked HTTP transport.
-    queue_heartbeat(&runtime, ms + 1);
-    assert_eq!(runtime.host.lock().unwrap().snapshot.last_alive, ms + 1);
-    worker.join().unwrap();
-    broker.join().unwrap();
-    let host = runtime.host.lock().unwrap();
-    assert!(host.snapshot.outbox.is_empty());
-    assert!(host.snapshot.expired_outbox.is_empty());
-    assert!(host.snapshot.rejected_outbox.is_empty());
 }
 
 #[test]
@@ -706,6 +519,7 @@ fn signed_sender_heartbeats_at_fifteen_seconds_and_on_change_and_resigns_unchang
 fn heartbeat_publication_continues_while_a_broker_response_is_blocked() {
     use motor_host::broker::Heartbeats;
     let ms = NOW * 1000;
+    let signing_ms = ms + 60_000;
     let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
     runtime.host.lock().unwrap().start_billing(ms).unwrap();
     let mut publisher = Heartbeats::new(runtime.clone());
@@ -716,19 +530,11 @@ fn heartbeat_publication_continues_while_a_broker_response_is_blocked() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let broker = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(socket.try_clone().unwrap());
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse::<usize>().unwrap();
-            }
-        }
-        reader.read_exact(&mut vec![0; length]).unwrap();
+        let (path, body, headers) = signed_request(&socket);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(path, "/v1/hosts/host/heartbeat");
+        assert_eq!(headers.timestamp, signing_ms);
+        assert_eq!(body["metrics"]["at_ms"], signing_ms);
         ready_tx.send(()).unwrap();
         release_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -741,16 +547,24 @@ fn heartbeat_publication_continues_while_a_broker_response_is_blocked() {
         let mut sender =
             Sender::new(host, ed25519_dalek::SigningKey::from_bytes(&[8; 32])).unwrap();
         sender.test_endpoint(endpoint);
+        manual_signing_clock(&mut sender, signing_ms);
+        sender
+            .test_metrics(Arc::new(AtomicU64::new(60_000)))
+            .publish(metrics::sample(signing_ms));
         sender.send_next(ms).unwrap();
     });
     ready_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     publisher.step(ms + 15_000).unwrap();
-    assert_eq!(
-        runtime.host.lock().unwrap().snapshot.last_alive,
-        ms + 15_000
-    );
+    {
+        let host = runtime.host.lock().unwrap();
+        assert_eq!(host.snapshot.last_alive, ms + 15_000);
+        let queued = &host.snapshot.outbox[0];
+        assert_eq!(queued.created_ms, ms + 15_000);
+        let body: Value = serde_json::from_slice(&queued.body).unwrap();
+        assert!(body.get("metrics").is_none());
+    }
     release_tx.send(()).unwrap();
     broker.join().unwrap();
     sender.join().unwrap();
