@@ -223,7 +223,11 @@ else:
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         block = workflow.split("- name: Use the optional installation instructions", 1)[1].split("run: |\n", 1)[1]
         command = block.split("\n      - name:", 1)[0]
-        notes = Path(".cortexkit/release-notes/v0.1.0.md")
+        # The notes of the version being built, so that missing lines fail here
+        # and not after every package was built.
+        manifest = (ROOT / "crates/motor-module/Cargo.toml").read_text(encoding="utf-8")
+        version = re.search(r'^version = "([^"]+)"$', manifest, re.M)[1]
+        notes = Path(f".cortexkit/release-notes/v{version}.md")
         text = (ROOT / notes).read_text(encoding="utf-8")
         self.assertIn("`ck setup motor`", text)
         self.assertNotIn("`ck setup`", text)
@@ -239,7 +243,7 @@ else:
                 (root / "release-text/text.md").write_text("standard text\n" + checked, encoding="utf-8")
                 result = subprocess.run(["bash", "-c", command],
                                         cwd=root, capture_output=True, text=True,
-                                        env=dict(os.environ, VERSION="0.1.0"))
+                                        env=dict(os.environ, VERSION=version))
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
                 if ok:
                     self.assertEqual((root / "release-text/text.md").read_text(), text)
