@@ -25,6 +25,7 @@ pub mod pipestatus;
 pub mod returned;
 pub mod source_seal;
 pub mod transport;
+pub mod volume_lock;
 
 /// Version of the Windows profile; the Windows agent sends it in its Hello.
 pub const PROTOCOL_VERSION: u32 = 11;

@@ -961,16 +961,18 @@ mod guest {
             let mut returned = 0;
             unsafe {
                 *step = Step::LockVolume;
-                win32(DeviceIoControl(
-                    handle.0,
-                    FSCTL_LOCK_VOLUME,
-                    null(),
-                    0,
-                    null_mut(),
-                    0,
-                    &mut returned,
-                    null_mut(),
-                ))?;
+                motor_winagent::volume_lock::acquire(|| {
+                    win32(DeviceIoControl(
+                        handle.0,
+                        FSCTL_LOCK_VOLUME,
+                        null(),
+                        0,
+                        null_mut(),
+                        0,
+                        &mut returned,
+                        null_mut(),
+                    ))
+                })?;
                 *step = Step::DismountVolume;
                 win32(DeviceIoControl(
                     handle.0,
