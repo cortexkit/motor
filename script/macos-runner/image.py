@@ -510,6 +510,7 @@ def install_tools(mount, args, old, manifest):
     for name in parity.GO_TOOLS:
         binary = prefix / "go/bin" / name
         if (os.readlink(prefix / "bin" / name) != "../go/bin/" + name
+                or (prefix / "bin" / name).lstat().st_mode & 0o444 != 0o444
                 or stat.S_IMODE(binary.stat().st_mode) != 0o555
                 or parity.digest(binary) != manifest["tools"][name]["sha256"]):
             raise ValueError("installed Go tool differs from reviewed pin: " + name)
@@ -610,6 +611,10 @@ def main():
     parser.add_argument("--disable-legacy-build-account", action="store_true",
                         help="agent-swap only: disable an older seal's build account in the new image")
     args = parser.parse_args()
+    # Everything written into the image must be readable for the job account, also
+    # when the caller's umask is strict. On macOS that includes symbolic links:
+    # reading where one points needs read permission on the link itself.
+    os.umask(0o022)
     if sys.platform != "darwin":
         parser.error("image operations require a dedicated macOS VM host")
     swap = args.operation in ("agent-swap", "tools-swap")

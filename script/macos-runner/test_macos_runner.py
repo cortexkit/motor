@@ -2295,6 +2295,27 @@ class OfflineImageTests(unittest.TestCase):
         self.assertFalse(self.swap_args.destination.exists())
         self.assertFalse(self.mount.exists())
 
+    def test_image_contents_stay_readable_when_the_caller_has_a_strict_umask(self):
+        self.swap_inputs()
+        seen = []
+
+        def swap(_args, _manifest):
+            link = self.root / "link"
+            link.symlink_to("target")
+            seen.append(link.lstat().st_mode & 0o444)
+            seen.append(os.umask(0o022))
+
+        argv = ["image.py", "agent-swap", "--manifest", str(self.swap_args.manifest), "--from", str(self.bundle),
+                "--to", str(self.swap_args.destination), "--agent", str(self.swap_args.agent)]
+        before = os.umask(0o077)
+        try:
+            with (patch.object(image, "agent_swap", side_effect=swap), patch.object(image.sys, "argv", argv),
+                  patch.object(image.sys, "platform", "darwin")):
+                image.main()
+        finally:
+            os.umask(before)
+        self.assertEqual(seen, [0o444, 0o022])
+
     def test_agent_swap_clones_replaces_atomically_and_reseals_without_touching_source(self):
         manifest = self.swap_inputs()
         before = {path.name: (path.read_bytes(), path.stat().st_mode) for path in self.bundle.iterdir()}
