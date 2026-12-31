@@ -87,6 +87,32 @@ fn stale_locked_fetch_runs_exactly_one_online_unlocked_fetch_on_a_copy() {
 }
 
 #[test]
+fn a_project_without_a_lockfile_fetches_on_a_copy_and_needs_no_report() {
+    let root = ScratchDir::new("cargo-private-no-lockfile");
+    let workspace = workspace(&root);
+    fs::remove_file(workspace.join("Cargo.lock")).unwrap();
+    let mut fetched = false;
+    let lockfile = prepare_via(
+        &workspace,
+        true,
+        |path, locked| Ok(command(path, locked)),
+        |_, _, copy| match copy {
+            None => Err(io::Error::other(
+                "error: cannot create the lock file /w/Cargo.lock because --locked was passed to prevent this",
+            )),
+            Some(copy) => {
+                fetched = true;
+                fs::write(copy.join("Cargo.lock"), "new lock")
+            }
+        },
+    )
+    .unwrap();
+    assert!(fetched);
+    assert_eq!(lockfile, None);
+    assert!(!workspace.join("Cargo.lock").exists());
+}
+
+#[test]
 fn stale_root_fetch_reports_the_effective_nested_workspace_lock() {
     let root = ScratchDir::new("cargo-private-nested-root");
     let workspace = workspace(&root);

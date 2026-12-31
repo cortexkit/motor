@@ -2977,8 +2977,11 @@ fn with_fetch_context(error: io::Error, context: &str) -> io::Error {
 fn fetch_failure(stage: &str, error: &str) -> String {
     // Cargo has worded this both "needs to be updated but --locked was passed to
     // prevent this" and "cannot update the lock file ... because --locked was
-    // passed to prevent this"; the shared tail matches both.
-    if error.contains("--locked was passed to prevent this") {
+    // passed to prevent this"; the shared tail matches both. A missing lockfile
+    // ends the same way, but the caller has none to update.
+    if error.contains("--locked was passed to prevent this")
+        && !error.contains("cannot create the lock file")
+    {
         format!(
             "{stage}: {error}; Cargo.lock doesn't match Cargo.toml: update it in your \
              own checkout, then retry; preparation leaves the \

@@ -139,10 +139,12 @@ pub(super) fn check_online_via(
 }
 
 /// Runs a checkout's trusted fetch, with an offline locked fallback in tenants.
-/// Only a stale-lock failure retries unlocked, on a private copy. `run` receives
+/// Only a stale or missing lockfile retries unlocked, on a private copy. `run` receives
 /// that copy's host path so snapshot helpers can bind it at the caller path;
 /// a missing limit adds no timeout, but snapshot helpers retain their deadline.
-/// A successful unlocked retry reports the lockfile relative to the checkout.
+/// A successful unlocked retry reports a stale lockfile relative to the checkout.
+/// A missing one needs no report: many libraries keep none, and Cargo writes it
+/// in the job as it would on the caller's computer.
 pub(super) fn prepare_via(
     workspace: &Path,
     tenant_vm: bool,
@@ -164,10 +166,12 @@ pub(super) fn prepare_via(
         return Ok(None);
     };
     if crate::sibling_snapshots::helper::UnsettledHelper::is(&locked_error)
-        || !lock_needs_update(&locked_error.to_string())
+        || !(lock_needs_update(&locked_error.to_string())
+            || lock_is_missing(&locked_error.to_string()))
     {
         return Err(locked_error);
     }
+    let missing = lock_is_missing(&locked_error.to_string());
     let unlocked =
         crate::setup_log::phase("fetch cargo dependencies with private lockfile", || {
             let (copy, lockfile) = PrivateCopy::create(workspace)?;
@@ -182,7 +186,7 @@ pub(super) fn prepare_via(
             result.and(cleanup).map(|()| lockfile)
         });
     match unlocked {
-        Ok(lockfile) => Ok(Some(lockfile)),
+        Ok(lockfile) => Ok((!missing).then_some(lockfile)),
         Err(error) if crate::sibling_snapshots::helper::UnsettledHelper::is(&error) => Err(error),
         Err(error)
             if error
@@ -214,6 +218,13 @@ fn lock_needs_update(error: &str) -> bool {
             && line.contains("needs to be updated but --locked was passed to prevent this"))
             || (line.contains("cannot update the lock file")
                 && line.contains("because --locked was passed to prevent this"))
+    })
+}
+
+fn lock_is_missing(error: &str) -> bool {
+    error.lines().any(|line| {
+        line.contains("cannot create the lock file")
+            && line.contains("because --locked was passed to prevent this")
     })
 }
 
