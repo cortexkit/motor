@@ -14,11 +14,11 @@
       "default": false
     },
     "direct_exec_max_timeout_secs": {
-      "title": "Longest direct-run timeout (seconds)",
+      "title": "Longest time limit for a direct run (seconds)",
       "x-ck-level": "advanced",
       "x-ck-shown-when": { "setting": "/admit_direct_exec", "equals": true },
       "type": "integer",
-      "description": "The longest timeout, in seconds, a direct run can request. Runs with a longer timeout are refused before uploading files.",
+      "description": "The longest time limit, in seconds, a direct run can request. Runs with a longer one are refused before uploading files.",
       "minimum": 0,
       "default": 7200
     },
@@ -62,10 +62,10 @@
       "default": true
     },
     "memory_sizes": {
-      "title": "Job memory sizes",
+      "title": "Let jobs choose their RAM size",
       "x-ck-level": "advanced",
       "type": "boolean",
-      "description": "Let jobs ask for a memory size. Linux sizes use whole GiB. macOS and Windows jobs reserve the smallest VM that fits the request.",
+      "description": "Let jobs ask for an amount of RAM. Linux jobs get whole GiB. macOS and Windows jobs reserve the smallest VM that fits the request.",
       "default": true
     },
     "allow_named_ignored_files": {
