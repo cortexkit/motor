@@ -1523,6 +1523,11 @@ fn snapshot_with_hook_and_timeout(
             }
             tree_hash = Some(tree.clone());
             let head_tree = git(path, &["rev-parse", &format!("{head}^{{tree}}")])?;
+            let head = if has_partial_history(path, &common_git_dir, &head)? {
+                history_stand_in(path, &head, &head_tree)?
+            } else {
+                head
+            };
             let commit = if !inject && head_tree == tree {
                 head.clone()
             } else {
@@ -1957,6 +1962,35 @@ impl Snapshots {
         )?;
         Ok((workspace, dependencies, upload))
     }
+}
+
+/// Whether the history of `head` ends at a commit whose parents this clone lacks,
+/// as after `git clone --depth`. A bundle can't say so, and the server's Git
+/// refuses one that names parents it neither contains nor lists as required.
+fn has_partial_history(checkout: &Path, common_git_dir: &Path, head: &str) -> io::Result<bool> {
+    let boundary = match fs::read_to_string(common_git_dir.join("shallow")) {
+        Ok(boundary) => boundary,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // Git shows a commit at the boundary without parents.
+    let roots = git(checkout, &["rev-list", "--max-parents=0", head, "--"])?;
+    Ok(roots
+        .lines()
+        .any(|root| boundary.lines().any(|line| line == root)))
+}
+
+/// A commit without parents that has the files of `head`, to send in its place.
+/// The same `head` always gives the same commit, so the server can keep it.
+fn history_stand_in(checkout: &Path, head: &str, tree: &str) -> io::Result<String> {
+    let mut cmd = command(checkout);
+    cmd.envs(SNAPSHOT_IDENTITY).args([
+        "commit-tree",
+        tree,
+        "-m",
+        &format!("Files of commit {head}, whose full history isn't in the clone"),
+    ]);
+    output(&mut cmd)
 }
 
 /// Those of `commits` that Git can read here together with their trees. One
@@ -3659,6 +3693,104 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert!(snapshots.bundle(id, &[]).is_err());
         assert_eq!(fs::read_dir(&snapshots.spool.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_clone_without_its_full_history_reaches_an_empty_server_mirror() {
+        let (scratch, checkout, spool, head) = repository();
+        let mut last = head;
+        for text in ["second\n", "third\n"] {
+            fs::write(checkout.join("source.txt"), text).unwrap();
+            last = prepare_commit(&checkout, &last);
+            git(&checkout, &["reset", "--hard", &last]).unwrap();
+        }
+        let source = text(&checkout).unwrap();
+        for depth in ["1", "2"] {
+            let clone = scratch.join(format!("clone-{depth}"));
+            let mirror = scratch.join(format!("mirror-{depth}"));
+            git(
+                &checkout,
+                &[
+                    "clone",
+                    "--no-local",
+                    "--depth",
+                    depth,
+                    source,
+                    text(&clone).unwrap(),
+                ],
+            )
+            .unwrap();
+            git(&checkout, &["init", "--bare", text(&mirror).unwrap()]).unwrap();
+            let mut held = Vec::new();
+            for change in [None, Some("dirty\n"), Some("dirty again\n")] {
+                if let Some(change) = change {
+                    fs::write(clone.join("source.txt"), change).unwrap();
+                }
+                let snapshots = build_snapshots(&clone, &clone, &spool);
+                let main = &snapshots.main;
+                // The base has the files of HEAD, so the server can tell what changed.
+                let tree =
+                    |commit: &str| git(&clone, &["rev-parse", &format!("{commit}^{{tree}}")]);
+                assert_eq!(tree(&main.head).unwrap(), tree("HEAD").unwrap());
+                assert_eq!(main.commit == main.head, change.is_none());
+                assert_eq!(
+                    build_snapshots(&clone, &clone, &spool).main.commit,
+                    main.commit
+                );
+
+                let id = Uuid::now_v7();
+                let sent = snapshots.bundle(
+                    id,
+                    &[RepositoryCandidates {
+                        repository: main.repository.clone(),
+                        commits: held.clone(),
+                    }],
+                );
+                assert_eq!(sent.unwrap().len(), 1);
+                let bundle = snapshots.spool.0.join("bundle-0");
+                let reference = format!("refs/ck-motor/{id}/snapshot");
+                // The same fetch as the server's.
+                git(
+                    &mirror,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        text(&bundle).unwrap(),
+                        &reference,
+                    ],
+                )
+                .unwrap();
+                git(
+                    &mirror,
+                    &[
+                        "update-ref",
+                        &format!("refs/snapshots/{}", main.commit),
+                        &main.commit,
+                    ],
+                )
+                .unwrap();
+                assert_eq!(
+                    git(&mirror, &["show", &format!("{}:source.txt", main.commit)]).unwrap(),
+                    change.unwrap_or("third\n").trim_end()
+                );
+                held.push(main.commit.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn full_history_is_sent_when_only_another_branch_lacks_its_own() {
+        let (_scratch, checkout, spool, head) = repository();
+        fs::write(
+            checkout.join(".git/shallow"),
+            format!("{}\n", "a".repeat(40)),
+        )
+        .unwrap();
+        assert_eq!(
+            build_snapshots(&checkout, &checkout, &spool).main.head,
+            head
+        );
     }
 
     #[test]

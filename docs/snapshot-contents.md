@@ -346,6 +346,16 @@ Tests: `remote_copy_reports_caller_commit_for_head_when_clean_and_dirty`
 `source_commit_is_forced_and_only_binary_clean_values_pass_through`
 (`crates/motor-macagent/src/lib.rs`).
 
+6.3.2. A clone without its full history, such as one made with
+`git clone --depth`, names parents that it doesn't have, and a Git bundle can't
+express that. When the history of `HEAD` ends at such a commit, the job gets one
+stand-in commit without parents in place of `HEAD`. It has the files of `HEAD`,
+and its message names the caller's commit. `HEAD`, `git log` and
+`CK_REMOTE_SOURCE_COMMIT` in the job then show the stand-in. The same rule holds
+for sibling checkouts. Tests:
+`a_clone_without_its_full_history_reaches_an_empty_server_mirror`,
+`full_history_is_sent_when_only_another_branch_lacks_its_own` (`snapshot.rs`).
+
 6.4. Changes a job makes to the workspace stay on the runner. They are not
 copied back; the terminal record lists changed paths in `workspace_changes`.
 Not covered by a test in this repository.

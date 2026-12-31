@@ -747,6 +747,8 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`git` fails inside a Windows job with "not a git repository".** Windows checkouts have no `.git` folder. Run Git commands on Linux or on your computer, and use `CK_REMOTE_SOURCE_COMMIT` if the build needs the commit.
 
+**`git log` shows a single commit "Files of commit …, whose full history isn't in the clone".** Your clone has only part of its history, for example because it was made with `git clone --depth 1`. The build has all your files, but not the history. If it needs the history or the real commit ID, run `git fetch --unshallow` on your computer first.
+
 **A Linux job is reported as killed at its memory limit.** The job used more memory than it was given. Ask for more with `--memory`.
 
 ### Refusal reasons
