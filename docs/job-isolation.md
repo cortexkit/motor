@@ -393,6 +393,12 @@ warning: Cargo.lock is out of date with Cargo.toml; dependencies were fetched fo
 The runner omits the advisory when every stale `Cargo.lock` is one of the job's
 returned files.
 
+A project without a root `Cargo.lock`, as many libraries are, takes the same
+unlocked fetch and gets no advisory: Cargo writes the file in the job, as it
+would on the caller's computer. Test:
+`a_project_without_a_lockfile_fetches_on_a_copy_and_needs_no_report`
+(`crates/motor-runner/src/isolation/cargo_fetch_tests.rs`).
+
 Tests: `stale_locked_fetch_runs_exactly_one_online_unlocked_fetch_on_a_copy`,
 `other_fetch_failures_and_successful_offline_fallback_never_unlock`,
 `failed_unlocked_fetch_reports_both_errors_and_removes_copy`,
