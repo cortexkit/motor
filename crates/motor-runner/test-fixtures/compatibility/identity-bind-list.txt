@@ -35,5 +35,8 @@
 == gitconfig
 [safe]
 	directory = <SCRATCH>/workspace
+	directory = <SCRATCH>/workspace/.git
 	directory = <SCRATCH>/libraries/library
+	directory = <SCRATCH>/libraries/library/.git
 	directory = <SCRATCH>/library
+	directory = <SCRATCH>/library/.git

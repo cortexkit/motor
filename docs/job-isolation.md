@@ -250,6 +250,12 @@ under `$TMPDIR` and copy it back. When it needs Git itself, a private index and
 object store work too: set `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` to paths
 under `$TMPDIR`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the repository's
 `.git/objects`. Not covered by a test.
+Another account owns the checkout, so the job's Git configuration names it and
+every declared sibling as `safe.directory`, each with its `.git` folder. Git
+then works in them, and `git clone .` works as well. Tests:
+`job_git_config_lists_the_workspace_and_both_sibling_mounts_as_safe`,
+`job_git_reads_a_sibling_owned_by_another_account_at_its_path_and_alias`
+(`crates/motor-runner/src/isolation/tests.rs`).
 
 3.4.2. A job can take access to its files away, so the next preparation of the
 checkout repairs it. A runner without root access first gives itself access to

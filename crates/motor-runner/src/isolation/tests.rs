@@ -3899,8 +3899,11 @@ fn job_git_config_lists_the_workspace_and_both_sibling_mounts_as_safe() {
             listed.lines().collect::<Vec<_>>(),
             [
                 "/w/worktrees/a",
+                "/w/worktrees/a/.git",
                 "/w/source/commons",
-                "/w/worktrees/commons"
+                "/w/source/commons/.git",
+                "/w/worktrees/commons",
+                "/w/worktrees/commons/.git",
             ],
             "snapshots: {}",
             snapshots.is_some()
@@ -4007,7 +4010,17 @@ fn job_git_reads_a_sibling_owned_by_another_account_at_its_path_and_alias() {
             .output()
             .unwrap()
     };
-    for path in [&canonical, &alias] {
+    for (path, copy) in [(&canonical, "clone-canonical"), (&alias, "clone-alias")] {
+        // Git checks the source of a local clone by its `.git` folder.
+        let copy = root.join(copy);
+        let output = run(path, &["clone", "-q", ".", copy.to_str().unwrap()]);
+        assert!(
+            output.status.success(),
+            "git clone at {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(copy.join("source").is_file());
         for (args, expected) in [
             (&["rev-parse", "HEAD"][..], format!("{head}\n")),
             (&["log", "-1", "--format=%H"][..], format!("{head}\n")),
@@ -4023,6 +4036,12 @@ fn job_git_reads_a_sibling_owned_by_another_account_at_its_path_and_alias() {
             assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         }
     }
+    let unlisted_copy = root.join("clone-unlisted");
+    let refused = run(
+        &unlisted,
+        &["clone", "-q", ".", unlisted_copy.to_str().unwrap()],
+    );
+    assert!(!refused.status.success());
     let refused = run(&unlisted, &["rev-parse", "HEAD"]);
     assert!(!refused.status.success());
     assert!(

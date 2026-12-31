@@ -3016,19 +3016,22 @@ fn ignore_go_cache(home: &Path) -> io::Result<()> {
     fs::write(git.join("ignore"), "/target/.go/\n")
 }
 
-/// Adds one `safe.directory` entry per directory to the Git config file
-/// `config`, the job's global config (`$HOME/.gitconfig`). Git reads this
-/// setting only from global, system or command-line config, never from a
-/// repository's own.
+/// Adds `safe.directory` entries for each directory and its `.git` folder to the
+/// Git config file `config`, the job's global config (`$HOME/.gitconfig`). Most
+/// commands need the entry for the directory. `git clone <path>` needs the one
+/// for the `.git` folder of the repository it reads from. Git reads this setting
+/// only from global, system or command-line config, never from a repository's own.
 fn write_safe_directories(config: &Path, directories: &[PathBuf]) -> io::Result<()> {
     for directory in directories {
-        checked(
-            Command::new("git")
-                .args(["config", "--file"])
-                .arg(config)
-                .args(["--add", "safe.directory"])
-                .arg(directory),
-        )?;
+        for entry in [directory.clone(), directory.join(".git")] {
+            checked(
+                Command::new("git")
+                    .args(["config", "--file"])
+                    .arg(config)
+                    .args(["--add", "safe.directory"])
+                    .arg(entry),
+            )?;
+        }
     }
     Ok(())
 }
@@ -4741,10 +4744,15 @@ mod fixed_path_tests {
             listed.lines().collect::<Vec<_>>(),
             [
                 "/caller/worktree",
+                "/caller/worktree/.git",
                 "/source/commons",
+                "/source/commons/.git",
                 "/caller/commons",
+                "/caller/commons/.git",
                 "/w/account/key/commons",
+                "/w/account/key/commons/.git",
                 "/w/account/key/repository",
+                "/w/account/key/repository/.git",
             ]
         );
     }

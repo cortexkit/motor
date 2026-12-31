@@ -3,12 +3,18 @@
 /Users/u/libraries/library:/Users/u/library -> /Users/u/library
 [safe]
 	directory = /Users/u/repo
+	directory = /Users/u/repo/.git
 	directory = /Users/u/libraries/library
+	directory = /Users/u/libraries/library/.git
 	directory = /Users/u/library
+	directory = /Users/u/library/.git
 == snapshot
 /state-root/main/sibling-snapshots/library/s1:/Users/u/libraries/library -> /Users/u/libraries/library
 /state-root/main/sibling-snapshots/library/s1:/Users/u/library -> /Users/u/library
 [safe]
 	directory = /Users/u/repo
+	directory = /Users/u/repo/.git
 	directory = /Users/u/libraries/library
+	directory = /Users/u/libraries/library/.git
 	directory = /Users/u/library
+	directory = /Users/u/library/.git
