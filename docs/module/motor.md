@@ -639,7 +639,7 @@ JOB            STATE    PLACE  PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 01a2a1b4-0011  waiting  1      macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
 ```
 
-- **JOB:** the first 13 characters of the job ID. `ck motor attach` and `ck motor cancel` accept them.
+- **JOB:** the first 13 characters of the job ID. `ck motor attach` and `ck motor cancel` accept them. Builds whose job IDs start with the same 13 characters show their whole job IDs.
 - **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; `running`; or `returning`, when its command has ended and the files it returns are on their way.
 - **PLACE:** the job's place among this computer's waiting jobs for the same platform; 1 is next. Jobs of other people, and your own jobs on other computers, aren't counted, so 1 doesn't mean that the next free server is yours.
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.

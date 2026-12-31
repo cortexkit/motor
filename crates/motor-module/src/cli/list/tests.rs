@@ -55,6 +55,30 @@ JOB            STATE           PLACE  PLATFORM  PROJECT        FOR     LIMIT  FO
     );
 }
 
+#[test]
+fn builds_asked_for_in_the_same_millisecond_show_their_whole_job_ids() {
+    let mut reply = builds();
+    let twin = "01a2a1b2-3c4d-7000-8000-000000000003";
+    reply.builds.push(Build {
+        job_id: twin.parse().unwrap(),
+        ..reply.builds[0].clone()
+    });
+    let table = text(&reply, None, ASKED_MS);
+    let jobs: Vec<_> = table
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        jobs,
+        [
+            "01a2a1b2-3c4d-7000-8000-000000000001",
+            "01a2a1b4-0011",
+            twin
+        ]
+    );
+}
+
 /// `--json` is documented, so a renamed or missing member breaks its readers.
 #[test]
 fn the_json_object_keeps_its_documented_shape() {

@@ -83,6 +83,20 @@ fn reason(build: &Build, now_ms: u64) -> String {
     reason
 }
 
+/// The start of the job ID, or all of it when another build in the list starts
+/// the same: builds asked for in the same millisecond do.
+fn job(build: &Build, builds: &[Build]) -> String {
+    let id = build.job_id.to_string();
+    let start = &id[..crate::motor::first::MIN_PREFIX];
+    let same_start =
+        |other: &Build| other.job_id != build.job_id && other.job_id.to_string().starts_with(start);
+    if builds.iter().any(same_start) {
+        id
+    } else {
+        start.into()
+    }
+}
+
 pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
     if reply.builds.is_empty() {
         return "No builds are waiting or running.\n".into();
@@ -94,7 +108,7 @@ pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
     let rows: Vec<[String; 9]> = std::iter::once(header)
         .chain(reply.builds.iter().map(|build| {
             [
-                build.job_id.to_string()[..crate::motor::first::MIN_PREFIX].into(),
+                job(build, &reply.builds),
                 state(build),
                 build.place.map_or("-".into(), |place| place.to_string()),
                 build.platform.clone(),
