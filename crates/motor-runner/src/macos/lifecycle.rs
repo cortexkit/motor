@@ -28,13 +28,23 @@ const MAX_JOB_VMS: u32 = 2;
 const MAX_CLEANUP_FAILURES: u8 = 3;
 pub(crate) const DISK_FLOOR_BYTES: u64 = 20 << 30;
 
-pub(crate) fn eviction_target(free_slots: u32) -> u64 {
-    DISK_FLOOR_BYTES + u64::from(free_slots) * BUILD_DISK_SIZE
+const BUILD_DISK_GIB: u64 = BUILD_DISK_SIZE >> 30;
+/// Less than this would leave no room for one ordinary build.
+const MIN_BUILD_DISK_RESERVE_GIB: u64 = 8;
+
+/// The free space to aim for: the floor, and room for one build in each free slot.
+pub(crate) fn eviction_target(vm: &VmConfig, free_slots: u32) -> u64 {
+    DISK_FLOOR_BYTES + u64::from(free_slots) * vm.build_disk_reserve_bytes()
 }
 
 /// One job at a time gets the whole machine. The setting can raise it.
 fn default_job_vms() -> u32 {
     1
+}
+
+/// A build disk can grow to its full size, so by default that much is kept free.
+fn default_build_disk_reserve_gib() -> u64 {
+    BUILD_DISK_GIB
 }
 
 #[derive(Deserialize)]
@@ -46,14 +56,25 @@ pub(crate) struct VmConfig {
     pub toolchain_version: String,
     #[serde(default = "default_job_vms")]
     pub job_vms: u32,
+    /// Host space kept free for one job's build disk. A machine with a small
+    /// disk sets less: otherwise it could never keep a build folder. A build
+    /// that then grows further uses up the free-space floor.
+    #[serde(default = "default_build_disk_reserve_gib")]
+    pub build_disk_reserve_gib: u64,
     #[serde(default)]
     pub hold_window: Option<crate::hold::Window>,
 }
 impl VmConfig {
+    fn build_disk_reserve_bytes(&self) -> u64 {
+        self.build_disk_reserve_gib << 30
+    }
     pub fn load(path: &Path) -> io::Result<Self> {
         let value: Self = toml::from_str(&std::fs::read_to_string(path)?).map_err(invalid)?;
         if !(1..=MAX_JOB_VMS).contains(&value.job_vms) {
             return Err(invalid("macOS job_vms must be 1 or 2"));
+        }
+        if !(MIN_BUILD_DISK_RESERVE_GIB..=BUILD_DISK_GIB).contains(&value.build_disk_reserve_gib) {
+            return Err(invalid("macOS build_disk_reserve_gib must be 8 to 128"));
         }
         for path in [
             &value.image,
@@ -567,21 +588,23 @@ impl Runtime {
     }
     // Both callers hold admission.lock, so no new slot can be reserved while
     // eviction measures the existing disks and reclaims space for free slots.
-    fn evict_for_slots(&self, config: &Config, mirrors: PathBuf, job_vms: u32) -> io::Result<u64> {
+    fn evict_for_slots(&self, config: &Config, mirrors: PathBuf) -> io::Result<u64> {
+        let vm = vm_config(config)?;
         let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
-        let mut free_slots = job_vms;
+        let mut free_slots = vm.job_vms;
         let mut committed_growth = 0;
         for entry in jobs {
             let record = entry.owned.lock().unwrap().record.clone();
             if record.slot.is_some() {
                 free_slots = free_slots.saturating_sub(1);
-                committed_growth += remaining_build_disk_growth(&record);
+                committed_growth +=
+                    remaining_build_disk_growth(&record, vm.build_disk_reserve_bytes());
             }
         }
         evict_to_target(
             config,
             mirrors,
-            eviction_target(free_slots),
+            eviction_target(vm, free_slots),
             committed_growth,
         )
     }
@@ -592,8 +615,7 @@ impl Runtime {
         mirrors: &Path,
     ) -> io::Result<bool> {
         let root = &config.state_root;
-        let job_vms = configured_job_vms(config)?;
-        let limit = job_vms as usize;
+        let limit = vm_config(config)?.job_vms as usize;
         let _admission =
             control(entry.cancel.clone()).lock(&root.join("macvm-locks/admission.lock"))?;
         let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
@@ -614,7 +636,7 @@ impl Runtime {
             return Ok(false);
         }
         // Staging or other jobs may have used space since the Run request was admitted.
-        self.evict_for_slots(config, mirrors.to_path_buf(), job_vms)?;
+        self.evict_for_slots(config, mirrors.to_path_buf())?;
         for slot in 0..limit {
             let file = lock_file(&root.join("macvm-locks").join(format!("slot-{slot}.lock")))?;
             match fs2::FileExt::try_lock_exclusive(&file) {
@@ -1172,19 +1194,18 @@ fn lock_file(path: &Path) -> io::Result<File> {
     }
 }
 
-fn configured_job_vms(config: &Config) -> io::Result<u32> {
+fn vm_config(config: &Config) -> io::Result<&VmConfig> {
     config
         .macos
-        .as_ref()
-        .map(|vm| vm.job_vms)
+        .as_deref()
         .ok_or_else(|| invalid("missing macOS VM config"))
 }
 
-fn remaining_build_disk_growth(record: &Record) -> u64 {
+fn remaining_build_disk_growth(record: &Record, reserve: u64) -> u64 {
     if record.stop_proven && record.proof_version == RELEASE_PROOF_VERSION {
         return 0;
     }
-    // A reserved slot may not have a build disk yet. Budget the whole image
+    // A reserved slot may not have a build disk yet. Budget the whole reserve
     // unless the writable job clone (not the kept image) has allocated space.
     // On APFS, that allocation can include blocks shared with the kept image.
     // Overwriting those blocks can use more host space than this budget counts.
@@ -1197,19 +1218,16 @@ fn remaining_build_disk_growth(record: &Record) -> u64 {
                 .unwrap_or(0)
                 .saturating_mul(512)
         });
-    BUILD_DISK_SIZE.saturating_sub(allocated)
+    reserve.saturating_sub(allocated)
 }
 
 pub(crate) fn evict(
     config: &Config,
     mirrors: PathBuf,
 ) -> io::Result<Option<motor_protocol::RunnerDiskFull>> {
-    let job_vms = configured_job_vms(config)?;
     let _admission = control(Cancellation::default())
         .lock(&config.state_root.join("macvm-locks/admission.lock"))?;
-    let free = config
-        .macos_runtime
-        .evict_for_slots(config, mirrors, job_vms)?;
+    let free = config.macos_runtime.evict_for_slots(config, mirrors)?;
     Ok(
         (free < DISK_FLOOR_BYTES).then_some(motor_protocol::RunnerDiskFull {
             free_bytes: free,

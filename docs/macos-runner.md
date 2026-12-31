@@ -489,9 +489,16 @@ only held while the volume was mounted at `target/` itself.
   (`crates/motor-runner/src/macos/execution_tests.rs`).
 - **Eviction.** Before taking a VM slot, the runner aims to leave 20 GiB free
   after allowing for the remaining growth of running jobs' build disks and
-  128 GiB for each free slot. It deletes the least recently used idle build disks
-  first and warns if it cannot make enough room; a checkout with a job in
-  progress keeps its disk (see [scheduling](scheduling.md)).
+  room for one more in each free slot. That room is `build_disk_reserve_gib` in
+  `vm.toml`, 8 to 128 GiB, and 128 when omitted, the most one disk can use.
+  With less, a machine with a small disk can keep build folders between jobs, but
+  a build that needs more takes it from the 20 GiB. Set it with the installer's
+  `--build-disk-reserve-gib`; an update without the option keeps it. Test:
+  `a_smaller_build_disk_reserve_keeps_idle_disks_and_caches`
+  (`crates/motor-runner/src/macos/lifecycle_tests.rs`).
+  The runner deletes the least recently used idle build disks first and warns if
+  it cannot make enough room; a checkout with a job in progress keeps its disk
+  (see [scheduling](scheduling.md)).
 - **Migration.** A build folder kept by an older runner (`targets/<key>`) is
   never converted. The checkout's first job on a build disk builds cold, and the
   old folder is deleted when that job's disk is published. Eviction deletes old

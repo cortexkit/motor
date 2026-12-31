@@ -2447,6 +2447,7 @@ fn staging_reads_the_engines_git_dependency_mirrors() {
     let mut config = crate::engine::Config::new(f.scratch.join("root"), "macos");
     config.macos = Some(Arc::new(VmConfig {
         job_vms: 2,
+        build_disk_reserve_gib: 128,
         image: "/image".into(),
         helper: "/helper".into(),
         tools: f.staging.tools.clone(),
@@ -2480,6 +2481,7 @@ fn disk_eviction_uses_canonical_workspace_and_prep_locks() {
     config.free_space_probe = Arc::new(|_| Ok(30 << 30));
     config.macos = Some(Arc::new(VmConfig {
         job_vms: 2,
+        build_disk_reserve_gib: 128,
         image: "/image".into(),
         helper: "/helper".into(),
         tools: f.staging.tools.clone(),

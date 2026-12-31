@@ -596,6 +596,35 @@ fn vm_slot_admission_reserves_live_disk_growth_without_evicting_its_checkout() {
     assert!(kept.exists());
 }
 
+/// A machine with a small disk keeps its build folders and package caches
+/// between jobs, although a whole build disk would not fit.
+#[test]
+fn a_smaller_build_disk_reserve_keeps_idle_disks_and_caches() {
+    for (setting, kept) in [
+        ("build_disk_reserve_gib = 128", false),
+        ("build_disk_reserve_gib = 25", true),
+    ] {
+        let scratch = ScratchDir::new("macos-small-disk");
+        let root = scratch.join("state");
+        let mirrors = root.join("mirrors");
+        std::fs::create_dir_all(&mirrors).unwrap();
+        std::fs::create_dir_all(root.join("prep-cargo")).unwrap();
+        let disk = kept_disk(&root, "/Users/motor/repo", 1_000);
+        let mut config = slot_config(&root, 1);
+        config.macos = Some(Arc::new(toml::from_str(&vm_config_text(setting)).unwrap()));
+        config.free_space_probe = Arc::new(|_| Ok(60 << 30));
+        let host = Arc::new(Fake::default());
+        config.macos_runtime = new_runtime(host.clone());
+        assert!(evict(&config, mirrors.clone()).unwrap().is_none());
+        assert_eq!(disk.exists(), kept, "{setting}");
+        assert_eq!(root.join("prep-cargo").exists(), kept, "{setting}");
+        assert_eq!(
+            eviction_target(config.macos.as_ref().unwrap(), 1) >> 30,
+            if kept { 45 } else { 148 }
+        );
+    }
+}
+
 #[test]
 fn vm_config_rejects_job_vm_counts_outside_one_or_two() {
     let scratch = ScratchDir::new("macos-vm-config");
@@ -605,6 +634,8 @@ fn vm_config_rejects_job_vm_counts_outside_one_or_two() {
         "job_vms = 0",
         "job_vms = 3",
         "job_vms = '1'",
+        "build_disk_reserve_gib = 7",
+        "build_disk_reserve_gib = 129",
     ] {
         std::fs::write(&path, vm_config_text(setting)).unwrap();
         assert_eq!(

@@ -578,12 +578,21 @@ def job_vms_setting(value):
     return value
 
 
-def vm_configuration(image, helper, tools, manifest, hold_window=None, *, job_vms: Optional[int] = DEFAULT_JOB_VMS):
+def build_disk_reserve_setting(value):
+    if value is not None and (type(value) is not int or not 8 <= value <= 128):
+        raise ValueError("build_disk_reserve_gib must be 8 to 128")
+    return value
+
+
+def vm_configuration(image, helper, tools, manifest, hold_window=None, *, job_vms: Optional[int] = DEFAULT_JOB_VMS,
+                     build_disk_reserve_gib: Optional[int] = None):
     version = manifest["rust_toolchains"][manifest["rust_default"]]["rustc"]
     lines = ["image = " + json.dumps(str(image)), "helper = " + json.dumps(str(helper)),
              "toolchain_version = " + json.dumps(version)]
     if job_vms is not None:
         lines.append(f"job_vms = {job_vms_setting(job_vms)}")
+    if build_disk_reserve_setting(build_disk_reserve_gib) is not None:
+        lines.append(f"build_disk_reserve_gib = {build_disk_reserve_gib}")
     if hold_window_setting(hold_window) is not None:
         lines.append("hold_window = " + json.dumps(hold_window))
     for name, spec in manifest["prep_tools"].items():
@@ -689,7 +698,8 @@ def check_install(state_root, image, instance, manifest, config=CONFIG, plist_pa
         # Older installs omitted the setting from both files; the runner defaults to two.
         job_vms = job_vms_setting(installed["job_vms"]) if "job_vms" in installed else None
         if (config / "vm.toml").read_text() != vm_configuration(image, helper, state_root / "tools", manifest,
-                                                               installed.get("hold_window"), job_vms=job_vms):
+                                                               installed.get("hold_window"), job_vms=job_vms,
+                                                               build_disk_reserve_gib=installed.get("build_disk_reserve_gib")):
             errors.append("VM configuration differs from installed pins")
     except ValueError as error:
         errors.append(str(error))
@@ -771,6 +781,8 @@ def install(args, manifest):
     previous = installation_record()
     job_vms = job_vms_setting(args.job_vms if args.job_vms is not None
                               else (previous or {}).get("job_vms", DEFAULT_JOB_VMS))
+    reserve = getattr(args, "build_disk_reserve_gib", None)
+    reserve = build_disk_reserve_setting(reserve if reserve is not None else (previous or {}).get("build_disk_reserve_gib"))
     args.hold_window = hold_window_setting(getattr(args, "hold_window", None) or
                                           (previous.get("hold_window") if previous is not None else "03:00-05:00"))
     args.data_volume = data_volume_setting(args.data_volume, previous)
@@ -828,12 +840,14 @@ def install(args, manifest):
         path.chmod(0o555 if path.is_dir() or os.access(path, os.X_OK) else 0o444)
     shutil.copyfile(args.manifest, CONFIG / "toolchain.json")
     (CONFIG / "vm.toml").write_text(vm_configuration(args.image, CONFIG / "motor-macvm", tools, manifest,
-                                                     args.hold_window, job_vms=job_vms))
+                                                     args.hold_window, job_vms=job_vms, build_disk_reserve_gib=reserve))
     installed: dict[str, object] = {"runner": str(CONFIG / "motor-runner"), "helper": str(CONFIG / "motor-macvm"),
                  "manifest_sha256": parity.digest(CONFIG / "toolchain.json"),
                  "operator_account": args.operator_account, "data_volume": args.data_volume,
                  "automount_managed": bool(args.data_volume), "job_vms": job_vms}
     installed["hold_window"] = args.hold_window
+    if reserve is not None:
+        installed["build_disk_reserve_gib"] = reserve
     if args.signing_team:
         installed["signing_team"] = args.signing_team
     for directory in (HOME / "Library", PLIST.parent):
@@ -882,6 +896,8 @@ def main():
     parser.add_argument("--instance", default="macos")
     parser.add_argument("--job-vms", type=int, choices=(1, 2),
                         help="concurrent macOS job VMs; defaults to 1 on first install, updates preserve the installed value")
+    parser.add_argument("--build-disk-reserve-gib", type=int, metavar="GIB",
+                        help="host space kept free for one job's build disk, 8 to 128; the runner uses 128 without it, updates preserve the installed value")
     parser.add_argument("--hold-window", help="always or UTC HH:MM-HH:MM; first install defaults to 03:00-05:00, updates preserve the installed window")
     parser.add_argument("--runner", type=Path)
     parser.add_argument("--motor-host", type=Path, help="motor-host binary for macOS arm64")
@@ -899,6 +915,8 @@ def main():
     args = parser.parse_args()
     if args.job_vms is not None and (args.check or args.operation != "install"):
         parser.error("--job-vms requires install without --check")
+    if args.build_disk_reserve_gib is not None and (args.check or args.operation != "install"):
+        parser.error("--build-disk-reserve-gib requires install without --check")
     try:
         metrics_flags(args.metrics_endpoint, args.metrics_host_id)
         if args.disable_metrics and (args.operation != "metrics-config" or args.metrics_endpoint):

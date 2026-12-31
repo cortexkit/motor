@@ -882,7 +882,7 @@ impl Config {
             )?));
             self.max_weight = vm.job_vms * tenant_admission::VM_VCPUS;
             self.free_space_floor_bytes = crate::macos::DISK_FLOOR_BYTES;
-            self.free_space_eviction_bytes = Some(crate::macos::eviction_target(vm.job_vms));
+            self.free_space_eviction_bytes = Some(crate::macos::eviction_target(vm, vm.job_vms));
             self.workspace_roots = vec![self.state_root.clone()];
             self.owned_workspace_roots = vec![self.state_root.clone()];
             self.isolate_jobs = false;

@@ -214,6 +214,7 @@ fn hello_timeout_refusal_names_its_phase_and_elapsed_time() {
     };
     config.macos = Some(Arc::new(lifecycle::VmConfig {
         job_vms: 2,
+        build_disk_reserve_gib: 128,
         image: "/sealed-image".into(),
         helper: "/unused".into(),
         tools: super::super::Tools {

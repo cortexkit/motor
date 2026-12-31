@@ -216,6 +216,7 @@ async fn users_runner_hello_matches_pre_mapping_bytes() {
         };
         config.macos = Some(Arc::new(crate::macos::VmConfig {
             job_vms: 2,
+            build_disk_reserve_gib: 128,
             hold_window: None,
             image: "/unused-image".into(),
             helper: "/unused-helper".into(),

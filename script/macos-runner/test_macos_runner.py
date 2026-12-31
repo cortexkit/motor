@@ -1118,6 +1118,19 @@ class InstallerTests(unittest.TestCase):
         config.write_text(config.read_text().replace("job_vms = 2\n", "job_vms = 1\n"))
         self.assertIn("VM configuration differs from installed pins", self.check())
 
+    def test_build_disk_reserve_is_written_checked_and_preserved_on_update(self):
+        config = self.config / "vm.toml"
+        self.install_for_metrics()
+        # Without the option the file stays readable for older runners.
+        self.assertNotIn("build_disk_reserve_gib", config.read_text())
+        self.install_for_metrics(reserve=25)
+        self.install_for_metrics()
+        self.assertIn("build_disk_reserve_gib = 25\n", config.read_text())
+        self.assertNotIn("VM configuration differs from installed pins", self.check())
+        for wrong in (7, 129, "25"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.install_for_metrics(reserve=wrong)
+
     def test_check_accepts_old_record_even_without_ssh_state(self):
         record = self.config / "install.json"
         record.write_text(json.dumps({**json.loads(record.read_text()), "authorized_keys_sha256": "unused"}))
@@ -1377,7 +1390,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(output.getvalue().splitlines().count("Per-job ceiling: 4 vCPU / 6144 MiB"), 2)
 
     def install_for_metrics(self, endpoint=None, host_id=None, data_volume=None, operator_account: Optional[str] = "operator",
-                            signing_team=None, job_vms=None, version=""):
+                            signing_team=None, job_vms=None, version="", reserve=None):
         manifest_path = self.root / "reviewed.json"
         manifest_path.write_text(json.dumps(self.manifest))
         bundle = self.root / "bundle"
@@ -1389,7 +1402,7 @@ class InstallerTests(unittest.TestCase):
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
                                runner=runner, vm_helper=helper, instance="macos",
                                data_volume=data_volume, operator_account=operator_account, signing_team=signing_team,
-                               job_vms=job_vms,
+                               job_vms=job_vms, build_disk_reserve_gib=reserve,
                                metrics_endpoint=endpoint, metrics_host_id=host_id, **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
         with patch.multiple(install, CONFIG=self.config, PLIST=self.plist, SSHD=self.sshd, SSH_ROOT=self.ssh, HOME=self.root / "home"), \
