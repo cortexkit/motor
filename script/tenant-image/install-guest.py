@@ -485,7 +485,9 @@ def verify(pins):
     inventory["javascript_setup"] = verify_javascript_setup()
     # Both errors occur during parsing, before a listener or runner can be opened.
     refuse_probe(["tenant-agent", "image-capability-probe"], "tenant-agent takes no arguments")
-    refuse_probe(["image-capability-probe", "--tenant-vm", "--backend", "vm"],
+    # The runner's test job_image_probe_gets_the_refusal_the_recipe_expects runs
+    # this same question, because nothing else notices a change before an image build.
+    refuse_probe(["image-capability-probe", "--tenant-vm", "--backend", "macos-vm"],
                  "--tenant-vm requires the Linux host backend")
     inventory["sccache"] = run("sccache", "--version", capture=True)
     expected_sccache = f"sccache {manifest['sccache']['version']}"
