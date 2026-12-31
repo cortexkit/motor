@@ -25,7 +25,7 @@ impl Rig {
         let rig = Self::start(handler, module_id).await;
         // Tests built on this rig read storage-backed health straight away,
         // so wait until the background storage open has finished.
-        tokio::time::timeout(Duration::from_secs(5), rig.handler.storage_opened())
+        tokio::time::timeout(REPLY_LIMIT, rig.handler.storage_opened())
             .await
             .expect("module storage opens")
             .unwrap();
@@ -176,7 +176,7 @@ impl Rig {
     }
     async fn stop(mut self) {
         send(&mut self.daemon, FrameType::Goodbye, 0, 0, Value::Null).await;
-        tokio::time::timeout(Duration::from_secs(5), &mut self.serving)
+        tokio::time::timeout(REPLY_LIMIT, &mut self.serving)
             .await
             .unwrap()
             .unwrap()
@@ -205,8 +205,12 @@ async fn send(daemon: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, bo
     write_frame(daemon, &frame).await.unwrap();
     daemon.flush().await.unwrap();
 }
+/// Only ends a test that hangs. How soon a reply comes is not checked with it: the
+/// runs behind these replies start Git and a runner, which can take many seconds
+/// on a busy machine.
+const REPLY_LIMIT: Duration = Duration::from_secs(60);
 async fn receive(daemon: &mut TcpStream) -> Frame {
-    tokio::time::timeout(Duration::from_secs(5), read_frame(daemon))
+    tokio::time::timeout(REPLY_LIMIT, read_frame(daemon))
         .await
         .unwrap()
         .unwrap()
@@ -675,7 +679,7 @@ mod request_pools {
     }
 
     async fn reply_on(rig: &mut Rig, corr: u64) -> Frame {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(REPLY_LIMIT, async {
             loop {
                 let frame = read_frame(&mut rig.daemon).await.unwrap().unwrap();
                 if frame.header.corr == corr {
@@ -684,7 +688,7 @@ mod request_pools {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("request {corr} did not answer within five seconds"))
+        .unwrap_or_else(|_| panic!("request {corr} did not answer within {REPLY_LIMIT:?}"))
     }
 
     #[tokio::test]
