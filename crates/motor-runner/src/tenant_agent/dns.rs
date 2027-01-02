@@ -2,7 +2,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     net::Ipv4Addr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -10,8 +10,11 @@ use std::{
 /// the runner's own files outside this module refer to it.
 pub(crate) const DIRECTORY: &str = crate::tenant::DNS_DIRECTORY;
 
-/// Root-only backing file for the daemon service's private resolver bind.
+/// Backing file for the private resolver bind of the daemon and its helpers.
 /// Updating the same inode also preserves the binding across a future refresh.
+/// Only root can enter the directory, so nothing else finds the file there. The
+/// file itself is readable for everyone, because a confined package install sees
+/// it through the bind and runs as an ordinary account.
 pub(crate) fn install(directory: &Path, resolvers: &[String], owner: u32) -> io::Result<()> {
     if resolvers.is_empty() || resolvers.len() > 3 {
         return Err(io::Error::other(
@@ -40,17 +43,21 @@ pub(crate) fn install(directory: &Path, resolvers: &[String], owner: u32) -> io:
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(directory.join("resolv.conf"))?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != owner
         || metadata.nlink() != 1
-        || metadata.mode() & 0o777 != 0o600
+        || metadata.mode() & 0o022 != 0
     {
-        return Err(io::Error::other("daemon resolver file is not private"));
+        return Err(io::Error::other(
+            "daemon resolver file is not only its owner's to change",
+        ));
     }
+    // The process's umask can have taken the read permission away.
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
     file.set_len(0)?;
     file.write_all(contents.as_bytes())?;
     file.sync_all()
@@ -60,7 +67,7 @@ pub(crate) fn install(directory: &Path, resolvers: &[String], owner: u32) -> io:
 mod tests {
     use super::*;
     #[test]
-    fn daemon_resolver_is_owner_only_and_rejects_injection_and_symlinks() {
+    fn daemon_resolver_is_readable_through_a_bind_only_and_rejects_injection_and_symlinks() {
         let root = cortexkit_test_support::ScratchDir::new("tenant-daemon-dns");
         let directory = root.join("resolver");
         let owner = unsafe { libc::geteuid() };
@@ -68,14 +75,19 @@ mod tests {
         let file = directory.join("resolv.conf");
         assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
         let metadata = fs::metadata(&file).unwrap();
-        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.mode() & 0o777, 0o644);
         assert_eq!(metadata.uid(), owner);
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             "options timeout:2 attempts:2 no-aaaa\nnameserver 1.1.1.1\n"
         );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         install(&directory, &["8.8.8.8".into()], owner).unwrap();
-        assert_eq!(fs::metadata(&file).unwrap().ino(), metadata.ino());
+        let again = fs::metadata(&file).unwrap();
+        assert_eq!((again.ino(), again.mode() & 0o777), (metadata.ino(), 0o644));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(install(&directory, &["1.1.1.1".into()], owner).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(install(&directory, &["1.1.1.1\nnameserver 8.8.8.8".into()], owner).is_err());
         assert!(install(&directory, &[], owner).is_err());
         fs::remove_file(&file).unwrap();

@@ -731,7 +731,14 @@ open("node_modules/segment", "w").write(str(segment))
 #[ignore = "requires root and motor-setup in a job VM; see motor-runner README"]
 fn hosted_confined_installer_reaches_nothing_but_its_folders() {
     let f = Fixture::new();
-    let config = machine_config(&f);
+    let mut config = machine_config(&f);
+    // As in a job VM, whose own resolver file is empty.
+    let marker = f.scratch.join("tenant-resolver-marker");
+    let dns = f.scratch.join("tenant-resolver");
+    fs::write(&marker, "1").unwrap();
+    crate::tenant_agent::dns::install(&dns, &["192.0.2.53".into()], 0).unwrap();
+    config.tenant_vm = true;
+    config.fixture_tenant_dns = Some((marker, dns));
     let bin = f.scratch.join("probe-bin");
     fs::create_dir(&bin).unwrap();
     let state = config.state_dir().join("marks");
@@ -760,6 +767,7 @@ json.dump({{
     "run": attempt(lambda: open({run:?}).read()),
     "run listing": [name for name in os.listdir("/run") if "motor" in name],
     "homes": attempt(lambda: os.listdir("/root")),
+    "name servers": attempt(lambda: open("/etc/resolv.conf").read()),
     "signal": attempt(lambda: os.kill({runner}, 0)),
     "proc": os.path.exists("/proc/{runner}"),
     "vsock": attempt(lambda: socket.socket(40, socket.SOCK_STREAM)),
@@ -804,6 +812,8 @@ json.dump({{
     assert_eq!(probe["run"], libc::ENOENT);
     assert_eq!(probe["run listing"], serde_json::json!([]));
     assert_eq!(probe["homes"], "done: []");
+    let servers = probe["name servers"].as_str().expect("names can resolve");
+    assert!(servers.contains("nameserver 192.0.2.53"), "{servers}");
     assert_eq!(probe["signal"], libc::EPERM);
     assert_eq!(probe["proc"], false);
     assert_eq!(probe["vsock"], libc::EAFNOSUPPORT);
